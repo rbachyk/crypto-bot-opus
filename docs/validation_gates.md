@@ -12,6 +12,11 @@
 - **Backtest metrics (Phase 4):** deterministic, after-cost performance metrics
   (expectancy, expectancy in R, profit factor, planned vs realized RR, drawdown,
   equity curve) computed from a deterministic, reproducible replay.
+- **Risk engine (Phase 5):** the deterministic `risk.RiskEngine` is the **final
+  authority** over every trade proposal — risk-at-stop sizing for ~$100, loss/
+  drawdown/exposure limits, stop-distance and spread filters, and the full
+  `RejectReason` catalogue. Every decision is explainable and tagged
+  `bot_instance_id=opus`. See [`safety.md`](safety.md).
 
 ## Backtest as a validation gate (Phase 4)
 
@@ -28,9 +33,25 @@ deliberately conservative so it never flatters a strategy:
 > real limitations: realistic 1m execution needs spread, best bid/ask, trades, or
 > order-book data beyond OHLCV.
 
+## Risk engine as the final gate (Phase 5)
+
+Even when a strategy proposes a trade and the backtest looks favorable, the
+deterministic risk engine is the **last word** and prefers **no trade** over
+violating risk:
+
+- **Risk-at-stop sizing** off *current* equity — anti-martingale (smaller after
+  losses, never larger); no compounding, no averaging, no grid, no leverage
+  escalation.
+- **Hard limits:** daily 3% / weekly 6% / total-drawdown 15% loss caps, max
+  consecutive losses, max open positions, max leverage 2×, spread and
+  stop-distance bounds.
+- **Minimum order size** that would require exceeding the risk budget causes
+  **rejection**, never a size increase.
+- Mainnet contexts are rejected unless explicitly permitted.
+
 ## Planned
 
 Promotion gates between modes (backtest → paper → shadow → demo → mainnet),
 walk-forward validation, and champion/challenger acceptance criteria arrive in
-later phases. **Phase 4 includes no risk engine, paper/shadow/demo/live trading,
-Bybit private API, or order placement.**
+later phases. **Phase 5 includes no paper/shadow/demo/live trading, Bybit private
+API, or order placement.**

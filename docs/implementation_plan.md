@@ -24,7 +24,7 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 2 | PostgreSQL, migrations, repositories, operational records | ✅ Done |
 | 3 | Bybit historical + live **public** market data, quality checks | ✅ Done |
 | 4 | Baseline backtester, strategy interface, cost/fill model, metrics | ✅ Done |
-| 5 | Deterministic risk engine, sizing, loss limits, stale/spread filters | ⬜ Planned |
+| 5 | Deterministic risk engine, sizing, loss limits, stale/spread filters | ✅ Done |
 | 6 | Paper & shadow trading (no real exchange orders) | ⬜ Planned |
 | 7 | Authenticated dashboard v1, analytics, equity curve, protected controls | ⬜ Planned |
 | 8 | Bybit **demo** execution, order lifecycle, reconciliation, flatten | ⬜ Planned |
@@ -135,11 +135,33 @@ All money/price/quantity/fee/risk values use `decimal.Decimal`. Secrets use
 > backtest results do **not** prove live profitability. It uses no risk engine,
 > no paper/shadow/demo/live trading, no Bybit private API, and places no orders.
 
+## What Phase 5 delivered
+
+- `src/crypto_trading_bot/risk/` — the deterministic `RiskEngine`, the **final
+  authority** over trade proposals:
+  - `models.py` — `TradeProposal` (+ `from_signal` integration), `AccountState`,
+    `MarketConditions`, `SymbolRules` (stubbed exchange metadata), and an
+    explainable `RiskDecision` (always tagged `bot_instance_id=opus`).
+  - `config.py` — `RiskConfig` with conservative ~$100 defaults; capital/loss/
+    leverage limits pulled from `Settings` via `from_settings`.
+  - `engine.py` — risk-at-stop sizing + the full ordered `RejectReason` check
+    sequence; leverage-capped sizing; min-order-size → rejection (never up-size).
+- `PositionSide` enum added to `domain.enums`.
+- Tests (`tests/risk/`, `tests/test_phase5_safety_regression.py`): a valid trade is
+  approved; every rejection reason fires; sizing never escalates after losses;
+  decisions carry the reason code and `opus`; the mainnet gate blocks unpermitted
+  mainnet; plus the Phase 0–4 regression.
+
+> **Phase 5 is the risk engine only.** It is pure and deterministic — no orders, no
+> exchange, no Bybit private API, no paper/shadow/demo/live trading, no ML, no new
+> strategies. It **never** escalates risk after losses (no martingale/averaging/
+> grid/leverage escalation; compounding is a disabled placeholder). Mainnet remains
+> disabled by default.
+
 ## Explicitly out of scope right now
 
-Risk-sizing engine (beyond minimal backtest assumptions), paper/shadow execution,
-exchange execution, Bybit **private** API, order placement, dashboard
-implementation, machine learning, and additional strategies. These are
+Paper/shadow execution, exchange execution, Bybit **private** API, order placement,
+dashboard implementation, machine learning, and additional strategies. These are
 **(planned)** for later phases.
 
 ## Working protocol (per task)
@@ -151,8 +173,8 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 5 — Risk engine**: a deterministic, heavily-tested risk engine with
-risk-at-stop position sizing for the ~$100 account, daily/weekly/total-drawdown
-loss limits, max-consecutive-loss and max-position guards, stale-data and spread
-filters, and the full `RejectReason` catalogue as final authority over every trade
-proposal. No order placement or live trading.
+**Phase 6 — Paper & shadow trading**: a no-real-orders execution layer that turns
+risk-approved proposals into simulated (paper) fills and theoretical (shadow) order
+intents, tracks positions/equity, and persists operational records — wiring
+together strategy → risk engine → simulated execution. **No real exchange orders,
+no Bybit private API, mainnet still disabled.**

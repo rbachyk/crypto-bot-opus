@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–4 implemented
+## Status — Phases 0–5 implemented
 
 Implemented so far:
 
@@ -29,12 +29,15 @@ Implemented so far:
   strategy, a candle-based engine with conservative fees/spread/slippage and
   intrabar ambiguity handling, and an after-cost performance-metrics module
   (expectancy, profit factor, R multiples, drawdown, equity curve) (Phase 4).
+- **Deterministic risk engine:** the **final authority** over trade proposals —
+  risk-at-stop sizing for ~$100, loss/drawdown/exposure limits, stop-distance and
+  spread filters, the full `RejectReason` catalogue, and explainable decisions
+  tagged `bot_instance_id=opus`. Anti-martingale; never escalates risk (Phase 5).
 
 **Not yet implemented** (planned — do not assume these exist):
-risk-sizing engine, paper/shadow execution, exchange execution, Bybit **private**
-API, order placement, the dashboard, live trading, machine learning, and additional
-strategies. See [`docs/implementation_plan.md`](docs/implementation_plan.md) for the
-phase roadmap.
+paper/shadow execution, exchange execution, Bybit **private** API, order placement,
+the dashboard, live trading, machine learning, and additional strategies. See
+[`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
 > Bybit API, no orders, no risk engine, no paper/shadow/demo/live trading. The
@@ -176,6 +179,37 @@ equity curve, drawdown).
 > **not** prove live profitability. Phase 4 has no risk engine, no
 > paper/shadow/demo/live trading, no private API, and places no orders.
 
+## Risk engine (Phase 5 — final authority)
+
+The deterministic `risk.RiskEngine` decides whether and how much to trade. It is
+pure (no I/O, no orders, no exchange) and **prefers no trade over violating risk**.
+
+```python
+from decimal import Decimal
+from crypto_trading_bot.domain.enums import PositionSide
+from crypto_trading_bot.risk import RiskEngine, TradeProposal, AccountState
+
+engine = RiskEngine()  # conservative ~$100 defaults; bot_instance_id="opus"
+decision = engine.evaluate(
+    TradeProposal("ETHUSDT", PositionSide.long, Decimal("2000"), stop_loss=Decimal("1980")),
+    AccountState.fresh(Decimal("100")),
+)
+# decision.approved, decision.approved_quantity, decision.reason (a RejectReason)
+```
+
+- **Risk-at-stop sizing** off *current* equity (default 0.5%): **anti-martingale**
+  — smaller after losses, never larger. No averaging/grid/leverage escalation; no
+  compounding.
+- Hard limits: daily 3% / weekly 6% / total-drawdown 15%, max consecutive losses,
+  max open positions, max leverage 2×, spread and stop-distance bounds.
+- **Minimum order size** that would require exceeding the risk budget causes
+  **rejection**, never an up-size.
+- Every decision is explainable (a `RejectReason` code) and tagged
+  `bot_instance_id=opus`.
+
+> Phase 5 is the **risk engine only** — no paper/shadow/demo/live trading, no Bybit
+> private API, no order placement. Mainnet remains disabled by default.
+
 ## Project layout
 
 ```
@@ -188,6 +222,7 @@ src/crypto_trading_bot/
   strategies/    # Strategy interface + baseline MA trend-pullback
   backtest/      # candle-based engine, conservative costs, candle sources
   analytics/     # deterministic performance metrics, equity/drawdown curves
+  risk/          # deterministic risk engine (final authority, risk-at-stop sizing)
   db/            # SQLAlchemy models, Decimal-safe types, repositories, session
   logging_config.py
   cli.py

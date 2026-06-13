@@ -78,8 +78,49 @@ The full deterministic rejection catalogue lives in `domain.enums.RejectReason`
 (spread, loss limits, drawdown, consecutive losses, position conflicts, invalid /
 too-small / too-large stops, risk too large, leverage too high, insufficient
 balance, min-order-size vs risk, symbol/strategy/long/short disabled, mainnet
-safety check failed, unknown state). The risk-sizing engine that consumes the rest
-is **(planned)**.
+safety check failed, unknown state). The risk engine (below) consumes the rest.
+
+## Risk engine (Phase 5)
+
+`risk.RiskEngine.evaluate(proposal, account, market=, symbol_rules=)` is the
+**deterministic, final authority** over every trade proposal — strategies and
+(later) ML may only propose/filter. It is pure (no I/O, no randomness, no orders,
+no exchange, no private API): identical inputs always yield the same
+`RiskDecision`, which is always tagged with `bot_instance_id=opus` and an
+explainable `RejectReason` on rejection. **The bot prefers no trade over violating
+risk.**
+
+**Position sizing is risk-at-stop:** quantity is sized so the loss at the stop
+equals a fixed fraction (`risk_per_trade_pct`, default **0.5%**) of *current*
+equity. This is **anti-martingale** — size shrinks after losses and never grows to
+recover them. There is **no** martingale, revenge trading, averaging down, grid, or
+leverage escalation, and **no automatic compounding** (the `allow_compounding` flag
+is a disabled, documented placeholder). If the risk-sized quantity would exceed the
+leverage cap, the engine **reduces** size (never raises risk); if it falls below the
+exchange minimum order size, the trade is **rejected** (`min_order_size_violates_risk`)
+rather than up-sized.
+
+Checks run most-critical-first; the first failure is returned:
+
+1. `emergency_stop_active`
+2. `mainnet_safety_check_failed` (mainnet context not permitted)
+3. `trading_disabled` → `new_entries_paused` → `exchange_disconnected` → `stale_data`
+4. `symbol_disabled` → `strategy_disabled` → `long_disabled` / `short_disabled`
+5. `spread_too_high`
+6. `daily_loss_limit_reached` → `weekly_loss_limit_reached` →
+   `total_drawdown_limit_reached` → `max_consecutive_losses_reached`
+7. `existing_position_conflict` → `too_many_positions`
+8. `invalid_stop_loss` → `stop_distance_too_small` → `stop_distance_too_large`
+9. `risk_too_large` → `leverage_too_high`
+10. `min_order_size_violates_risk` → `insufficient_balance`
+
+Conservative ~$100 defaults (in `RiskConfig`, capital limits pulled from
+`Settings`): risk/trade 0.5% (hard ceiling 1%), daily 3%, weekly 6%, total drawdown
+15%, max leverage 2×, max open positions 1, max consecutive losses 4, max spread
+0.1%, stop distance within [0.05%, 10%].
+
+> Phase 5 is the **risk engine only** — no paper/shadow/demo/live trading, no Bybit
+> private API, and no order placement. Mainnet remains disabled by default.
 
 ## Instance isolation
 
@@ -106,3 +147,11 @@ trading; stale data blocks trading; `BOT_INSTANCE_ID` required in the four modes
 `ORDER_CLIENT_ID_PREFIX` required for demo/live; ownership accepts `CBOT_OPUS` and
 rejects `CBOT_CODEX`/`CBOT_CLAUDE`; dashboard auth required for demo/live-style
 deployments; secrets absent from safe public config and `repr`.
+
+`tests/risk/` proves the risk engine: a valid low-risk trade is approved; **every**
+rejection reason fires (emergency stop, stale data, spread, daily/weekly/total-loss,
+consecutive losses, invalid/too-small/too-large stop, risk too large, leverage too
+high, insufficient balance, min-order-size, disabled long/short/symbol/strategy, too
+many positions); decisions carry `bot_instance_id=opus` and a clear reason code;
+size does not escalate after losses; and the mainnet gate blocks unpermitted mainnet
+contexts.

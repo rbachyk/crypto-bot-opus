@@ -86,6 +86,13 @@ class OrderSide(StrEnum):
     sell = "sell"
 
 
+class PositionSide(StrEnum):
+    """Directional side of a futures position / trade proposal."""
+
+    long = "long"
+    short = "short"
+
+
 class RejectReason(StrEnum):
     """Deterministic reasons the risk engine / pre-trade gates may reject a trade.
 
