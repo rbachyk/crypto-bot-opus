@@ -8,13 +8,33 @@ from crypto_trading_bot.domain.enums import (
     RejectReason,
     TradingMode,
 )
+from crypto_trading_bot.domain.market_data import (
+    Exchange,
+    InvalidSymbolError,
+    InvalidTimeframeError,
+    Kline,
+    MarketDataError,
+    Timeframe,
+    ensure_utc,
+    utc_from_millis,
+    validate_symbol,
+)
 from crypto_trading_bot.domain.models import GateContext, GateResult
 
 __all__ = [
     "Environment",
+    "Exchange",
     "GateContext",
     "GateResult",
+    "InvalidSymbolError",
+    "InvalidTimeframeError",
+    "Kline",
+    "MarketDataError",
     "OrderSide",
     "RejectReason",
+    "Timeframe",
     "TradingMode",
+    "ensure_utc",
+    "utc_from_millis",
+    "validate_symbol",
 ]

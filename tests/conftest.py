@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Iterator
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 from crypto_trading_bot.config.settings import REQUIRED_MAINNET_ACKNOWLEDGEMENT, Settings
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.enums import Environment, TradingMode
+from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe, utc_from_millis
 
 # Project root (one level up from this tests/ directory).
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,6 +58,42 @@ def make_valid_mainnet_settings(**overrides: Any) -> Settings:
 @pytest.fixture()
 def settings_factory() -> Callable[..., Settings]:
     return make_settings
+
+
+# -------------------------------------------------------------------- market data
+def make_kline(
+    *,
+    open_ms: int,
+    timeframe: Timeframe = Timeframe.m1,
+    symbol: str = "ETHUSDT",
+    exchange: Exchange = Exchange.bybit,
+    open: str = "2500.0",
+    high: str = "2510.0",
+    low: str = "2490.0",
+    close: str = "2505.0",
+    volume: str = "10.5",
+    turnover: str | None = "26302.5",
+) -> Kline:
+    """Build a valid domain Kline anchored at ``open_ms`` (epoch milliseconds)."""
+    return Kline(
+        exchange=exchange,
+        symbol=symbol,
+        timeframe=timeframe,
+        open_time=utc_from_millis(open_ms),
+        close_time=utc_from_millis(open_ms + timeframe.milliseconds),
+        open=Decimal(open),
+        high=Decimal(high),
+        low=Decimal(low),
+        close=Decimal(close),
+        volume=Decimal(volume),
+        turnover=Decimal(turnover) if turnover is not None else None,
+        source={"provider": "test"},
+    )
+
+
+@pytest.fixture()
+def kline_factory() -> Callable[..., Kline]:
+    return make_kline
 
 
 # --------------------------------------------------------------------------- db

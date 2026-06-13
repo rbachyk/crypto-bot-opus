@@ -22,7 +22,7 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 0 | Repo setup, master plan, architecture/safety/A-B-C/VPS docs | ✅ Done |
 | 1 | Skeleton, typed settings, logging, domain models, safety tests | ✅ Done |
 | 2 | PostgreSQL, migrations, repositories, operational records | ✅ Done |
-| 3 | Bybit historical + live **public** market data, quality checks | ⬜ Planned |
+| 3 | Bybit historical + live **public** market data, quality checks | ✅ Done |
 | 4 | Baseline backtester, strategy interface, cost/fill model, metrics | ⬜ Planned |
 | 5 | Deterministic risk engine, sizing, loss limits, stale/spread filters | ⬜ Planned |
 | 6 | Paper & shadow trading (no real exchange orders) | ⬜ Planned |
@@ -82,13 +82,40 @@ All money/price/quantity/fee/risk values use `decimal.Decimal`. Secrets use
   store/query, secret-hygiene on persistence, and a Phase 0/1 safety regression
   suite. Verified on both SQLite and PostgreSQL.
 
+## What Phase 3 delivered
+
+- `src/crypto_trading_bot/domain/market_data.py` — `Exchange`, `Timeframe`
+  (1m/5m/15m/1h with ms + Bybit-interval helpers), `validate_symbol`, UTC helpers,
+  and an immutable, self-validating `Kline` (tz-aware UTC, OHLC sanity checks).
+- `src/crypto_trading_bot/exchange/` — `PublicMarketDataClient` ABC and
+  `BybitPublicMarketData` adapter using only the **public** `/v5/market/kline`
+  endpoint (no API key, no orders); HTTP client injectable for offline tests.
+- `src/crypto_trading_bot/data/` — `MarketKlineRepository` (deterministic upsert
+  de-dup), quality checks (`find_gaps`, duplicates, `is_stale`/`klines_are_stale`,
+  `assess_quality`), `MarketDataReplayer` (deterministic replay), and
+  `HistoricalKlineDownloader` (paginated, idempotent).
+- Persistence: new `market_klines` table (`MarketKline`) with a unique natural key
+  `(exchange, symbol, timeframe, open_time)`; new `UTCDateTime` column type keeps
+  timestamps UTC-aware on SQLite too. Migration `0002_market_klines`
+  (`alembic check` shows no drift).
+- Scripts: `scripts/download_history.py`, `scripts/validate_market_data.py`.
+- Tests: payload mapping, store/read, duplicate handling, gap detection, staleness,
+  deterministic replay, invalid symbol/timeframe rejection, no-credentials proof,
+  plus a Phase 0/1/2 regression. Verified on SQLite and PostgreSQL.
+
+> **OHLCV alone is not sufficient** for realistic 1m execution. When a candle's
+> stop and target are both touched and intrabar order is unknown, later phases must
+> use conservative assumptions or mark the result ambiguous — never optimistic
+> fills. Realistic 1m execution will need spread, best bid/ask, trades, and/or
+> order-book data beyond OHLCV.
+
 ## Explicitly out of scope right now
 
-Market-data ingestion, backtester, risk-sizing engine, paper/shadow execution,
-exchange execution, Bybit private API, order placement, dashboard implementation,
-machine learning, and additional strategies. These are **(planned)** for later
-phases. (Phase 2 added persistence *records* only — nothing writes live trading
-data yet.)
+Backtester, risk-sizing engine, paper/shadow execution, exchange execution, Bybit
+**private** API, order placement, dashboard implementation, machine learning, and
+trading strategies. These are **(planned)** for later phases. (Phase 3 ingests
+public market-data *records* only — it makes no trading decisions and places no
+orders.)
 
 ## Working protocol (per task)
 
@@ -99,7 +126,8 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 3 — Market data**: Bybit historical + live **public** data collection
-(OHLCV 1m/5m/15m/1h, ticker, mark price, best bid/ask, funding, open interest where
-available), normalized into deterministic, replayable events with data-quality
-checks. Public data only — no private API, no order placement.
+**Phase 4 — Baseline backtester**: a strategy interface, one deterministic baseline
+strategy, a conservative cost/fill model (fees, spread, slippage; conservative or
+ambiguous intrabar handling), a trade log, and the metrics from CLAUDE.md
+(expectancy, expectancy in R, profit factor, planned vs realized RR, drawdown,
+equity curve) — driven by the Phase 3 deterministic replay. No live execution.

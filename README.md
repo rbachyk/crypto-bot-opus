@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phase 0 & Phase 1 only
+## Status — Phases 0–3 implemented
 
 Implemented so far:
 
@@ -19,12 +19,23 @@ Implemented so far:
 - Python project skeleton, typed/validated settings, structured logging, core
   domain enums/models, deterministic pre-trade gates, instance-isolation and
   order-ownership checks, and a safety test suite (Phase 1).
+- PostgreSQL persistence: SQLAlchemy 2.x models, Alembic migrations, repositories,
+  and Decimal-exact storage for all operational records (Phase 2).
+- **Public** market-data ingestion: Bybit public kline adapter (no API key),
+  historical downloader for ETHUSDT (1m/5m/15m/1h), normalized/validated `Kline`
+  storage, data-quality checks (duplicates, gaps, staleness), and deterministic
+  replay (Phase 3).
 
 **Not yet implemented** (planned — do not assume these exist):
-database persistence, market-data ingestion, backtester, risk-sizing engine,
-paper/shadow execution, exchange execution, Bybit private API, order placement,
-the dashboard, live trading, and machine learning. See
+backtester, risk-sizing engine, paper/shadow execution, exchange execution, Bybit
+**private** API, order placement, the dashboard, live trading, machine learning,
+and trading strategies. See
 [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
+
+> Phase 3 is **public data only** — no private Bybit API, no orders, no trading
+> decisions. **OHLCV alone is not sufficient** for realistic 1m execution; that
+> later needs spread/bid-ask/trades/order-book data. Mainnet remains disabled by
+> default.
 
 ## Safety at a glance
 
@@ -113,18 +124,44 @@ against Postgres instead:
 TEST_DATABASE_URL="postgresql+psycopg://USER@localhost:5432/cbot_opus_test" uv run pytest
 ```
 
+## Market data (Phase 3 — public data only)
+
+Bybit **public** klines only: no API key, no orders, no trading decisions. Requires
+`DATABASE_URL` and a migrated schema (`uv run alembic upgrade head`).
+
+```bash
+# Download historical 1m ETHUSDT klines into the database
+uv run python scripts/download_history.py \
+    --symbol ETHUSDT --timeframe 1m \
+    --start 2026-06-01T00:00:00Z --end 2026-06-01T06:00:00Z
+
+# Validate stored data: duplicates, gaps, staleness (exit code 1 if issues)
+uv run python scripts/validate_market_data.py --symbol ETHUSDT --timeframe 1m
+```
+
+Klines are stored Decimal-exact with timezone-aware UTC timestamps and a unique
+natural key `(exchange, symbol, timeframe, open_time)`, so re-downloading is
+idempotent and replay is deterministic.
+
+> **OHLCV alone is not sufficient** for realistic 1m execution (intrabar stop/target
+> order is unknown). Realistic 1m fills later need spread, best bid/ask, trades, or
+> order-book data.
+
 ## Project layout
 
 ```
 src/crypto_trading_bot/
   config/        # typed Settings + safety validation
-  domain/        # enums + lightweight models (no I/O)
+  domain/        # enums + lightweight models incl. market_data (no I/O)
   safety/        # deterministic pre-trade gates + order-ownership checks
+  exchange/      # PUBLIC market-data adapters (Bybit kline)
+  data/          # market-data storage, quality checks, replay, downloader
   db/            # SQLAlchemy models, Decimal-safe types, repositories, session
   logging_config.py
   cli.py
 migrations/      # Alembic env + versioned migrations
-tests/           # safety + persistence test suite
+scripts/         # download_history.py, validate_market_data.py
+tests/           # safety + persistence + market-data test suite
 docs/            # master plan, architecture, safety, data model, A/B/C, VPS/Caddy
 ```
 

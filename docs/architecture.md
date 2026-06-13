@@ -34,9 +34,22 @@ src/crypto_trading_bot/
   domain/
     enums.py             # Environment, TradingMode, OrderSide, RejectReason
     models.py            # GateContext, GateResult (frozen dataclasses, no I/O)
+    market_data.py       # Exchange, Timeframe, Kline, validate_symbol (Phase 3)
   safety/
     gates.py             # evaluate_entry_gates() — deterministic pre-trade gates
     ownership.py         # client-order-ID prefix ownership (instance isolation)
+  exchange/              # PUBLIC market-data adapters (Phase 3)
+    base.py              # PublicMarketDataClient ABC
+    bybit.py             # BybitPublicMarketData (public /v5/market/kline only)
+  data/                  # market-data services (Phase 3)
+    repository.py        # MarketKlineRepository (deterministic upsert de-dup)
+    quality.py           # gaps, duplicates, staleness, assess_quality
+    replay.py            # MarketDataReplayer (deterministic replay)
+    downloader.py        # HistoricalKlineDownloader (paginated, idempotent)
+  db/                    # persistence (Phase 2) incl. market_klines table
+scripts/
+  download_history.py    # fetch + store public klines (needs DATABASE_URL)
+  validate_market_data.py # report duplicates/gaps/staleness for stored klines
 ```
 
 ### Settings (`config/settings.py`)
@@ -58,6 +71,28 @@ phases (risk engine) map their decisions directly onto it.
 Checks run most-critical-first (emergency stop → trading disabled → entries paused
 → exchange disconnected → stale data). `ownership.py` enforces that the bot only
 manages orders carrying its own `ORDER_CLIENT_ID_PREFIX`.
+
+### Market data (`exchange/`, `data/`) — Phase 3
+
+**Public data only**: the adapter calls Bybit's public `/v5/market/kline`
+endpoint, sends **no API key**, places **no orders**, and makes **no trading
+decisions**. Flow:
+
+```
+BybitPublicMarketData.fetch_klines()  ──▶  domain Kline[]  (validated, UTC)
+        (injectable httpx.Client)             │
+                                              ▼
+HistoricalKlineDownloader  ──▶  MarketKlineRepository.upsert_many()  ──▶  market_klines
+        (paginates forward)        (dedup by natural key)                    (PostgreSQL)
+                                              │
+                MarketDataReplayer.stream() ◀─┘   →  deterministic Kline sequence
+```
+
+Determinism: klines are keyed by `(exchange, symbol, timeframe, open_time)` with a
+DB unique constraint; re-ingestion upserts in place, and replay orders strictly by
+`open_time`, so the same window always yields the same sequence. Quality checks
+(`data/quality.py`) are pure functions: duplicate detection, gap detection, and
+stale-data detection (with an injected `now`, so it is testable).
 
 ## Trading modes
 
@@ -88,13 +123,18 @@ disabled by default, fully gated). See `docs/safety.md`.
 
 Raw ports are never published; Caddy proxies to localhost-bound ports only.
 
-## Data scope (planned, Phase 3+)
+## Data scope
 
-Start symbol `ETHUSDT` (Bybit USDT perpetual). OHLCV 1m/5m/15m/1h, ticker, mark
-price, best bid/ask, funding, open interest where available. **OHLCV alone is not
-sufficient** for realistic 1m execution: when stop and target are both touched
-inside a candle and intrabar order is unknown, use conservative assumptions or mark
-the result ambiguous — never optimistic fills.
+Start symbol `ETHUSDT` (Bybit USDT perpetual). **Implemented in Phase 3:** public
+OHLCV klines for 1m/5m/15m/1h. **Planned:** ticker, mark price, best bid/ask,
+funding, and open interest.
+
+**OHLCV alone is not sufficient** for realistic 1m execution: when a candle's stop
+and target are both touched and the intrabar order is unknown, later phases must use
+conservative assumptions or mark the result ambiguous — never optimistic fills.
+Realistic 1m execution will require spread, best bid/ask, trades, and/or order-book
+data beyond OHLCV. Raw `source` metadata is preserved on each kline so replay stays
+deterministic and auditable.
 
 ## A/B/C isolation
 

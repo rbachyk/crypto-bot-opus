@@ -18,11 +18,11 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from crypto_trading_bot.db.base import RecordBase
-from crypto_trading_bot.db.types import JSON_TYPE, DecimalType
+from crypto_trading_bot.db.types import JSON_TYPE, DecimalType, UTCDateTime
 
 
 class Order(RecordBase):
@@ -208,6 +208,38 @@ class ConfigSnapshot(RecordBase):
     environment: Mapped[str] = mapped_column(String(16), nullable=False)
     trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
     config: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
+
+
+class MarketKline(RecordBase):
+    """A normalized OHLCV candle (Phase 3, public market data).
+
+    Public reference data: no order, no decision. ``bot_instance_id`` (from
+    :class:`RecordBase`) records which instance ingested the row for provenance,
+    while the natural key ``(exchange, symbol, timeframe, open_time)`` is unique so
+    duplicates are handled deterministically via upsert.
+    """
+
+    __tablename__ = "market_klines"
+
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    open_time: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    close_time: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    open: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    high: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    low: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    close: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    volume: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    turnover: Mapped[Decimal | None] = mapped_column(DecimalType())
+    source: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "exchange", "symbol", "timeframe", "open_time", name="uq_market_klines_natural_key"
+        ),
+        Index("ix_market_klines_series", "exchange", "symbol", "timeframe", "open_time"),
+    )
 
 
 # Composite index examples for common query patterns (instance + symbol).

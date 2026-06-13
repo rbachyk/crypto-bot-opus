@@ -53,14 +53,43 @@ instance tag (enforced by a schema-level test).
 | `performance_snapshots` | rolled-up analytics | `net_profit`, `gross_profit`, `gross_loss`, `total_fees`, `win_rate`, `expectancy`, `expectancy_r`, `profit_factor`, `max_drawdown`, `max_drawdown_pct` |
 | `audit_events` | operational audit log (+ JSON context) | — |
 | `config_snapshots` | point-in-time **safe** config (JSON) | — |
+| `market_klines` | **Phase 3** public OHLCV klines (+ JSON `source`) | `open`, `high`, `low`, `close`, `volume`, `turnover` |
 
 `reject_reason` on `risk_decisions` stores a `domain.enums.RejectReason` value.
 Enum-like fields (`side`, `status`, `trading_mode`, …) are stored as their string
 values for portability.
 
-> These models describe data the bot will write in later phases. Population of
-> orders/fills/positions happens once paper/shadow (Phase 6) and demo execution
-> (Phase 8) land — **(planned)**.
+> Operational-record tables describe data the bot will write in later phases.
+> Population of orders/fills/positions happens once paper/shadow (Phase 6) and demo
+> execution (Phase 8) land — **(planned)**. `market_klines` is populated now (Phase
+> 3) from **public** market data.
+
+## Market data: `market_klines` (Phase 3)
+
+Normalized public OHLCV candles. Public reference data — no order, no decision.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `exchange` | `VARCHAR(16)` | e.g. `bybit` |
+| `symbol` | `VARCHAR(32)` | e.g. `ETHUSDT` |
+| `timeframe` | `VARCHAR(8)` | `1m` / `5m` / `15m` / `1h` |
+| `open_time` / `close_time` | `UTCDateTime` | timezone-aware UTC (see below) |
+| `open` / `high` / `low` / `close` / `volume` / `turnover` | `DecimalType` | exact decimal |
+| `source` | JSON | provenance metadata (provider, category, interval) |
+
+- **Natural key** `(exchange, symbol, timeframe, open_time)` is a unique
+  constraint, so duplicate klines are handled deterministically: re-ingestion
+  upserts the existing row instead of inserting a duplicate.
+- `bot_instance_id` (from `RecordBase`) records the ingesting instance for
+  provenance; the natural key is shared, public, and instance-independent.
+- **`UTCDateTime`** (in `db/types.py`) keeps timestamps timezone-aware UTC on every
+  backend — SQLite does not preserve `tzinfo`, so this type re-attaches UTC on read
+  and rejects naive datetimes on write. This makes stored klines replayable
+  deterministically with consistent UTC timestamps.
+
+> **OHLCV alone is not sufficient** for realistic 1m execution. Realistic 1m fills
+> later require spread, best bid/ask, trades, and/or order-book data; with OHLCV,
+> ambiguous intrabar stop/target hits must be treated conservatively.
 
 ## No secrets in the database
 
