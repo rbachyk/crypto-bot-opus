@@ -1,0 +1,102 @@
+#!/usr/bin/env python
+"""Run the baseline backtest over stored or fixture historical candles.
+
+Backtest only: no risk engine, no paper/shadow/demo/live trading, no Bybit private
+API, no order placement, mainnet disabled. Positive results do NOT prove live
+profitability — this is a framework-validation baseline.
+
+Examples:
+
+    # From stored Phase 3 data (needs DATABASE_URL + migrated schema)
+    uv run python scripts/run_backtest.py --symbol ETHUSDT --timeframe 1m
+
+    # From a fixture file (no database required)
+    uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from decimal import Decimal
+
+from crypto_trading_bot.backtest.engine import BacktestEngine
+from crypto_trading_bot.backtest.models import BacktestConfig
+from crypto_trading_bot.backtest.sources import klines_from_repository, load_klines_from_json
+from crypto_trading_bot.config.settings import get_settings
+from crypto_trading_bot.domain.market_data import Timeframe, validate_symbol
+from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Run the baseline backtest.")
+    parser.add_argument("--source", choices=["db", "fixture"], default="db")
+    parser.add_argument("--fixture-file", default=None)
+    parser.add_argument("--symbol", default="ETHUSDT")
+    parser.add_argument("--timeframe", default="1m", choices=[t.value for t in Timeframe])
+    parser.add_argument("--exchange", default="bybit")
+    parser.add_argument("--fast-period", type=int, default=10)
+    parser.add_argument("--slow-period", type=int, default=30)
+    parser.add_argument("--stop-pct", default="0.01")
+    parser.add_argument("--reward-rr", default="2")
+    parser.add_argument("--max-holding-bars", type=int, default=None)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    settings = get_settings()
+    symbol = validate_symbol(args.symbol)
+    timeframe = Timeframe.from_string(args.timeframe)
+
+    if args.source == "fixture":
+        if not args.fixture_file:
+            print("--fixture-file is required when --source fixture", file=sys.stderr)
+            return 2
+        candles = load_klines_from_json(args.fixture_file)
+    else:
+        from crypto_trading_bot.data.repository import MarketKlineRepository
+        from crypto_trading_bot.db.session import Database
+
+        try:
+            database = Database.from_settings(settings)
+        except ValueError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 2
+        try:
+            with database.session() as session:
+                repository = MarketKlineRepository(session)
+                candles = klines_from_repository(repository, args.exchange, symbol, timeframe)
+        finally:
+            database.dispose()
+
+    if not candles:
+        print(
+            "No candles found. Download history first (scripts/download_history.py) "
+            "or pass --source fixture --fixture-file ...",
+            file=sys.stderr,
+        )
+        return 1
+
+    strategy = MovingAverageTrendPullback(
+        fast_period=args.fast_period,
+        slow_period=args.slow_period,
+        stop_pct=Decimal(args.stop_pct),
+        reward_rr=Decimal(args.reward_rr),
+    )
+    config = BacktestConfig.from_settings(settings, max_holding_bars=args.max_holding_bars)
+    engine = BacktestEngine(strategy, config=config)
+    result = engine.run(candles)
+
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    print(
+        "\nNOTE: baseline strategy for framework validation only — "
+        "backtest results do NOT prove live profitability.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

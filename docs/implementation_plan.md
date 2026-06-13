@@ -23,7 +23,7 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 1 | Skeleton, typed settings, logging, domain models, safety tests | ✅ Done |
 | 2 | PostgreSQL, migrations, repositories, operational records | ✅ Done |
 | 3 | Bybit historical + live **public** market data, quality checks | ✅ Done |
-| 4 | Baseline backtester, strategy interface, cost/fill model, metrics | ⬜ Planned |
+| 4 | Baseline backtester, strategy interface, cost/fill model, metrics | ✅ Done |
 | 5 | Deterministic risk engine, sizing, loss limits, stale/spread filters | ⬜ Planned |
 | 6 | Paper & shadow trading (no real exchange orders) | ⬜ Planned |
 | 7 | Authenticated dashboard v1, analytics, equity curve, protected controls | ⬜ Planned |
@@ -109,13 +109,38 @@ All money/price/quantity/fee/risk values use `decimal.Decimal`. Secrets use
 > fills. Realistic 1m execution will need spread, best bid/ask, trades, and/or
 > order-book data beyond OHLCV.
 
+## What Phase 4 delivered
+
+- `src/crypto_trading_bot/strategies/` — `Strategy` ABC + `Signal`/`SignalType`
+  (deterministic, propose-only), and one baseline `MovingAverageTrendPullback`
+  (trend filter + pullback entry). **Baseline for validation only — not a
+  profitability claim.**
+- `src/crypto_trading_bot/backtest/` — `BacktestEngine` (single-position,
+  long/short, next-bar-open fills, conservative intrabar ambiguity → stop),
+  `ConservativeCostModel` (adverse-only fees/spread/slippage), `BacktestConfig`,
+  `BacktestTrade`/`ExitReason`, and candle `sources` (repository + JSON fixture
+  fallback that reuses the validated Phase 3 `Kline`).
+- `src/crypto_trading_bot/analytics/metrics.py` — deterministic, after-cost
+  metrics: net/gross profit & loss, fees, slippage, win rate, avg win/loss,
+  planned vs realized RR, R multiple, expectancy, expectancy in R, profit factor,
+  equity curve, drawdown curve, max drawdown (% too), streaks, holding time.
+- `scripts/run_backtest.py` — runs the baseline over stored or fixture candles;
+  prints metrics + trade log and a "does not prove live profitability" note.
+- Tests: metric formulas, profit factor, expectancy (+ in R), R multiple,
+  drawdown, deterministic equity curve, conservative intrabar conflict, fees &
+  slippage affecting net P&L, deterministic engine output, invalid/empty input,
+  deterministic baseline signals, plus a Phase 0/1/2/3 regression.
+
+> **Phase 4 builds the backtest *framework*, not a profitable strategy.** Positive
+> backtest results do **not** prove live profitability. It uses no risk engine,
+> no paper/shadow/demo/live trading, no Bybit private API, and places no orders.
+
 ## Explicitly out of scope right now
 
-Backtester, risk-sizing engine, paper/shadow execution, exchange execution, Bybit
-**private** API, order placement, dashboard implementation, machine learning, and
-trading strategies. These are **(planned)** for later phases. (Phase 3 ingests
-public market-data *records* only — it makes no trading decisions and places no
-orders.)
+Risk-sizing engine (beyond minimal backtest assumptions), paper/shadow execution,
+exchange execution, Bybit **private** API, order placement, dashboard
+implementation, machine learning, and additional strategies. These are
+**(planned)** for later phases.
 
 ## Working protocol (per task)
 
@@ -126,8 +151,8 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 4 — Baseline backtester**: a strategy interface, one deterministic baseline
-strategy, a conservative cost/fill model (fees, spread, slippage; conservative or
-ambiguous intrabar handling), a trade log, and the metrics from CLAUDE.md
-(expectancy, expectancy in R, profit factor, planned vs realized RR, drawdown,
-equity curve) — driven by the Phase 3 deterministic replay. No live execution.
+**Phase 5 — Risk engine**: a deterministic, heavily-tested risk engine with
+risk-at-stop position sizing for the ~$100 account, daily/weekly/total-drawdown
+loss limits, max-consecutive-loss and max-position guards, stale-data and spread
+filters, and the full `RejectReason` catalogue as final authority over every trade
+proposal. No order placement or live trading.

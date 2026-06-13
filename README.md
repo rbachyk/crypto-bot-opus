@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–3 implemented
+## Status — Phases 0–4 implemented
 
 Implemented so far:
 
@@ -25,17 +25,22 @@ Implemented so far:
   historical downloader for ETHUSDT (1m/5m/15m/1h), normalized/validated `Kline`
   storage, data-quality checks (duplicates, gaps, staleness), and deterministic
   replay (Phase 3).
+- **Backtest framework:** a deterministic strategy interface + one baseline
+  strategy, a candle-based engine with conservative fees/spread/slippage and
+  intrabar ambiguity handling, and an after-cost performance-metrics module
+  (expectancy, profit factor, R multiples, drawdown, equity curve) (Phase 4).
 
 **Not yet implemented** (planned — do not assume these exist):
-backtester, risk-sizing engine, paper/shadow execution, exchange execution, Bybit
-**private** API, order placement, the dashboard, live trading, machine learning,
-and trading strategies. See
-[`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
+risk-sizing engine, paper/shadow execution, exchange execution, Bybit **private**
+API, order placement, the dashboard, live trading, machine learning, and additional
+strategies. See [`docs/implementation_plan.md`](docs/implementation_plan.md) for the
+phase roadmap.
 
-> Phase 3 is **public data only** — no private Bybit API, no orders, no trading
-> decisions. **OHLCV alone is not sufficient** for realistic 1m execution; that
-> later needs spread/bid-ask/trades/order-book data. Mainnet remains disabled by
-> default.
+> Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
+> Bybit API, no orders, no risk engine, no paper/shadow/demo/live trading. The
+> baseline strategy is for **framework validation**; positive backtests do **not**
+> prove live profitability. **OHLCV alone is not sufficient** for realistic 1m
+> execution. Mainnet remains disabled by default.
 
 ## Safety at a glance
 
@@ -147,6 +152,30 @@ idempotent and replay is deterministic.
 > order is unknown). Realistic 1m fills later need spread, best bid/ask, trades, or
 > order-book data.
 
+## Backtesting (Phase 4 — framework validation only)
+
+A deterministic, conservative, candle-based backtester driven by one baseline
+strategy (`MovingAverageTrendPullback`). Net results are **after fees + spread +
+slippage**; signals fill at the next bar's open (no lookahead); and a candle that
+touches both stop and target is resolved to the **stop** (worst case) and flagged
+ambiguous.
+
+```bash
+# From stored Phase 3 data (needs DATABASE_URL + downloaded klines)
+uv run python scripts/run_backtest.py --symbol ETHUSDT --timeframe 1m
+
+# From a JSON fixture (no database required)
+uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json
+```
+
+It prints a trade log plus metrics (net profit, fees/slippage, win rate,
+expectancy, expectancy in R, profit factor, planned vs realized RR, R multiples,
+equity curve, drawdown).
+
+> **This is a framework, not a profitable strategy.** Positive backtest results do
+> **not** prove live profitability. Phase 4 has no risk engine, no
+> paper/shadow/demo/live trading, no private API, and places no orders.
+
 ## Project layout
 
 ```
@@ -156,13 +185,16 @@ src/crypto_trading_bot/
   safety/        # deterministic pre-trade gates + order-ownership checks
   exchange/      # PUBLIC market-data adapters (Bybit kline)
   data/          # market-data storage, quality checks, replay, downloader
+  strategies/    # Strategy interface + baseline MA trend-pullback
+  backtest/      # candle-based engine, conservative costs, candle sources
+  analytics/     # deterministic performance metrics, equity/drawdown curves
   db/            # SQLAlchemy models, Decimal-safe types, repositories, session
   logging_config.py
   cli.py
 migrations/      # Alembic env + versioned migrations
-scripts/         # download_history.py, validate_market_data.py
-tests/           # safety + persistence + market-data test suite
-docs/            # master plan, architecture, safety, data model, A/B/C, VPS/Caddy
+scripts/         # download_history.py, validate_market_data.py, run_backtest.py
+tests/           # safety + persistence + market-data + backtest test suites
+docs/            # master plan, architecture, safety, data model, strategy contract
 ```
 
 ## Deployment (planned)

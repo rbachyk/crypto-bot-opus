@@ -46,10 +46,21 @@ src/crypto_trading_bot/
     quality.py           # gaps, duplicates, staleness, assess_quality
     replay.py            # MarketDataReplayer (deterministic replay)
     downloader.py        # HistoricalKlineDownloader (paginated, idempotent)
+  strategies/            # deterministic strategy interface (Phase 4)
+    base.py              # Strategy ABC, Signal, SignalType (propose-only)
+    baseline.py          # MovingAverageTrendPullback (validation baseline)
+  backtest/              # backtest framework (Phase 4)
+    engine.py            # BacktestEngine (next-bar fills, conservative ambiguity)
+    costs.py             # ConservativeCostModel (adverse-only fees/spread/slippage)
+    models.py            # BacktestConfig, BacktestTrade, ExitReason
+    sources.py           # candle sources: repository + JSON fixture fallback
+  analytics/             # performance metrics (Phase 4)
+    metrics.py           # after-cost metrics, equity curve, drawdown
   db/                    # persistence (Phase 2) incl. market_klines table
 scripts/
   download_history.py    # fetch + store public klines (needs DATABASE_URL)
   validate_market_data.py # report duplicates/gaps/staleness for stored klines
+  run_backtest.py        # run baseline backtest over stored/fixture candles
 ```
 
 ### Settings (`config/settings.py`)
@@ -93,6 +104,32 @@ DB unique constraint; re-ingestion upserts in place, and replay orders strictly 
 `open_time`, so the same window always yields the same sequence. Quality checks
 (`data/quality.py`) are pure functions: duplicate detection, gap detection, and
 stale-data detection (with an injected `now`, so it is testable).
+
+### Backtesting (`strategies/`, `backtest/`, `analytics/`) — Phase 4
+
+A deterministic, conservative, candle-based backtester. **Framework only, not a
+profitability claim.** No risk engine, no execution, no orders.
+
+```
+candles (Kline[])  ──▶  Strategy.evaluate(history)  ──▶  Signal (propose-only)
+   (replay or fixture)            │
+                                  ▼
+                       BacktestEngine.run()        ── next-bar-open fills (no lookahead)
+                          │   ConservativeCostModel ── adverse fees/spread/slippage
+                          │   intrabar both-touched → STOP (worst case), flag ambiguous
+                          ▼
+                  BacktestTrade[]  ──▶  analytics.compute_metrics()  ──▶  PerformanceMetrics
+                                          (after-cost; equity + drawdown curves)
+```
+
+Conservative, deterministic choices: a signal on bar *i*'s close fills at bar
+*i+1*'s open; fills are only ever adverse; an ambiguous intrabar stop/target is
+resolved to the stop; results are net of fees + spread + slippage; identical input
+⇒ identical output. Candles come from the Phase 3 repository or a JSON **fixture**
+fallback (same validated `Kline` type — the fallback does not weaken Phase 3).
+
+> **OHLCV backtesting has limitations.** Positive backtest results do **not** prove
+> live profitability; realistic 1m execution needs data beyond OHLCV.
 
 ## Trading modes
 
