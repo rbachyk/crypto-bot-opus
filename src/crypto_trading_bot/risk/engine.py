@@ -152,7 +152,11 @@ class RiskEngine:
             return self._reject(proposal, RejectReason.stop_distance_too_large, "stop too wide")
 
         # --- 6. Requested risk & explicit leverage ------------------------
-        risk_pct = proposal.requested_risk_pct or cfg.risk_per_trade_pct
+        risk_pct = (
+            proposal.requested_risk_pct
+            if proposal.requested_risk_pct is not None
+            else cfg.risk_per_trade_pct
+        )
         if risk_pct > cfg.max_risk_per_trade_pct:
             return self._reject(
                 proposal, RejectReason.risk_too_large, f"requested risk {risk_pct}% too large"

@@ -19,9 +19,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from crypto_trading_bot.backtest.models import BacktestTrade
+from crypto_trading_bot.serialization import decimal_str
+
+if TYPE_CHECKING:
+    # Type-only import: avoids an analytics<->backtest circular import at runtime.
+    # ``compute_metrics`` operates on any trade-like object (duck-typed).
+    from crypto_trading_bot.backtest.models import BacktestTrade
 
 _ZERO = Decimal("0")
 
@@ -137,35 +142,35 @@ class PerformanceMetrics:
             "wins": self.wins,
             "losses": self.losses,
             "scratches": self.scratches,
-            "win_rate": str(self.win_rate),
-            "loss_rate": str(self.loss_rate),
-            "net_profit": str(self.net_profit),
-            "gross_profit": str(self.gross_profit),
-            "gross_loss": str(self.gross_loss),
-            "total_fees": str(self.total_fees),
-            "total_slippage": str(self.total_slippage),
-            "total_spread": str(self.total_spread),
-            "average_win": str(self.average_win),
-            "average_loss": str(self.average_loss),
-            "largest_win": str(self.largest_win),
-            "largest_loss": str(self.largest_loss),
-            "average_r": str(self.average_r),
-            "expectancy": str(self.expectancy),
-            "expectancy_r": str(self.expectancy_r),
-            "profit_factor": (None if self.profit_factor is None else str(self.profit_factor)),
-            "average_planned_rr": str(self.average_planned_rr),
-            "average_realized_rr": str(self.average_realized_rr),
-            "max_drawdown": str(self.max_drawdown),
-            "max_drawdown_pct": str(self.max_drawdown_pct),
+            "win_rate": decimal_str(self.win_rate),
+            "loss_rate": decimal_str(self.loss_rate),
+            "net_profit": decimal_str(self.net_profit),
+            "gross_profit": decimal_str(self.gross_profit),
+            "gross_loss": decimal_str(self.gross_loss),
+            "total_fees": decimal_str(self.total_fees),
+            "total_slippage": decimal_str(self.total_slippage),
+            "total_spread": decimal_str(self.total_spread),
+            "average_win": decimal_str(self.average_win),
+            "average_loss": decimal_str(self.average_loss),
+            "largest_win": decimal_str(self.largest_win),
+            "largest_loss": decimal_str(self.largest_loss),
+            "average_r": decimal_str(self.average_r),
+            "expectancy": decimal_str(self.expectancy),
+            "expectancy_r": decimal_str(self.expectancy_r),
+            "profit_factor": decimal_str(self.profit_factor),
+            "average_planned_rr": decimal_str(self.average_planned_rr),
+            "average_realized_rr": decimal_str(self.average_realized_rr),
+            "max_drawdown": decimal_str(self.max_drawdown),
+            "max_drawdown_pct": decimal_str(self.max_drawdown_pct),
             "max_consecutive_wins": self.max_consecutive_wins,
             "max_consecutive_losses": self.max_consecutive_losses,
             "average_holding_seconds": self.average_holding_seconds,
-            "average_holding_bars": str(self.average_holding_bars),
-            "starting_equity": str(self.starting_equity),
-            "ending_equity": str(self.ending_equity),
+            "average_holding_bars": decimal_str(self.average_holding_bars),
+            "starting_equity": decimal_str(self.starting_equity),
+            "ending_equity": decimal_str(self.ending_equity),
             "ambiguous_count": self.ambiguous_count,
-            "equity_curve": [str(p.equity) for p in self.equity_curve],
-            "drawdown_curve": [str(p.drawdown) for p in self.drawdown_curve],
+            "equity_curve": [decimal_str(p.equity) for p in self.equity_curve],
+            "drawdown_curve": [decimal_str(p.drawdown) for p in self.drawdown_curve],
         }
 
 

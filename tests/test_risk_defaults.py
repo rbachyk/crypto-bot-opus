@@ -35,3 +35,40 @@ def test_default_risk_passes_mainnet_safety_ceiling() -> None:
     # only the explicit gates (ack, env, keys, ...) should block by default.
     settings = make_settings()
     assert settings._risk_safety_failures() == []
+
+
+# --- basic positivity validation (all modes, not just mainnet) --------------
+
+
+def test_non_positive_risk_is_rejected() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="RISK_PER_TRADE_PCT"):
+        make_settings(risk_per_trade_pct=Decimal("0"))
+    with pytest.raises(ValidationError, match="RISK_PER_TRADE_PCT"):
+        make_settings(risk_per_trade_pct=Decimal("-1"))
+
+
+def test_non_positive_capital_is_rejected() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="ACCOUNT_STARTING_CAPITAL_USD"):
+        make_settings(account_starting_capital_usd=Decimal("0"))
+
+
+def test_leverage_below_one_is_rejected() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="MAX_LEVERAGE"):
+        make_settings(max_leverage=Decimal("0.5"))
+
+
+def test_negative_loss_limit_is_rejected() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="MAX_DAILY_LOSS_PCT"):
+        make_settings(max_daily_loss_pct=Decimal("-1"))

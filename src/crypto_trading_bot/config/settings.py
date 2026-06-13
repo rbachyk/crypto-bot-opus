@@ -179,6 +179,17 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------ validation
     @model_validator(mode="after")
     def _validate_safety_invariants(self) -> Settings:
+        # Basic risk-config sanity for ALL modes (defence against footguns).
+        if self.account_starting_capital_usd <= 0:
+            raise ValueError("ACCOUNT_STARTING_CAPITAL_USD must be positive")
+        if self.risk_per_trade_pct <= 0:
+            raise ValueError("RISK_PER_TRADE_PCT must be positive")
+        for name in ("max_daily_loss_pct", "max_weekly_loss_pct", "max_total_drawdown_pct"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name.upper()} must not be negative")
+        if self.max_leverage < 1:
+            raise ValueError("MAX_LEVERAGE must be >= 1")
+
         # Instance isolation: required for every non-backtest mode.
         if self.requires_instance_isolation and not self.bot_instance_id.strip():
             raise ValueError(

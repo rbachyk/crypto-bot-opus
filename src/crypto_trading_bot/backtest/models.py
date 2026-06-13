@@ -11,6 +11,8 @@ from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
+from crypto_trading_bot.serialization import decimal_str
+
 
 class ExitReason(StrEnum):
     stop_loss = "stop_loss"
@@ -93,20 +95,20 @@ class BacktestTrade:
             "side": self.side,
             "entry_time": self.entry_time.isoformat(),
             "exit_time": self.exit_time.isoformat(),
-            "entry_price": str(self.entry_price),
-            "exit_price": str(self.exit_price),
-            "quantity": str(self.quantity),
-            "stop_loss": str(self.stop_loss),
-            "take_profit": str(self.take_profit),
-            "gross_pnl": str(self.gross_pnl),
-            "fees": str(self.fees),
-            "slippage_cost": str(self.slippage_cost),
-            "spread_cost": str(self.spread_cost),
-            "net_pnl": str(self.net_pnl),
-            "initial_risk": str(self.initial_risk),
-            "r_multiple": str(self.r_multiple),
-            "planned_rr": str(self.planned_rr),
-            "realized_rr": str(self.realized_rr),
+            "entry_price": decimal_str(self.entry_price),
+            "exit_price": decimal_str(self.exit_price),
+            "quantity": decimal_str(self.quantity),
+            "stop_loss": decimal_str(self.stop_loss),
+            "take_profit": decimal_str(self.take_profit),
+            "gross_pnl": decimal_str(self.gross_pnl),
+            "fees": decimal_str(self.fees),
+            "slippage_cost": decimal_str(self.slippage_cost),
+            "spread_cost": decimal_str(self.spread_cost),
+            "net_pnl": decimal_str(self.net_pnl),
+            "initial_risk": decimal_str(self.initial_risk),
+            "r_multiple": decimal_str(self.r_multiple),
+            "planned_rr": decimal_str(self.planned_rr),
+            "realized_rr": decimal_str(self.realized_rr),
             "bars_held": self.bars_held,
             "exit_reason": self.exit_reason.value,
             "ambiguous": self.ambiguous,

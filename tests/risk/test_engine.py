@@ -165,6 +165,21 @@ def test_risk_too_large_rejects() -> None:
     assert d.reason is RejectReason.risk_too_large
 
 
+def test_default_risk_used_when_unspecified() -> None:
+    # requested_risk_pct=None -> the engine uses the configured default (0.5%).
+    d = RiskEngine().evaluate(long_proposal(requested_risk_pct=None), good_account())
+    assert d.approved is True
+    assert d.approved_quantity == D("0.025000")
+
+
+def test_explicit_zero_requested_risk_is_rejected_not_silently_defaulted() -> None:
+    # Decimal('0') is falsy but NOT None: an explicit 0% must produce zero size and
+    # be rejected, never silently sized at the default (regression for `or` vs `is`).
+    d = RiskEngine().evaluate(long_proposal(requested_risk_pct=D("0")), good_account())
+    assert d.approved is False
+    assert d.reason is RejectReason.min_order_size_violates_risk
+
+
 def test_excessive_leverage_rejects() -> None:
     d = RiskEngine().evaluate(long_proposal(leverage=D("5")), good_account())
     assert d.reason is RejectReason.leverage_too_high

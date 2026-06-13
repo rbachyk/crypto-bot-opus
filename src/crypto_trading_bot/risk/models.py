@@ -15,6 +15,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from crypto_trading_bot.domain.enums import PositionSide, RejectReason
+from crypto_trading_bot.serialization import decimal_str
 
 if TYPE_CHECKING:
     from crypto_trading_bot.strategies.base import Signal
@@ -159,11 +160,9 @@ class RiskDecision:
             "side": self.side.value,
             "reason": self.reason.value if self.reason else None,
             "detail": self.detail,
-            "approved_quantity": (
-                str(self.approved_quantity) if self.approved_quantity is not None else None
-            ),
-            "risk_amount": str(self.risk_amount) if self.risk_amount is not None else None,
-            "stop_distance": str(self.stop_distance) if self.stop_distance is not None else None,
-            "notional": str(self.notional) if self.notional is not None else None,
-            "leverage": str(self.leverage) if self.leverage is not None else None,
+            "approved_quantity": decimal_str(self.approved_quantity),
+            "risk_amount": decimal_str(self.risk_amount),
+            "stop_distance": decimal_str(self.stop_distance),
+            "notional": decimal_str(self.notional),
+            "leverage": decimal_str(self.leverage),
         }
