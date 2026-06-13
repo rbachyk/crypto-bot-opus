@@ -1,0 +1,110 @@
+# crypto-trading-bot — Claude Opus implementation
+
+An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
+
+> **This is the Opus implementation.** The Codex (`crypto-trading-bot-codex`) and
+> Claude (`crypto-trading-bot-claude`) implementations are **separate codebases**.
+> Clean A/B/C comparison requires **separate Bybit demo accounts or subaccounts**;
+> running multiple implementations against the same account and symbol is **unsafe**
+> for clean comparison (see [`docs/ab_comparison.md`](docs/ab_comparison.md)).
+
+The product name is `crypto-trading-bot` and the Python package is
+`crypto_trading_bot` (the package is **not** renamed to include "opus").
+
+## Status — Phase 0 & Phase 1 only
+
+Implemented so far:
+
+- Repository scaffold + master plan docs (Phase 0).
+- Python project skeleton, typed/validated settings, structured logging, core
+  domain enums/models, deterministic pre-trade gates, instance-isolation and
+  order-ownership checks, and a safety test suite (Phase 1).
+
+**Not yet implemented** (planned — do not assume these exist):
+database persistence, market-data ingestion, backtester, risk-sizing engine,
+paper/shadow execution, exchange execution, Bybit private API, order placement,
+the dashboard, live trading, and machine learning. See
+[`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
+
+## Safety at a glance
+
+- **Mainnet trading is disabled by default.** It requires *every* hard gate:
+  `ENVIRONMENT=mainnet`, `TRADING_MODE=live_mainnet`,
+  `ENABLE_MAINNET_TRADING=true`,
+  `MAINNET_ACKNOWLEDGEMENT="I understand this can lose real money"`, valid mainnet
+  API keys (no withdrawal permission), conservative risk config, emergency stop
+  inactive — all enforced at settings-construction time.
+- Safe modes only by default: `backtest`, `paper`, `shadow`, `bybit_demo`.
+- Conservative defaults sized for a **~$100** account.
+- Secrets come only from environment variables / excluded secret files and are
+  never printed by status output or logs.
+
+See [`docs/safety.md`](docs/safety.md) for the full rule set.
+
+## Default instance values (Opus)
+
+| Setting | Value |
+| --- | --- |
+| `BOT_INSTANCE_ID` | `opus` |
+| `BOT_NAME` | `crypto-trading-bot-opus` |
+| `ORDER_CLIENT_ID_PREFIX` | `CBOT_OPUS` |
+| `API_PORT` | `8003` |
+| `DASHBOARD_PORT` | `8503` |
+| `PUBLIC_DASHBOARD_URL` | `https://crypto-bot-opus.datonum.com` |
+
+The bot only manages orders whose client-order-ID carries its own prefix and
+rejects foreign prefixes such as `CBOT_CODEX` and `CBOT_CLAUDE`.
+
+## Requirements
+
+- Python **3.11+**
+- [`uv`](https://docs.astral.sh/uv/) (recommended)
+
+## Quickstart
+
+```bash
+# Create an isolated environment and install with dev tooling
+uv venv --python 3.11
+uv pip install -e '.[dev]'
+
+# Configure (copy and edit — never commit your real .env)
+cp .env.example .env
+
+# Validate config and print the SAFE public status (no secrets, no orders)
+uv run crypto-trading-bot
+
+# Lint, type-check, and test
+uv run ruff check .
+uv run mypy
+uv run pytest
+```
+
+`uv run crypto-trading-bot` loads settings, runs all safety validation, and prints
+the safe public config plus the current mainnet-gate status. It never places
+orders.
+
+## Project layout
+
+```
+src/crypto_trading_bot/
+  config/        # typed Settings + safety validation
+  domain/        # enums + lightweight models (no I/O)
+  safety/        # deterministic pre-trade gates + order-ownership checks
+  logging_config.py
+  cli.py
+tests/           # safety-focused test suite
+docs/            # master plan, architecture, safety, A/B/C, VPS/Caddy, ...
+```
+
+## Deployment (planned)
+
+The Opus dashboard/API will run on the VPS behind Caddy at
+`https://crypto-bot-opus.datonum.com`. Raw dashboard/API ports must **not** be
+exposed publicly; Docker host ports bind to `127.0.0.1` only and Caddy reverse
+proxies to those localhost ports with both Caddy Basic Auth and app-level auth.
+See [`docs/vps_caddy_cloudflare.md`](docs/vps_caddy_cloudflare.md). The dashboard
+itself is not implemented yet.
+
+## License
+
+Proprietary — all rights reserved.
