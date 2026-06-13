@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from crypto_trading_bot.backtest.engine import BacktestEngine
@@ -29,6 +30,15 @@ from crypto_trading_bot.domain.market_data import Timeframe, validate_symbol
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
 
 
+def _parse_dt(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the baseline backtest.")
     parser.add_argument("--source", choices=["db", "fixture"], default="db")
@@ -36,6 +46,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--symbol", default="ETHUSDT")
     parser.add_argument("--timeframe", default="1m", choices=[t.value for t in Timeframe])
     parser.add_argument("--exchange", default="bybit")
+    parser.add_argument("--start", default=None, help="ISO-8601 UTC window start (db source)")
+    parser.add_argument("--end", default=None, help="ISO-8601 UTC window end (db source)")
     parser.add_argument("--fast-period", type=int, default=10)
     parser.add_argument("--slow-period", type=int, default=30)
     parser.add_argument("--stop-pct", default="0.01")
@@ -54,7 +66,14 @@ def main(argv: list[str] | None = None) -> int:
         if not args.fixture_file:
             print("--fixture-file is required when --source fixture", file=sys.stderr)
             return 2
-        candles = load_klines_from_json(args.fixture_file)
+        try:
+            candles = load_klines_from_json(args.fixture_file)
+        except FileNotFoundError:
+            print(f"Fixture file not found: {args.fixture_file}", file=sys.stderr)
+            return 2
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"Invalid fixture file {args.fixture_file!r}: {exc}", file=sys.stderr)
+            return 2
     else:
         from crypto_trading_bot.data.repository import MarketKlineRepository
         from crypto_trading_bot.db.session import Database
@@ -67,7 +86,14 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with database.session() as session:
                 repository = MarketKlineRepository(session)
-                candles = klines_from_repository(repository, args.exchange, symbol, timeframe)
+                candles = klines_from_repository(
+                    repository,
+                    args.exchange,
+                    symbol,
+                    timeframe,
+                    start=_parse_dt(args.start),
+                    end=_parse_dt(args.end),
+                )
         finally:
             database.dispose()
 
