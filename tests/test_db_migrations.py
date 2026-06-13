@@ -1,0 +1,71 @@
+"""Tests proving the Alembic migrations run (upgrade and downgrade)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from alembic import command
+from sqlalchemy import create_engine, inspect
+
+from tests.conftest import alembic_config
+
+EXPECTED_TABLES = {
+    "orders",
+    "fills",
+    "positions",
+    "closed_trades",
+    "strategy_signals",
+    "strategy_decisions",
+    "risk_decisions",
+    "account_snapshots",
+    "performance_snapshots",
+    "audit_events",
+    "config_snapshots",
+}
+
+
+def _sqlite_url(tmp_path: Path) -> str:
+    return f"sqlite:///{tmp_path / 'migrate.db'}"
+
+
+def test_upgrade_creates_all_tables(tmp_path: Path) -> None:
+    url = _sqlite_url(tmp_path)
+    command.upgrade(alembic_config(url), "head")
+
+    engine = create_engine(url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+
+    assert EXPECTED_TABLES.issubset(tables)
+    assert "alembic_version" in tables
+
+
+def test_decimal_columns_are_lossless_text_on_sqlite(tmp_path: Path) -> None:
+    # On SQLite the Decimal columns must be text (not NUMERIC) to avoid float coercion.
+    url = _sqlite_url(tmp_path)
+    command.upgrade(alembic_config(url), "head")
+
+    engine = create_engine(url)
+    try:
+        cols = {c["name"]: c["type"] for c in inspect(engine).get_columns("orders")}
+    finally:
+        engine.dispose()
+
+    assert "VARCHAR" in str(cols["quantity"]).upper()
+
+
+def test_downgrade_drops_all_tables(tmp_path: Path) -> None:
+    url = _sqlite_url(tmp_path)
+    cfg = alembic_config(url)
+    command.upgrade(cfg, "head")
+    command.downgrade(cfg, "base")
+
+    engine = create_engine(url)
+    try:
+        tables = set(inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+
+    assert EXPECTED_TABLES.isdisjoint(tables)

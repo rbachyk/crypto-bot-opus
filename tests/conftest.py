@@ -7,13 +7,21 @@ arguments (init kwargs have the highest priority in pydantic-settings).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import pytest
+from alembic import command
+from alembic.config import Config
+from sqlalchemy.orm import Session
 
 from crypto_trading_bot.config.settings import REQUIRED_MAINNET_ACKNOWLEDGEMENT, Settings
+from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.enums import Environment, TradingMode
+
+# Project root (one level up from this tests/ directory).
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def make_settings(**overrides: Any) -> Settings:
@@ -48,3 +56,55 @@ def make_valid_mainnet_settings(**overrides: Any) -> Settings:
 @pytest.fixture()
 def settings_factory() -> Callable[..., Settings]:
     return make_settings
+
+
+# --------------------------------------------------------------------------- db
+def alembic_config(url: str) -> Config:
+    """Build an Alembic config pointed at ``url`` (paths anchored to the repo)."""
+    cfg = Config(os.path.join(_PROJECT_ROOT, "alembic.ini"))
+    cfg.set_main_option("script_location", os.path.join(_PROJECT_ROOT, "migrations"))
+    cfg.set_main_option("sqlalchemy.url", url)
+    return cfg
+
+
+@pytest.fixture(scope="session")
+def database_url(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """Resolve the test database URL.
+
+    Uses ``TEST_DATABASE_URL`` when set (e.g. a Postgres DSN in CI), otherwise a
+    throwaway on-disk SQLite database. ``DecimalType`` preserves Decimal exactly
+    on both backends, so SQLite is sufficient to prove precision.
+    """
+    explicit = os.environ.get("TEST_DATABASE_URL")
+    if explicit:
+        return explicit
+    db_file = tmp_path_factory.mktemp("db") / "test.db"
+    return f"sqlite:///{db_file}"
+
+
+@pytest.fixture(scope="session")
+def migrated_database(database_url: str) -> Iterator[Database]:
+    """A Database whose schema is built by running Alembic migrations to head."""
+    command.upgrade(alembic_config(database_url), "head")
+    db = Database(database_url)
+    try:
+        yield db
+    finally:
+        db.dispose()
+
+
+@pytest.fixture()
+def session(migrated_database: Database) -> Iterator[Session]:
+    """A transactional session rolled back after each test for isolation."""
+    connection = migrated_database.engine.connect()
+    transaction = connection.begin()
+    db_session = Session(bind=connection, expire_on_commit=False)
+    try:
+        yield db_session
+    finally:
+        db_session.close()
+        # A failed flush (e.g. an expected IntegrityError) may already have rolled
+        # the transaction back and deassociated it from the connection.
+        if transaction.is_active:
+            transaction.rollback()
+        connection.close()

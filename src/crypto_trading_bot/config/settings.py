@@ -90,6 +90,14 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_json: bool = True
 
+    # --- Database (Phase 2) -------------------------------------------------
+    # A full SQLAlchemy URL, e.g.
+    #   postgresql+psycopg://user:pass@localhost:5432/crypto_trading_bot_opus
+    # Treated as a secret because it may embed a password; never persisted or
+    # returned by safe_public_config().
+    database_url: SecretStr | None = None
+    database_echo: bool = False
+
     # ----------------------------------------------------------------- props
     @property
     def requires_instance_isolation(self) -> bool:
@@ -240,7 +248,20 @@ class Settings(BaseSettings):
             "public_dashboard_url": self.public_dashboard_url,
             "has_exchange_credentials": _secret_present(self.bybit_api_key)
             and _secret_present(self.bybit_api_secret),
+            # Only whether a database is configured — never the URL/credentials.
+            "has_database_url": self.database_url is not None,
         }
+
+    def database_dsn(self) -> str:
+        """Return the configured SQLAlchemy database URL.
+
+        Raises if no database is configured. The raw value (which may contain a
+        password) is intentionally only available through this explicit call and
+        is never included in :meth:`safe_public_config`.
+        """
+        if self.database_url is None:
+            raise ValueError("DATABASE_URL is not configured")
+        return self.database_url.get_secret_value()
 
 
 @lru_cache(maxsize=1)

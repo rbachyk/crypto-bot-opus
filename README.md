@@ -59,6 +59,8 @@ rejects foreign prefixes such as `CBOT_CODEX` and `CBOT_CLAUDE`.
 
 - Python **3.11+**
 - [`uv`](https://docs.astral.sh/uv/) (recommended)
+- **PostgreSQL** for persistence (Phase 2). The test suite defaults to a
+  throwaway SQLite file, so a database is not required just to run tests.
 
 ## Quickstart
 
@@ -83,6 +85,34 @@ uv run pytest
 the safe public config plus the current mainnet-gate status. It never places
 orders.
 
+## Database & migrations (Phase 2)
+
+Set `DATABASE_URL` in your `.env` (it is treated as a secret and never printed),
+then run Alembic migrations. The URL is supplied to Alembic at runtime, so no
+credentials live in `alembic.ini`.
+
+```bash
+# Example local Postgres for the Opus instance (use its OWN database — do not
+# share with the codex/claude instances)
+createdb crypto_trading_bot_opus
+export DATABASE_URL="postgresql+psycopg://USER:PASSWORD@localhost:5432/crypto_trading_bot_opus"
+
+# Apply migrations
+uv run alembic upgrade head
+
+# Roll back if needed
+uv run alembic downgrade -1
+```
+
+Money/price/quantity/fee/P&L/risk values are stored Decimal-exact
+(`NUMERIC(38,18)` on Postgres). See [`docs/data_model.md`](docs/data_model.md) for
+the full schema. Tests use SQLite by default; set `TEST_DATABASE_URL` to run them
+against Postgres instead:
+
+```bash
+TEST_DATABASE_URL="postgresql+psycopg://USER@localhost:5432/cbot_opus_test" uv run pytest
+```
+
 ## Project layout
 
 ```
@@ -90,10 +120,12 @@ src/crypto_trading_bot/
   config/        # typed Settings + safety validation
   domain/        # enums + lightweight models (no I/O)
   safety/        # deterministic pre-trade gates + order-ownership checks
+  db/            # SQLAlchemy models, Decimal-safe types, repositories, session
   logging_config.py
   cli.py
-tests/           # safety-focused test suite
-docs/            # master plan, architecture, safety, A/B/C, VPS/Caddy, ...
+migrations/      # Alembic env + versioned migrations
+tests/           # safety + persistence test suite
+docs/            # master plan, architecture, safety, data model, A/B/C, VPS/Caddy
 ```
 
 ## Deployment (planned)

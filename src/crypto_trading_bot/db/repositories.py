@@ -1,0 +1,222 @@
+"""Repositories: thin, typed data-access objects over a SQLAlchemy session.
+
+Repositories never read or write secrets. ``ConfigSnapshotRepository`` actively
+rejects any secret-like key, so a caller cannot accidentally persist an API key,
+password, or the mainnet acknowledgement phrase.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any, Generic, TypeVar
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from crypto_trading_bot.db.base import RecordBase
+from crypto_trading_bot.db.models import (
+    AccountSnapshot,
+    AuditEvent,
+    ClosedTrade,
+    ConfigSnapshot,
+    Fill,
+    Order,
+    PerformanceSnapshot,
+    Position,
+    RiskDecision,
+    StrategyDecision,
+    StrategySignal,
+)
+
+ModelT = TypeVar("ModelT", bound=RecordBase)
+
+# Substrings that must never appear as keys in persisted config/status payloads.
+_SECRET_KEY_PATTERNS = (
+    "password",
+    "secret",
+    "api_key",
+    "apikey",
+    "token",
+    "acknowledg",
+    "private",
+    "credential",
+    "passwd",
+    "database_url",
+    "dsn",
+)
+
+
+def assert_no_secret_keys(payload: dict[str, Any]) -> None:
+    """Reject persisting apparent secret *values* (recursively).
+
+    The guard is a backstop against accidentally handing a raw settings dump to a
+    repository. It rejects:
+
+    * any ``SecretStr`` value, regardless of key; and
+    * a non-empty *string* value under a secret-like key (e.g. ``api_key``,
+      ``password``, ``database_url``).
+
+    Boolean indicators such as ``has_database_url`` or ``has_exchange_credentials``
+    are explicitly allowed — they reveal nothing sensitive. Safe public config
+    (``Settings.safe_public_config()``) therefore passes unchanged.
+    """
+    for key, value in payload.items():
+        lowered = str(key).lower()
+        key_is_secretish = any(pattern in lowered for pattern in _SECRET_KEY_PATTERNS)
+        if value.__class__.__name__ == "SecretStr":
+            raise ValueError(f"Refusing to persist SecretStr value for key: {key!r}")
+        if key_is_secretish and isinstance(value, str) and value.strip():
+            raise ValueError(f"Refusing to persist secret-like value for key: {key!r}")
+        if isinstance(value, dict):
+            assert_no_secret_keys(value)
+
+
+class BaseRepository(Generic[ModelT]):
+    """Generic create/read/update access scoped by ``bot_instance_id``."""
+
+    model: type[ModelT]
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def create(self, **kwargs: Any) -> ModelT:
+        obj = self.model(**kwargs)
+        self.session.add(obj)
+        self.session.flush()
+        return obj
+
+    def add(self, obj: ModelT) -> ModelT:
+        self.session.add(obj)
+        self.session.flush()
+        return obj
+
+    def get(self, record_id: str) -> ModelT | None:
+        return self.session.get(self.model, record_id)
+
+    def update(self, obj: ModelT, **changes: Any) -> ModelT:
+        for field, value in changes.items():
+            setattr(obj, field, value)
+        self.session.flush()
+        return obj
+
+    def list(
+        self,
+        *,
+        bot_instance_id: str | None = None,
+        limit: int = 100,
+        newest_first: bool = True,
+        **filters: Any,
+    ) -> list[ModelT]:
+        stmt = select(self.model)
+        if bot_instance_id is not None:
+            stmt = stmt.where(self.model.bot_instance_id == bot_instance_id)
+        for field, value in filters.items():
+            stmt = stmt.where(getattr(self.model, field) == value)
+        order_col = self.model.created_at
+        stmt = stmt.order_by(order_col.desc() if newest_first else order_col.asc())
+        stmt = stmt.limit(limit)
+        return list(self.session.scalars(stmt).all())
+
+    def count(self, *, bot_instance_id: str | None = None, **filters: Any) -> int:
+        stmt = select(func.count()).select_from(self.model)
+        if bot_instance_id is not None:
+            stmt = stmt.where(self.model.bot_instance_id == bot_instance_id)
+        for field, value in filters.items():
+            stmt = stmt.where(getattr(self.model, field) == value)
+        return int(self.session.scalar(stmt) or 0)
+
+
+class OrderRepository(BaseRepository[Order]):
+    model = Order
+
+    def get_by_client_order_id(self, client_order_id: str) -> Order | None:
+        stmt = select(Order).where(Order.client_order_id == client_order_id)
+        return self.session.scalars(stmt).first()
+
+
+class FillRepository(BaseRepository[Fill]):
+    model = Fill
+
+    def for_order(self, order_id: str) -> Sequence[Fill]:
+        stmt = select(Fill).where(Fill.order_id == order_id).order_by(Fill.created_at.asc())
+        return list(self.session.scalars(stmt).all())
+
+
+class PositionRepository(BaseRepository[Position]):
+    model = Position
+
+    def open_positions(self, *, bot_instance_id: str) -> list[Position]:
+        return self.list(bot_instance_id=bot_instance_id, is_open=True)
+
+
+class ClosedTradeRepository(BaseRepository[ClosedTrade]):
+    model = ClosedTrade
+
+
+class StrategySignalRepository(BaseRepository[StrategySignal]):
+    model = StrategySignal
+
+
+class StrategyDecisionRepository(BaseRepository[StrategyDecision]):
+    model = StrategyDecision
+
+
+class RiskDecisionRepository(BaseRepository[RiskDecision]):
+    model = RiskDecision
+
+
+class AccountSnapshotRepository(BaseRepository[AccountSnapshot]):
+    model = AccountSnapshot
+
+
+class PerformanceSnapshotRepository(BaseRepository[PerformanceSnapshot]):
+    model = PerformanceSnapshot
+
+
+class AuditEventRepository(BaseRepository[AuditEvent]):
+    model = AuditEvent
+
+    def record(
+        self,
+        *,
+        bot_instance_id: str,
+        event_type: str,
+        message: str,
+        severity: str = "info",
+        trading_mode: str | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> AuditEvent:
+        if context is not None:
+            assert_no_secret_keys(context)
+        return self.create(
+            bot_instance_id=bot_instance_id,
+            event_type=event_type,
+            message=message,
+            severity=severity,
+            trading_mode=trading_mode,
+            context=context,
+        )
+
+    def by_type(self, event_type: str, *, bot_instance_id: str | None = None) -> list[AuditEvent]:
+        return self.list(bot_instance_id=bot_instance_id, event_type=event_type)
+
+
+class ConfigSnapshotRepository(BaseRepository[ConfigSnapshot]):
+    model = ConfigSnapshot
+
+    def record_safe_config(
+        self,
+        *,
+        bot_instance_id: str,
+        environment: str,
+        trading_mode: str,
+        config: dict[str, Any],
+    ) -> ConfigSnapshot:
+        """Persist a *safe* config snapshot, rejecting secret-like keys."""
+        assert_no_secret_keys(config)
+        return self.create(
+            bot_instance_id=bot_instance_id,
+            environment=environment,
+            trading_mode=trading_mode,
+            config=config,
+        )

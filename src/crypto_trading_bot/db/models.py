@@ -1,0 +1,215 @@
+"""SQLAlchemy ORM models for core operational records (Phase 2).
+
+These are *persistence records*, not execution logic. They describe the shape of
+data the bot will write in later phases (orders, fills, positions, trades,
+strategy/risk decisions, snapshots, audit). No order is placed and no exchange is
+contacted here.
+
+Conventions:
+
+* enum-like fields are stored as their string ``value`` for portability;
+* all money/price/quantity/fee/P&L/risk fields use :class:`DecimalType`;
+* every model inherits ``id`` / ``bot_instance_id`` / ``created_at`` from
+  :class:`RecordBase`.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from crypto_trading_bot.db.base import RecordBase
+from crypto_trading_bot.db.types import JSON_TYPE, DecimalType
+
+
+class Order(RecordBase):
+    __tablename__ = "orders"
+
+    client_order_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    exchange_order_id: Mapped[str | None] = mapped_column(String(64))
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    order_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="new")
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    price: Mapped[Decimal | None] = mapped_column(DecimalType())
+    stop_price: Mapped[Decimal | None] = mapped_column(DecimalType())
+    quantity: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    filled_quantity: Mapped[Decimal] = mapped_column(
+        DecimalType(), nullable=False, default=Decimal("0")
+    )
+    strategy_name: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Fill(RecordBase):
+    __tablename__ = "fills"
+
+    order_id: Mapped[str | None] = mapped_column(ForeignKey("orders.id"), index=True)
+    exec_id: Mapped[str | None] = mapped_column(String(64))
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    price: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    fee: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False, default=Decimal("0"))
+    fee_currency: Mapped[str | None] = mapped_column(String(16))
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    filled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class Position(RecordBase):
+    __tablename__ = "positions"
+
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    quantity: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    entry_price: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    leverage: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False, default=Decimal("1"))
+    liquidation_price: Mapped[Decimal | None] = mapped_column(DecimalType())
+    unrealized_pnl: Mapped[Decimal] = mapped_column(
+        DecimalType(), nullable=False, default=Decimal("0")
+    )
+    realized_pnl: Mapped[Decimal] = mapped_column(
+        DecimalType(), nullable=False, default=Decimal("0")
+    )
+    is_open: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ClosedTrade(RecordBase):
+    """A fully closed trade with realized economics (planned vs realized RR)."""
+
+    __tablename__ = "closed_trades"
+
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    side: Mapped[str] = mapped_column(String(8), nullable=False)
+    strategy_name: Mapped[str | None] = mapped_column(String(64), index=True)
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    quantity: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    entry_price: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    exit_price: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    gross_pnl: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    fees: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False, default=Decimal("0"))
+    funding: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False, default=Decimal("0"))
+    net_pnl: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    initial_risk: Mapped[Decimal | None] = mapped_column(DecimalType())
+    r_multiple: Mapped[Decimal | None] = mapped_column(DecimalType())
+    planned_rr: Mapped[Decimal | None] = mapped_column(DecimalType())
+    realized_rr: Mapped[Decimal | None] = mapped_column(DecimalType())
+    opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class StrategySignal(RecordBase):
+    __tablename__ = "strategy_signals"
+
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    strategy_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    timeframe: Mapped[str | None] = mapped_column(String(8))
+    signal_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    strength: Mapped[Decimal | None] = mapped_column(DecimalType())
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+
+class StrategyDecision(RecordBase):
+    __tablename__ = "strategy_decisions"
+
+    signal_id: Mapped[str | None] = mapped_column(ForeignKey("strategy_signals.id"), index=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    strategy_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    side: Mapped[str | None] = mapped_column(String(8))
+    proposed_entry: Mapped[Decimal | None] = mapped_column(DecimalType())
+    proposed_stop: Mapped[Decimal | None] = mapped_column(DecimalType())
+    proposed_target: Mapped[Decimal | None] = mapped_column(DecimalType())
+    rationale: Mapped[str | None] = mapped_column(String(512))
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+
+
+class RiskDecision(RecordBase):
+    """Outcome of the deterministic risk engine for a proposed trade."""
+
+    __tablename__ = "risk_decisions"
+
+    strategy_decision_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_decisions.id"), index=True
+    )
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    approved: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    reject_reason: Mapped[str | None] = mapped_column(String(48))
+    requested_risk: Mapped[Decimal | None] = mapped_column(DecimalType())
+    approved_quantity: Mapped[Decimal | None] = mapped_column(DecimalType())
+    stop_price: Mapped[Decimal | None] = mapped_column(DecimalType())
+    account_equity: Mapped[Decimal | None] = mapped_column(DecimalType())
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+
+
+class AccountSnapshot(RecordBase):
+    __tablename__ = "account_snapshots"
+
+    equity: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    balance: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    unrealized_pnl: Mapped[Decimal] = mapped_column(
+        DecimalType(), nullable=False, default=Decimal("0")
+    )
+    realized_pnl_today: Mapped[Decimal] = mapped_column(
+        DecimalType(), nullable=False, default=Decimal("0")
+    )
+    open_positions: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+
+
+class PerformanceSnapshot(RecordBase):
+    __tablename__ = "performance_snapshots"
+
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    period_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    period_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    net_profit: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False, default=Decimal("0"))
+    gross_profit: Mapped[Decimal] = mapped_column(
+        DecimalType(), nullable=False, default=Decimal("0")
+    )
+    gross_loss: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False, default=Decimal("0"))
+    total_fees: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False, default=Decimal("0"))
+    trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    win_rate: Mapped[Decimal | None] = mapped_column(DecimalType())
+    expectancy: Mapped[Decimal | None] = mapped_column(DecimalType())
+    expectancy_r: Mapped[Decimal | None] = mapped_column(DecimalType())
+    profit_factor: Mapped[Decimal | None] = mapped_column(DecimalType())
+    max_drawdown: Mapped[Decimal | None] = mapped_column(DecimalType())
+    max_drawdown_pct: Mapped[Decimal | None] = mapped_column(DecimalType())
+
+
+class AuditEvent(RecordBase):
+    __tablename__ = "audit_events"
+
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False, default="info")
+    message: Mapped[str] = mapped_column(String(1024), nullable=False)
+    trading_mode: Mapped[str | None] = mapped_column(String(16))
+    context: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+
+class ConfigSnapshot(RecordBase):
+    """A point-in-time capture of the *safe public* configuration.
+
+    Only non-secret config is ever stored here; the repository rejects any
+    secret-like keys (see ``ConfigSnapshotRepository``).
+    """
+
+    __tablename__ = "config_snapshots"
+
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    config: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
+
+
+# Composite index examples for common query patterns (instance + symbol).
+Index("ix_orders_instance_symbol", Order.bot_instance_id, Order.symbol)
+Index("ix_closed_trades_instance_symbol", ClosedTrade.bot_instance_id, ClosedTrade.symbol)

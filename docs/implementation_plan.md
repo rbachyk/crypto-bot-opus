@@ -21,7 +21,7 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | --- | --- | --- |
 | 0 | Repo setup, master plan, architecture/safety/A-B-C/VPS docs | ✅ Done |
 | 1 | Skeleton, typed settings, logging, domain models, safety tests | ✅ Done |
-| 2 | PostgreSQL, migrations, repositories, operational records | ⬜ Planned |
+| 2 | PostgreSQL, migrations, repositories, operational records | ✅ Done |
 | 3 | Bybit historical + live **public** market data, quality checks | ⬜ Planned |
 | 4 | Baseline backtester, strategy interface, cost/fill model, metrics | ⬜ Planned |
 | 5 | Deterministic risk engine, sizing, loss limits, stale/spread filters | ⬜ Planned |
@@ -60,12 +60,35 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 All money/price/quantity/fee/risk values use `decimal.Decimal`. Secrets use
 `SecretStr` and never appear in logs or `safe_public_config()`.
 
+## What Phase 2 delivered
+
+- `src/crypto_trading_bot/db/` — SQLAlchemy 2.x persistence:
+  - `base.py` (`Base`, `RecordBase` with `id`/`bot_instance_id`/`created_at`),
+  - `types.py` (`DecimalType` — `NUMERIC(38,18)` on Postgres, lossless text on
+    SQLite — and `json_type()`),
+  - `models.py` (orders, fills, positions, closed_trades, strategy_signals,
+    strategy_decisions, risk_decisions, account_snapshots, performance_snapshots,
+    audit_events, config_snapshots),
+  - `session.py` (`Database` engine/session helper),
+  - `repositories.py` (generic + per-table repositories; secret-rejecting config
+    and audit writes).
+- `migrations/` + `alembic.ini` — Alembic env and `0001_initial` baseline
+  migration; DB URL injected at runtime (never committed). `alembic check` shows
+  no drift vs. the ORM models.
+- `Settings` gained `DATABASE_URL` (a `SecretStr`, excluded from
+  `safe_public_config()`) and `DATABASE_ECHO`; `database_dsn()` accessor added.
+- Tests: migrations up/down, repository CRUD, Decimal precision (to `1e-18`,
+  incl. negatives), `bot_instance_id` presence + `NOT NULL` enforcement, audit
+  store/query, secret-hygiene on persistence, and a Phase 0/1 safety regression
+  suite. Verified on both SQLite and PostgreSQL.
+
 ## Explicitly out of scope right now
 
-Database persistence, market-data ingestion, backtester, risk-sizing engine,
-paper/shadow execution, exchange execution, Bybit private API, order placement,
-dashboard implementation, machine learning, and additional strategies. These are
-**(planned)** for later phases.
+Market-data ingestion, backtester, risk-sizing engine, paper/shadow execution,
+exchange execution, Bybit private API, order placement, dashboard implementation,
+machine learning, and additional strategies. These are **(planned)** for later
+phases. (Phase 2 added persistence *records* only — nothing writes live trading
+data yet.)
 
 ## Working protocol (per task)
 
@@ -76,6 +99,7 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 2 — Database & persistence**: introduce PostgreSQL, Alembic migrations, and
-repositories for operational records, with `bot_instance_id` on every row and clean
-isolation from the Codex/Claude instances (separate DB/credentials).
+**Phase 3 — Market data**: Bybit historical + live **public** data collection
+(OHLCV 1m/5m/15m/1h, ticker, mark price, best bid/ask, funding, open interest where
+available), normalized into deterministic, replayable events with data-quality
+checks. Public data only — no private API, no order placement.
