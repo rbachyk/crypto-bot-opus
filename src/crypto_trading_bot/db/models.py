@@ -103,6 +103,8 @@ class ClosedTrade(RecordBase):
     realized_rr: Mapped[Decimal | None] = mapped_column(DecimalType())
     opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Market regime at entry (Phase 11); nullable for legacy/no-detector rows.
+    regime: Mapped[str | None] = mapped_column(String(32), index=True)
 
 
 class StrategySignal(RecordBase):
@@ -115,6 +117,8 @@ class StrategySignal(RecordBase):
     strength: Mapped[Decimal | None] = mapped_column(DecimalType())
     trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
     payload: Mapped[dict | None] = mapped_column(JSON_TYPE)
+    # Market regime when the signal was generated (Phase 11); nullable.
+    regime: Mapped[str | None] = mapped_column(String(32), index=True)
 
 
 class StrategyDecision(RecordBase):
@@ -130,6 +134,8 @@ class StrategyDecision(RecordBase):
     proposed_target: Mapped[Decimal | None] = mapped_column(DecimalType())
     rationale: Mapped[str | None] = mapped_column(String(512))
     trading_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    # Market regime at decision time (Phase 11); nullable.
+    regime: Mapped[str | None] = mapped_column(String(32), index=True)
 
 
 class RiskDecision(RecordBase):

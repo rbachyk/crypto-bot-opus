@@ -172,8 +172,20 @@ Phase 10 sharpened the backtester's **measurement quality** (no new strategies):
   one after-cost row per config; a dispersion summary flags fragile/parameter-
   dependent "edge". It is a diagnostic, **not** an optimizer.
 - **Breakdowns** (`analytics/breakdowns.py`): performance by side / strategy /
-  strategy-version / session(hour). `by_regime` is wired but populated only once
-  regime detection lands in Phase 11.
+  strategy-version / session(hour) / regime. `by_regime` is populated as of Phase 11.
+
+### Market regime detection (`features/regime.py`) — Phase 11
+
+A rule-based `RegimeDetector` that **classifies and explains only** — it never places
+orders and never overrides the deterministic risk engine. From OHLCV it computes
+analytical features (returns, realized vol, ATR/ATR%, range ratio, SMA trend strength,
+EMA slope, body/wick ratio, volume z-score) and a priority-ordered threshold classifier
+returns one of nine `MarketRegime` values (five tradeable, four non-tradeable). It is
+**deterministic + no-look-ahead** (classification depends only on the slice passed in;
+warmup/empty → safe `no_trade`). The backtest engine and paper/shadow runner optionally
+take a detector and tag the regime at the **decision bar** onto decisions and closed
+trades (migration `0004`). The dashboard exposes `GET /regime` (current snapshot) and
+`GET /performance/by-regime`. Strategy *gating* on regime is deferred to Phase 12.
 
 ### Paper & shadow trading (`execution/`, `risk/`) — Phases 5–6
 

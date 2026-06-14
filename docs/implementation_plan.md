@@ -30,7 +30,8 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 8 | Bybit **demo** execution, order lifecycle, reconciliation, flatten | ✅ Done |
 | 9 | VPS deployment, Docker Compose, Caddy/Cloudflare, localhost-only ports | ✅ Done |
 | 10 | Execution-aware backtesting: bps costs+funding, OOS split, sensitivity, breakdowns | ✅ Done |
-| 11+ | Regime detection, strategy router, controlled learning, multi-pair, mainnet prep | ⬜ Planned |
+| 11 | Market regime detection v1 (rule-based, deterministic, no-look-ahead) | ✅ Done |
+| 12+ | Strategy router (regime-gated), controlled learning, multi-pair, mainnet prep | ⬜ Planned |
 
 ## What Phase 0 delivered
 
@@ -302,10 +303,45 @@ Execution-aware **measurement quality** improvements to the existing backtester
 > regime detection (Phase 11), no ML, no mainnet. Net P&L is **after** all estimated
 > costs; positive backtests still do **not** prove live profitability.
 
+## What Phase 11 delivered
+
+A **rule-based market regime detector** that *classifies and explains only* — it never
+places orders and never overrides the deterministic risk engine:
+
+- `features/regime.py` — `RegimeDetector` computes analytical features (1/5/15/60-bar
+  returns, realized vol, ATR/ATR%, range ratio, SMA trend strength, EMA slope,
+  body/wick ratio, volume z-score, recent mean volume) from OHLCV only, then a
+  priority-ordered, threshold classifier returns one of nine regimes:
+  `trend_up`, `trend_down`, `range`, `volatility_expansion`, `volatility_compression`
+  (tradeable) and `high_volatility_chop_no_trade`, `low_liquidity_no_trade`,
+  `abnormal_market_no_trade`, `no_trade` (non-tradeable). `MarketRegime.is_tradeable`
+  expresses the gate.
+- **Deterministic + no-look-ahead**: a classification uses only the candle slice passed
+  to it; appending future candles never changes a past label (test-enforced). Empty /
+  warmup history fails safe to a non-tradeable `no_trade` with an `insufficient_data`
+  reason. Features are analytical floats (documented); money stays Decimal.
+- `RegimeSnapshot` carries `regime`, `is_tradeable`, `reason_codes`, and the full
+  `features` dict for inspection. Thresholds are explicit, round, documented defaults —
+  **not** tuned on a sample.
+- **Integration**: the backtest engine and the paper/shadow `TradingRunner` accept an
+  optional `regime_detector` and tag the regime at the **decision bar** onto strategy
+  decisions and closed trades (migration `0004` adds nullable `regime` columns to
+  `strategy_signals`, `strategy_decisions`, `closed_trades`). With no detector the
+  columns stay `NULL`. The Phase 10 `by_regime` breakdown is now populated.
+- **Dashboard** (read-only, auth'd): `GET /regime` returns the current `RegimeSnapshot`
+  classified from the most recent stored klines; `GET /performance/by-regime` groups
+  closed-trade performance by entry regime; `/status` now reports `current_regime` +
+  `regime_snapshot`.
+
+> **Phase 11 is classification, not a new strategy.** No `VolatilityExpansionBreakout`
+> or any new strategy, no ML, no mainnet, no weakened safety gates. Planned features
+> needing data beyond OHLCV (spread bps, VWAP distance, funding proximity,
+> order-book/liquidity depth) are **(planned)**; liquidity currently uses a volume floor.
+
 ## Explicitly out of scope right now
 
-Market regime detection (Phase 11), new advanced strategies, ML, and live mainnet.
-These are **(planned)** for later phases.
+A regime-gated **strategy router** (Phase 12), new advanced strategies, ML, and live
+mainnet. These are **(planned)** for later phases.
 
 ## Working protocol (per task)
 
@@ -316,8 +352,8 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 11 — Market regime detection v1**: a rule-based, inspectable, logged regime
-detector (trend up/down, range, volatility expansion/compression, no-trade regimes)
-using only past/current data, stored with every signal/decision/trade so the Phase
-10 `by_regime` breakdown becomes populated. No-trade regimes block entries. No new
-trading strategies, no ML, no mainnet.
+**Phase 12 — Regime-gated strategy router**: a deterministic router that maps each
+regime to the set of strategies allowed to *propose* in it (no-trade regimes propose
+nothing), still passing every proposal through the unchanged risk engine as final
+authority. Consume the Phase 11 `RegimeSnapshot` at decision time; surface the active
+strategy/regime mapping on the dashboard. No new edge claims, no ML, no mainnet.

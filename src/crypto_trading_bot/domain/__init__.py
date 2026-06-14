@@ -5,6 +5,7 @@ from __future__ import annotations
 from crypto_trading_bot.domain.enums import (
     Environment,
     ExecState,
+    MarketRegime,
     OrderSide,
     PositionSide,
     RejectReason,
@@ -33,6 +34,7 @@ __all__ = [
     "InvalidTimeframeError",
     "Kline",
     "MarketDataError",
+    "MarketRegime",
     "OrderSide",
     "PositionSide",
     "RejectReason",

@@ -32,6 +32,7 @@ from crypto_trading_bot.backtest.models import (
 )
 from crypto_trading_bot.backtest.versioning import config_version
 from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
 
 
@@ -51,6 +52,7 @@ class _OpenPosition:
     quantity: Decimal
     risk_per_unit: Decimal
     rationale: str
+    regime: str | None = None  # market regime at the decision bar (Phase 11)
 
 
 @dataclass(frozen=True)
@@ -89,10 +91,13 @@ class BacktestEngine:
         *,
         cost_model: ConservativeCostModel | None = None,
         config: BacktestConfig | None = None,
+        regime_detector: RegimeDetector | None = None,
     ) -> None:
         self.strategy = strategy
         self.cost_model = cost_model or ConservativeCostModel()
         self.config = config or BacktestConfig()
+        # Optional: tag each trade with the market regime at its decision bar.
+        self.regime_detector = regime_detector
         self._symbol = ""
         self._timeframe = ""
         self._config_version = ""
@@ -107,16 +112,18 @@ class BacktestEngine:
         equity = self.config.starting_equity
         position: _OpenPosition | None = None
         pending: Signal | None = None
+        pending_regime: str | None = None
         trades: list[BacktestTrade] = []
         skipped = 0
 
         for i, candle in enumerate(candles):
             # 1) Execute a pending entry at this bar's open (next-bar fill).
             if pending is not None and position is None:
-                position = self._open(pending, i, candle, equity)
+                position = self._open(pending, i, candle, equity, regime=pending_regime)
                 if position is None:
                     skipped += 1
                 pending = None
+                pending_regime = None
 
             # 2) Manage an open position: check exits on this candle.
             if position is not None:
@@ -135,6 +142,11 @@ class BacktestEngine:
                 signal = self.strategy.evaluate(candles[: i + 1])
                 if signal.is_entry:
                     pending = signal
+                    # Classify the regime at the decision bar (no lookahead).
+                    if self.regime_detector is not None:
+                        pending_regime = self.regime_detector.classify(
+                            candles[: i + 1]
+                        ).regime.value
 
         # Close any position still open at the end of the data, conservatively.
         if position is not None:
@@ -183,7 +195,13 @@ class BacktestEngine:
         return symbol, str(timeframe)
 
     def _open(
-        self, signal: Signal, index: int, candle: Kline, equity: Decimal
+        self,
+        signal: Signal,
+        index: int,
+        candle: Kline,
+        equity: Decimal,
+        *,
+        regime: str | None = None,
     ) -> _OpenPosition | None:
         if signal.stop_loss is None or signal.take_profit is None:
             return None
@@ -226,6 +244,7 @@ class BacktestEngine:
             quantity=qty,
             risk_per_unit=risk_per_unit,
             rationale=signal.rationale,
+            regime=regime,
         )
 
     def _resolve_exit(
@@ -314,4 +333,5 @@ class BacktestEngine:
             strategy_name=self.strategy.name,
             strategy_version=self.strategy.version,
             config_version=self._config_version,
+            regime=pos.regime,
         )

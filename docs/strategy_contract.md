@@ -86,11 +86,41 @@ validation only**, deliberately simple and easy to inspect:
 - **Validation foundations:** chronological in-sample/out-of-sample split and
   expanding walk-forward (never shuffled); a parameter-sensitivity grid (a
   diagnostic, **not** an optimizer); breakdowns by side/strategy/version/session.
-  `by_regime` is supported but populated only once Phase 11 lands.
+  `by_regime` is populated as of Phase 11 (regime tagged at the decision bar).
 
 > **OHLCV limitations** remain: realistic 1m fills need spread/bid-ask/trades/order-
 > book data beyond OHLCV. Positive backtests do **not** prove live profitability, and
 > a strategy is never enabled for demo/live by default.
+
+## Market regimes (Phase 11)
+
+The rule-based `RegimeDetector` (`features/regime.py`) classifies market state from
+OHLCV only and **classifies/explains — it never places orders or overrides the risk
+engine**. It is deterministic and **no-look-ahead**: a classification uses only the
+candle slice passed to it, so appending future candles never changes a past label.
+Empty / sub-`min_bars` history fails safe to a non-tradeable `no_trade`
+(`insufficient_data`).
+
+| Regime | Tradeable | Meaning |
+| --- | --- | --- |
+| `trend_up` / `trend_down` | yes | SMA-fast vs SMA-slow separation beyond `trend_threshold` |
+| `range` | yes | directionless (`|trend|` small) with bounded realized vol |
+| `volatility_expansion` | yes | current bar range ≫ recent average (`expansion_ratio`) |
+| `volatility_compression` | yes | very low ATR% or narrowing range |
+| `high_volatility_chop_no_trade` | no | high vol + weak direction + large wicks |
+| `low_liquidity_no_trade` | no | recent mean volume at/below the floor |
+| `abnormal_market_no_trade` | no | extreme one-bar gap (worst case) |
+| `no_trade` | no | warmup / insufficient data / no confident classification |
+
+`MarketRegime.is_tradeable` expresses the gate. A `RegimeSnapshot` carries the regime,
+`is_tradeable`, `reason_codes`, and the full analytical `features` dict (returns,
+realized vol, ATR/ATR%, range ratio, trend strength, EMA slope, body/wick ratio, volume
+z-score, recent mean volume). Features are floats (analytical, not money); thresholds
+are explicit, round, documented defaults — **not** tuned on any sample.
+
+> **Planned regime inputs (not yet implemented):** spread bps, VWAP distance, funding
+> proximity, and order-book/liquidity depth. Liquidity currently uses a volume floor
+> only. Regime detection labels records; a regime-gated **strategy router** is Phase 12.
 
 ## Out of scope (Phase 4 / Phase 10)
 

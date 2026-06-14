@@ -22,7 +22,12 @@ import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from crypto_trading_bot.analytics.breakdowns import breakdown_to_dict, by_side, by_strategy
+from crypto_trading_bot.analytics.breakdowns import (
+    breakdown_to_dict,
+    by_regime,
+    by_side,
+    by_strategy,
+)
 from crypto_trading_bot.backtest.costs import ConservativeCostModel
 from crypto_trading_bot.backtest.engine import BacktestEngine
 from crypto_trading_bot.backtest.models import BacktestConfig
@@ -30,6 +35,7 @@ from crypto_trading_bot.backtest.sources import klines_from_repository, load_kli
 from crypto_trading_bot.backtest.walkforward import out_of_sample_report
 from crypto_trading_bot.config.settings import get_settings
 from crypto_trading_bot.domain.market_data import Timeframe, validate_symbol
+from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
 
 
@@ -68,6 +74,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="chronological train fraction (e.g. 0.7) -> include in/out-of-sample report",
+    )
+    parser.add_argument(
+        "--no-regime",
+        action="store_true",
+        help="disable Phase 11 regime tagging + the by_regime breakdown",
     )
     return parser
 
@@ -137,18 +148,29 @@ def main(argv: list[str] | None = None) -> int:
         funding_bps_per_8h=args.funding_bps_8h,
     )
     config = BacktestConfig.from_settings(settings, max_holding_bars=args.max_holding_bars)
-    result = BacktestEngine(make_strategy(), cost_model=cost_model, config=config).run(candles)
+    regime_detector = None if args.no_regime else RegimeDetector()
+    result = BacktestEngine(
+        make_strategy(),
+        cost_model=cost_model,
+        config=config,
+        regime_detector=regime_detector,
+    ).run(candles)
 
     starting_equity = config.starting_equity
     output = result.to_dict()
     output["cost_model"] = cost_model.signature()
-    output["breakdowns"] = {
+    breakdowns = {
         "by_side": breakdown_to_dict(by_side(result.trades, starting_equity=starting_equity)),
         "by_strategy": breakdown_to_dict(
             by_strategy(result.trades, starting_equity=starting_equity)
         ),
-        # by_regime is supported but unpopulated until Phase 11.
     }
+    if regime_detector is not None:
+        # Regime is tagged at the decision bar (no lookahead); see strategy_contract.md.
+        breakdowns["by_regime"] = breakdown_to_dict(
+            by_regime(result.trades, starting_equity=starting_equity)
+        )
+    output["breakdowns"] = breakdowns
     if args.oos_split is not None:
         report = out_of_sample_report(
             candles, make_strategy, train_frac=args.oos_split, cost_model=cost_model, config=config

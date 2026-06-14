@@ -92,6 +92,7 @@ class OperationalRecorder:
         proposed_stop: Decimal | None = None,
         proposed_target: Decimal | None = None,
         rationale: str | None = None,
+        regime: str | None = None,
     ) -> StrategyDecision:
         return self.strategy_decisions.create(
             bot_instance_id=self.bot_instance_id,
@@ -104,6 +105,7 @@ class OperationalRecorder:
             proposed_stop=proposed_stop,
             proposed_target=proposed_target,
             rationale=rationale,
+            regime=regime,
         )
 
     def record_risk_decision(

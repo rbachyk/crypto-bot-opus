@@ -69,6 +69,7 @@ def make_runner(
     market: MarketConditions | None = None,
     max_holding_bars: int | None = None,
     starting_equity: str = "100",
+    regime_detector: object | None = None,
 ) -> TradingRunner:
     recorder = OperationalRecorder(session, trading_mode=mode.value)
     return TradingRunner(
@@ -79,4 +80,5 @@ def make_runner(
         broker=SimulatedBroker(max_holding_bars=max_holding_bars),
         config=RunConfig(starting_equity=Decimal(starting_equity)),
         market=market,
+        regime_detector=regime_detector,  # type: ignore[arg-type]
     )

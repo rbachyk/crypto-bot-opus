@@ -29,6 +29,7 @@ from crypto_trading_bot.execution.models import (
     SimPosition,
 )
 from crypto_trading_bot.execution.recorder import OperationalRecorder
+from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.risk.engine import RiskEngine
 from crypto_trading_bot.risk.models import AccountState, MarketConditions, TradeProposal
 from crypto_trading_bot.strategies.base import Signal, Strategy
@@ -55,6 +56,7 @@ class TradingRunner:
         broker: SimulatedBroker,
         config: RunConfig | None = None,
         market: MarketConditions | None = None,
+        regime_detector: RegimeDetector | None = None,
     ) -> None:
         if mode not in (RunMode.paper, RunMode.shadow):
             raise ValueError(f"unsupported run mode: {mode}")
@@ -65,6 +67,10 @@ class TradingRunner:
         self.broker = broker
         self.config = config or RunConfig()
         self.market = market or MarketConditions()
+        # Optional: classify+record the market regime at each decision bar. The
+        # detector *only* labels/explains — it never gates orders here (the
+        # deterministic risk engine remains the sole authority on entries).
+        self.regime_detector = regime_detector
         self._seq = 0
 
     # ------------------------------------------------------------------ run
@@ -85,7 +91,9 @@ class TradingRunner:
         self._consecutive_losses = 0
         self._emitted_emergency = False
         self._emitted_paused = False
+        self._entry_regime: str | None = None
         pending: Signal | None = None
+        pending_regime: str | None = None
 
         self.recorder.record_audit(
             event_type="run_start",
@@ -96,8 +104,10 @@ class TradingRunner:
         for i, candle in enumerate(candles):
             # 1) Execute a pending entry at this bar's open (next-bar fill).
             if pending is not None and not self.broker.has_position():
-                self._try_enter(pending, candle, i, result)
+                self._entry_regime = pending_regime
+                self._try_enter(pending, candle, i, result, regime=pending_regime)
                 pending = None
+                pending_regime = None
 
             # 2) Manage an open simulated position.
             if self.broker.has_position():
@@ -109,10 +119,13 @@ class TradingRunner:
             # 3) Flat: evaluate the strategy for a possible next-bar entry.
             if pending is None and (i + 1) >= self.strategy.warmup:
                 signal = self.strategy.evaluate(candles[: i + 1])
+                # Classify the regime at the decision bar (no lookahead).
+                regime = self._classify(candles[: i + 1])
                 if signal.is_entry:
                     pending = signal
+                    pending_regime = regime
                 elif self.config.record_no_trade:
-                    self._record_no_trade(candle, result)
+                    self._record_no_trade(candle, result, regime=regime)
 
         # Close any open position at end-of-data, conservatively (it had no
         # stop/target/time exit on the final bar, else step 2 would have closed it).
@@ -157,16 +170,32 @@ class TradingRunner:
             open_positions=1 if self.broker.has_position() else 0,
         )
 
-    def _record_no_trade(self, candle: Kline, result: RunResult) -> None:
+    def _classify(self, history: Sequence[Kline]) -> str | None:
+        if self.regime_detector is None:
+            return None
+        return self.regime_detector.classify(history).regime.value
+
+    def _record_no_trade(
+        self, candle: Kline, result: RunResult, *, regime: str | None = None
+    ) -> None:
         result.no_trade += 1
         self.recorder.record_strategy_decision(
             symbol=candle.symbol,
             strategy_name=self.strategy.name,
             action="no_trade",
             rationale="strategy flat",
+            regime=regime,
         )
 
-    def _try_enter(self, signal: Signal, candle: Kline, index: int, result: RunResult) -> None:
+    def _try_enter(
+        self,
+        signal: Signal,
+        candle: Kline,
+        index: int,
+        result: RunResult,
+        *,
+        regime: str | None = None,
+    ) -> None:
         result.entry_signals += 1
         side = PositionSide(signal.type.value)
         entry_ref = candle.open
@@ -181,6 +210,7 @@ class TradingRunner:
             proposed_stop=signal.stop_loss,
             proposed_target=signal.take_profit,
             rationale=signal.rationale,
+            regime=regime,
         )
 
         proposal = TradeProposal(
@@ -351,6 +381,7 @@ class TradingRunner:
             realized_rr=economics.realized_rr,
             opened_at=position.entry_time,
             closed_at=candle.close_time,
+            regime=self._entry_regime,
         )
 
     def _maybe_audit_block(self, reason: str, candle: Kline, result: RunResult) -> None:

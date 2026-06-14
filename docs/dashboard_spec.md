@@ -40,6 +40,8 @@ both the JSON API and a minimal HTML dashboard at `/`.
 | `GET /performance/summary` | ✅ | metrics (below) |
 | `GET /performance/equity-curve` | ✅ | realized equity points |
 | `GET /performance/drawdown` | ✅ | drawdown curve + max drawdown |
+| `GET /performance/by-regime` | ✅ | closed-trade metrics grouped by entry regime |
+| `GET /regime` | ✅ | current `RegimeSnapshot` from latest klines (`null` if no data) |
 | `GET /logs/recent` `GET /audit` | ✅ | audit log (`?event_type=`) |
 | `POST /bot/pause` `…/resume` | ✅ | toggle new-entries-paused |
 | `POST /bot/emergency-stop` `…/clear-emergency-stop` | ✅ | toggle emergency stop |
@@ -56,8 +58,12 @@ All records are scoped to this instance's `bot_instance_id=opus`.
 
 bot status; environment; trading mode; exchange; bot instance ID; active symbols;
 current positions; current equity; realized / unrealized / daily / weekly P&L;
-open risk; active strategy + version; current regime (null until Phase 11); last
-decision; last data timestamp; risk state; emergency-stop state.
+open risk; active strategy + version; **current regime** + full `regime_snapshot`
+(Phase 11; classified read-only from the latest stored klines, `null` if no market
+data); last decision; last data timestamp; risk state; emergency-stop state.
+
+The regime surface is read-only and never gates orders here — it labels/explains
+only; the deterministic risk engine remains the sole authority on entries.
 
 ## Performance metrics
 

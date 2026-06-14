@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from crypto_trading_bot.config.settings import Settings
+from crypto_trading_bot.data.repository import kline_to_domain
 from crypto_trading_bot.db.models import (
     AccountSnapshot,
     AuditEvent,
@@ -30,6 +31,7 @@ from crypto_trading_bot.db.models import (
     StrategySignal,
 )
 from crypto_trading_bot.db.repositories import AuditEventRepository, BotControlStateRepository
+from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.serialization import decimal_str
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
 
@@ -57,6 +59,7 @@ class DashboardService:
         self.instance = settings.bot_instance_id
         self.control = BotControlStateRepository(session)
         self.audit = AuditEventRepository(session)
+        self.regime_detector = RegimeDetector()
 
     # ------------------------------------------------------------- generic
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
@@ -177,6 +180,7 @@ class DashboardService:
         ).first()
         baseline = MovingAverageTrendPullback()
         active_strategy = last_decision.strategy_name if last_decision else baseline.name
+        regime = self.current_regime()
 
         return {
             "bot_status": bot_status,
@@ -195,7 +199,8 @@ class DashboardService:
             "open_risk": decimal_str(_ZERO),  # per-position stop risk: tracked from Phase 8
             "active_strategy": active_strategy,
             "strategy_version": baseline.version,
-            "current_regime": None,  # regime detection arrives in Phase 11
+            "current_regime": regime.get("regime") if regime else None,
+            "regime_snapshot": regime,  # full classification (reasons + features)
             "last_decision": serialize_row(last_decision) if last_decision else None,
             "last_data_timestamp": last_kline.open_time.isoformat() if last_kline else None,
             "risk_state": {
@@ -205,6 +210,53 @@ class DashboardService:
                 "max_total_drawdown_pct": str(self.settings.max_total_drawdown_pct),
             },
             "emergency_stop_active": emergency,
+        }
+
+    # -------------------------------------------------------------- regime
+    def current_regime(self) -> dict[str, Any] | None:
+        """Classify the live regime from the most recent stored klines.
+
+        Read-only and non-look-ahead: uses only persisted closed candles for the
+        most recently ingested (symbol, timeframe). Returns ``None`` when no market
+        data has been ingested; an ``insufficient_data`` no-trade snapshot is
+        returned when fewer than ``min_bars`` candles are available.
+        """
+        latest = self.session.scalars(
+            self._scoped(MarketKline, MarketKline.open_time).limit(1)
+        ).first()
+        if latest is None:
+            return None
+        # Pull a generous, bounded window of the newest candles for that series.
+        window = self.regime_detector.config.min_bars + 5
+        stmt = (
+            select(MarketKline)
+            .where(
+                MarketKline.bot_instance_id == self.instance,
+                MarketKline.exchange == latest.exchange,
+                MarketKline.symbol == latest.symbol,
+                MarketKline.timeframe == latest.timeframe,
+            )
+            .order_by(MarketKline.open_time.desc())
+            .limit(window)
+        )
+        rows = list(self.session.scalars(stmt).all())
+        rows.reverse()  # oldest -> newest for the detector
+        history = [kline_to_domain(r) for r in rows]
+        snapshot = self.regime_detector.classify(
+            history, symbol=latest.symbol, timeframe=latest.timeframe
+        )
+        return snapshot.to_dict()
+
+    def performance_by_regime(self, *, starting_equity: Decimal) -> dict[str, Any]:
+        """Closed-trade performance grouped by the regime recorded at entry."""
+        from crypto_trading_bot.dashboard import performance
+
+        groups: dict[str, list[ClosedTrade]] = {}
+        for trade in self._closed_trades():
+            groups.setdefault(trade.regime or "unknown", []).append(trade)
+        return {
+            regime: performance.summarize(trades, starting_equity=starting_equity)
+            for regime, trades in sorted(groups.items())
         }
 
     def control_state(self) -> dict[str, Any]:

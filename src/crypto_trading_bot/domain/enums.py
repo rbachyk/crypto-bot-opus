@@ -109,6 +109,40 @@ class ExecState(StrEnum):
     unknown_requires_reconciliation = "unknown_requires_reconciliation"
 
 
+class MarketRegime(StrEnum):
+    """Rule-based market state (Phase 11).
+
+    The ``*_no_trade`` regimes and ``no_trade`` are **non-tradeable** — they block new
+    entries. The detector only classifies; the risk engine / future strategy router
+    consume this. See :meth:`is_tradeable`.
+    """
+
+    trend_up = "trend_up"
+    trend_down = "trend_down"
+    range = "range"
+    volatility_expansion = "volatility_expansion"
+    volatility_compression = "volatility_compression"
+    high_volatility_chop_no_trade = "high_volatility_chop_no_trade"
+    low_liquidity_no_trade = "low_liquidity_no_trade"
+    abnormal_market_no_trade = "abnormal_market_no_trade"
+    no_trade = "no_trade"
+
+    @property
+    def is_tradeable(self) -> bool:
+        return self in _TRADEABLE_REGIMES
+
+
+_TRADEABLE_REGIMES = frozenset(
+    {
+        MarketRegime.trend_up,
+        MarketRegime.trend_down,
+        MarketRegime.range,
+        MarketRegime.volatility_expansion,
+        MarketRegime.volatility_compression,
+    }
+)
+
+
 class RejectReason(StrEnum):
     """Deterministic reasons the risk engine / pre-trade gates may reject a trade.
 

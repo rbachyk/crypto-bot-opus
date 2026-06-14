@@ -45,9 +45,9 @@ instance tag (enforced by a schema-level test).
 | `orders` | order records (client/exchange ids, status, mode) | `price`, `stop_price`, `quantity`, `filled_quantity` |
 | `fills` | executions against an order (FK → `orders`) | `price`, `quantity`, `fee` |
 | `positions` | open/closed position state | `quantity`, `entry_price`, `leverage`, `liquidation_price`, `unrealized_pnl`, `realized_pnl` |
-| `closed_trades` | realized trade economics | `gross_pnl`, `fees`, `funding`, `net_pnl`, `initial_risk`, `r_multiple`, `planned_rr`, `realized_rr` |
-| `strategy_signals` | raw strategy signals (+ JSON payload) | `strength` |
-| `strategy_decisions` | enter/skip/exit proposals (FK → `strategy_signals`) | `proposed_entry`, `proposed_stop`, `proposed_target` |
+| `closed_trades` | realized trade economics | `gross_pnl`, `fees`, `funding`, `net_pnl`, `initial_risk`, `r_multiple`, `planned_rr`, `realized_rr`, `regime` |
+| `strategy_signals` | raw strategy signals (+ JSON payload) | `strength`, `regime` |
+| `strategy_decisions` | enter/skip/exit proposals (FK → `strategy_signals`) | `proposed_entry`, `proposed_stop`, `proposed_target`, `regime` |
 | `risk_decisions` | deterministic risk-engine outcomes (FK → `strategy_decisions`) | `requested_risk`, `approved_quantity`, `stop_price`, `account_equity` |
 | `account_snapshots` | equity/balance snapshots | `equity`, `balance`, `unrealized_pnl`, `realized_pnl_today` |
 | `performance_snapshots` | rolled-up analytics | `net_profit`, `gross_profit`, `gross_loss`, `total_fees`, `win_rate`, `expectancy`, `expectancy_r`, `profit_factor`, `max_drawdown`, `max_drawdown_pct` |
@@ -65,11 +65,17 @@ values for portability.
 > **public** market data.
 
 > **Backtest records (Phase 10) are in-memory, not DB rows.** The `BacktestTrade`
-> object now also carries `funding`, `strategy_name`, `strategy_version`,
-> `config_version`, and a `regime` placeholder (Phase 11); `net_pnl` is after fees +
-> spread + slippage + funding, and `r_multiple` is `net_pnl / initial_risk` (or
-> `null`). The DB `closed_trades` table already stores `funding`; persisting the
-> version/regime fields is **(planned)** alongside regime detection.
+> object also carries `funding`, `strategy_name`, `strategy_version`,
+> `config_version`, and `regime`; `net_pnl` is after fees + spread + slippage +
+> funding, and `r_multiple` is `net_pnl / initial_risk` (or `null`).
+
+> **Regime columns (Phase 11).** Migration `0004_regime_columns` adds a nullable,
+> indexed `regime` (String 32) column to `strategy_signals`, `strategy_decisions`, and
+> `closed_trades`. It holds a `domain.enums.MarketRegime` value classified at the
+> **decision bar** by the rule-based detector (deterministic, no-look-ahead). It is
+> `NULL` for legacy rows and whenever no detector is wired into the runner/engine — the
+> regime layer *labels* records, it never gates execution (the risk engine remains the
+> sole authority). See `docs/strategy_contract.md` for the regime catalogue.
 
 ## Market data: `market_klines` (Phase 3)
 
@@ -123,7 +129,10 @@ scoped by `bot_instance_id`) plus per-table repositories with a few helpers
 
 - `migrations/versions/0001_initial.py` creates the full schema using
   `DecimalType` / `json_type()` so DDL is dialect-correct on both backends.
-- `alembic check` reports **no drift** between the migration and the ORM models.
+- `0002_market_klines`, `0003_bot_control_state`, and `0004_regime_columns`
+  (nullable indexed `regime` on signals/decisions/closed trades) extend it; each
+  has a tested `downgrade()`.
+- `alembic check` reports **no drift** between the migrations and the ORM models.
 - The DB URL is supplied at runtime from `Settings` (`DATABASE_URL`) or, in tests,
   via `Config.set_main_option("sqlalchemy.url", …)`; it is never committed to
   `alembic.ini`.

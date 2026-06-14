@@ -136,6 +136,15 @@ def create_app(settings: Settings | None = None, *, database: Database | None = 
             svc._closed_trades(), starting_equity=starting_equity
         )
 
+    @app.get("/performance/by-regime", dependencies=[Depends(require_auth)])
+    def performance_by_regime(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.performance_by_regime(starting_equity=starting_equity)
+
+    @app.get("/regime", dependencies=[Depends(require_auth)])
+    def regime(svc: DashboardService = Depends(get_service)) -> dict[str, Any] | None:
+        # Read-only current market-regime classification (labels/explains only).
+        return svc.current_regime()
+
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(
         limit: int = Query(50, ge=1, le=500), svc: DashboardService = Depends(get_service)
