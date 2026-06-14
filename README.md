@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–9 implemented
+## Status — Phases 0–11 implemented
 
 Implemented so far:
 
@@ -48,9 +48,19 @@ Implemented so far:
 - **VPS deployment:** Docker Compose (PostgreSQL + persistent volume, one-shot
   migrations, dashboard) with host ports bound to **`127.0.0.1` only**, healthchecks,
   restart policies, backup/restore, and Caddy/Cloudflare docs (Phase 9).
+- **Execution-aware backtesting:** configurable bps costs + funding, deterministic
+  `config_version`, chronological out-of-sample split + walk-forward, a
+  parameter-sensitivity diagnostic (not an optimizer), and performance breakdowns by
+  side/strategy/version/session. After-cost net P&L only (Phase 10).
+- **Market regime detection v1:** a rule-based, deterministic, **no-look-ahead**
+  detector (trend up/down, range, volatility expansion/compression, and no-trade
+  regimes) that **classifies and explains only** — it never places orders or overrides
+  the risk engine. Regime is tagged at the decision bar onto decisions/closed trades
+  and surfaced on the dashboard; no-trade regimes are marked non-tradeable (Phase 11).
 
 **Not yet implemented** (planned — do not assume these exist):
-live mainnet trading, machine learning, and additional strategies. See
+a regime-gated strategy router (Phase 12), live mainnet trading, machine learning, and
+additional strategies. See
 [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
@@ -254,10 +264,12 @@ recorded with explicit reason codes; runs are deterministic on fixture data.
 
 ## Dashboard / read API (Phase 7 — authenticated, read-mostly)
 
-A FastAPI app over the persisted records: status, trade history with filters,
-performance analytics (profit factor, expectancy, RR, equity/drawdown curves),
-audit, and **authenticated** pause / emergency-stop / flatten controls. It places
-**no exchange orders**, uses **no Bybit private API**, and never exposes secrets.
+A FastAPI app over the persisted records: status (incl. **current regime**), trade
+history with filters, performance analytics (profit factor, expectancy, RR,
+equity/drawdown curves, and a **by-regime** breakdown), a read-only **`/regime`**
+classification of the latest klines, audit, and **authenticated** pause /
+emergency-stop / flatten controls. It places **no exchange orders**, uses **no Bybit
+private API**, and never exposes secrets.
 
 ```bash
 # Requires DATABASE_URL + migrated schema. Binds to 127.0.0.1 only.
@@ -284,7 +296,8 @@ src/crypto_trading_bot/
   data/          # market-data storage, quality checks, replay, downloader
   strategies/    # Strategy interface + baseline MA trend-pullback
   backtest/      # candle-based engine, conservative costs, candle sources
-  analytics/     # deterministic performance metrics, equity/drawdown curves
+  analytics/     # deterministic performance metrics, equity/drawdown curves, breakdowns
+  features/      # rule-based market regime detector (classifies/explains only)
   risk/          # deterministic risk engine (final authority, risk-at-stop sizing)
   execution/     # paper & shadow trading — SIMULATED only (broker/recorder/runner)
   dashboard/     # authenticated FastAPI read API + minimal UI (Phase 7)
