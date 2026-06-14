@@ -38,9 +38,13 @@ src/crypto_trading_bot/
   safety/
     gates.py             # evaluate_entry_gates() — deterministic pre-trade gates
     ownership.py         # client-order-ID prefix ownership (instance isolation)
-  exchange/              # PUBLIC market-data adapters (Phase 3)
+  exchange/              # exchange adapters
     base.py              # PublicMarketDataClient ABC
-    bybit.py             # BybitPublicMarketData (public /v5/market/kline only)
+    bybit/               # Bybit adapters (package)
+      public.py          # BybitPublicMarketData (public /v5/market/kline) — Phase 3
+      signing.py / rest.py   # v5 HMAC signing + signed transport — Phase 8
+      demo.py            # BybitDemoExecutionClient (DEMO only) — Phase 8
+      mapper.py / errors.py  # responses→domain + explicit errors
   data/                  # market-data services (Phase 3)
     repository.py        # MarketKlineRepository (deterministic upsert de-dup)
     quality.py           # gaps, duplicates, staleness, assess_quality
@@ -57,10 +61,13 @@ src/crypto_trading_bot/
   analytics/             # performance metrics (Phase 4)
     metrics.py           # after-cost metrics, equity curve, drawdown
   risk/                  # deterministic risk engine — final authority (Phase 5)
-  execution/             # paper & shadow trading — SIMULATED only (Phase 6)
+  execution/             # paper/shadow (Phase 6) + DEMO execution (Phase 8)
     broker.py            # SimulatedBroker (adverse fills, single position, ambiguity→stop)
     recorder.py          # OperationalRecorder (records + instance/prefix isolation)
     runner.py            # TradingRunner (strategy → risk → simulated execution)
+    demo_broker.py       # DemoBroker (risk-approved intent → Bybit demo order)
+    reconciliation.py    # internal vs exchange orders/positions
+    state.py             # ExecState order lifecycle state machine
     session.py / cli.py  # wire-up + shared CLI for the runners
   dashboard/             # authenticated read API + minimal UI (Phase 7)
     app.py               # FastAPI app factory (all routes)
@@ -177,6 +184,32 @@ candles ─▶ Strategy.evaluate ─▶ Signal ─▶ TradeProposal
   foreign prefixes (`CBOT_CODEX`/`CBOT_CLAUDE`) are refused.
 * Deterministic on replayed/fixture data. Bybit **demo** execution is Phase 8.
 
+### Bybit demo execution (`exchange/bybit/`, `execution/`) — Phase 8
+
+**Demo/test execution only — never mainnet.** Same flow, real demo orders:
+
+```
+strategy → risk approval → OrderIntent (CBOT_OPUS-…)
+                               │
+                          DemoBroker.place_intent()  ── ownership + idempotency + emergency-stop
+                               │   persist Order(submitted)
+                               ▼
+            BybitDemoExecutionClient → BybitRestClient (HMAC-signed) → api-demo.bybit.com
+                               │   map response → ExecState; persist; audit
+                               ▼
+                     Reconciler: internal vs exchange orders/positions
+```
+
+* The demo client **refuses a mainnet environment**, uses demo credentials + the
+  demo base URL only, and never sends the secret in a body/log. Errors surface as
+  explicit `BybitAPIError` / `BybitTransportError` (never swallowed).
+* **Ownership:** only `CBOT_OPUS`-prefixed orders are placed/cancelled/flattened;
+  foreign-prefix orders are refused (cancel/flatten) or flagged (reconcile).
+* **Idempotency:** the client-order-ID (Bybit `orderLinkId`) is the key — duplicates
+  are not re-placed. Emergency stop blocks new orders.
+* **Account-level positions:** Bybit positions are per-symbol/account and cannot be
+  attributed to a client-order-ID prefix — clean A/B/C needs separate demo accounts.
+
 ### Dashboard & read API (`dashboard/`) — Phase 7
 
 A **read-mostly** FastAPI app over the persisted operational records — no exchange
@@ -195,28 +228,35 @@ dashboard itself never trades. Served on `127.0.0.1` only; Caddy reverse-proxies
 only, never placed), `bybit_demo` (demo orders only), `live_mainnet` (real orders,
 disabled by default, fully gated). See `docs/safety.md`.
 
-## Target runtime topology (planned)
+## Runtime topology (Phase 9 — Docker Compose)
+
+`docker-compose.yml` (project `crypto_bot_opus`) runs: `postgres` (persistent
+`pgdata` volume, not published), one-shot `migrate` (`alembic upgrade head`), and
+`dashboard` (the FastAPI app serving **API + UI**, published on `127.0.0.1:8503`
+only). Caddy terminates TLS and reverse-proxies the public hostname to that
+localhost port.
 
 ```
                       Cloudflare DNS  (user-managed)
-                              │  crypto-bot-opus.datonum.com
+                              │  crypto-bot-opus.datonum.com  (A → VPS)
                               ▼
                        Caddy (TLS + Basic Auth)
-                              │  reverse proxy → 127.0.0.1
-              ┌───────────────┴───────────────┐
-              ▼                               ▼
-   Dashboard (127.0.0.1:8503)        API (127.0.0.1:8003)   ← localhost-only
-              │                               │
-              ▼                               ▼
-        App-level auth                 Risk engine (deterministic, final authority)
-                                              │
-                              ┌───────────────┼───────────────┐
-                              ▼               ▼               ▼
-                        Market data     Persistence      Exchange adapter
-                        (public)        (PostgreSQL)     (Bybit demo/mainnet)
+                              │  reverse proxy → 127.0.0.1:8503
+                              ▼
+        dashboard  (FastAPI: API + UI; app-level auth)   ← 127.0.0.1 only
+                              │
+                              ▼
+                  Risk engine (final authority)
+              ┌───────────────┼───────────────────┐
+              ▼               ▼                     ▼
+        Market data      Persistence         Exchange adapter
+        (public)         (PostgreSQL, vol)   (Bybit DEMO; mainnet disabled)
 ```
 
-Raw ports are never published; Caddy proxies to localhost-bound ports only.
+Raw Docker ports are **never** published to `0.0.0.0`; only `80`/`443` (Caddy) face
+the internet. `API_PORT=8003` is reserved for a future separate API service (also
+localhost-only when added). See `docs/deployment_vps.md` and
+`docs/vps_caddy_cloudflare.md`.
 
 ## Data scope
 

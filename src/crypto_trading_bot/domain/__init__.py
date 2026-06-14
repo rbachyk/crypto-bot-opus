@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from crypto_trading_bot.domain.enums import (
     Environment,
+    ExecState,
     OrderSide,
     PositionSide,
     RejectReason,
@@ -25,6 +26,7 @@ from crypto_trading_bot.domain.models import GateContext, GateResult
 __all__ = [
     "Environment",
     "Exchange",
+    "ExecState",
     "GateContext",
     "GateResult",
     "InvalidSymbolError",

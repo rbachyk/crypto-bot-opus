@@ -166,6 +166,53 @@ and uses no Bybit private API.
 - **Network:** bind to `127.0.0.1` only; never expose raw ports publicly (Caddy
   reverse-proxies). Mainnet remains disabled.
 
+## Bybit demo execution (Phase 8)
+
+Real **demo/test** order execution — **never mainnet**.
+
+- **Demo ≠ mainnet.** `BybitDemoExecutionClient.from_settings()` refuses a `mainnet`
+  environment and uses only the demo base URL (`api-demo.bybit.com`) and **demo**
+  credentials (`BYBIT_DEMO_API_KEY`/`_SECRET`). Demo never uses mainnet keys; mainnet
+  never uses demo keys. Demo execution does **not** satisfy or weaken any mainnet
+  hard gate, and mainnet stays disabled by default.
+- **Secrets:** API keys must NOT have withdrawal permission, come only from the
+  environment, are never logged (signing happens without logging the secret), and
+  are never returned by `/config` (only the boolean `has_demo_credentials`).
+- **Ownership / isolation:** all demo orders use `CBOT_OPUS` client-order-IDs (also
+  the idempotency key). The bot places/cancels/flattens **only** `CBOT_OPUS`-owned
+  orders; it refuses foreign prefixes (`CBOT_CODEX`/`CBOT_CLAUDE`) and reconciliation
+  flags them without managing them.
+- **Risk authority:** orders reach the broker only after risk approval; emergency
+  stop blocks new demo orders; emergency flatten closes Opus-owned exposure only.
+  Exchange errors are explicit and never swallowed.
+- **Account-level position limitation:** Bybit positions are account-level per symbol
+  and cannot be attributed to a client-order-ID prefix — flatten affects the whole
+  symbol position. Clean A/B/C comparison requires **separate demo accounts/
+  subaccounts**.
+
+## VPS deployment safety (Phase 9)
+
+Docker Compose deployment **must not** weaken any gate.
+
+- **Localhost-only host ports.** The dashboard publishes `127.0.0.1:8503` **only**;
+  PostgreSQL is not published. Caddy reverse-proxies the public hostname → the
+  localhost port. Raw Docker ports are never exposed publicly. (Enforced by
+  `tests/deploy/` parsing `docker-compose.yml`.)
+- **Auth required.** Demo/mainnet-style deployments require `DASHBOARD_AUTH_ENABLED=
+  true` plus credentials (`Settings` refuses otherwise); every route except
+  `/health` requires auth, and control routes reject unauthenticated requests.
+- **Secrets.** Real `.env`/`.env.opus` files are git-ignored; the committed
+  templates contain placeholders only (asserted by tests). `POSTGRES_PASSWORD` and
+  demo keys come from the environment; compose hardcodes no secret; `/config` and
+  logs never expose secrets. Demo API keys must have **no withdrawal permission**.
+- **Mainnet stays disabled.** The stack uses `ENVIRONMENT=demo` / `TRADING_MODE=
+  bybit_demo` with `ENABLE_MAINNET_TRADING=false`; deployment does **not** satisfy
+  or bypass the mainnet hard gates, and there is no control route that can enable
+  mainnet.
+- **Resilience.** `postgres`/`dashboard` use `restart: unless-stopped`; healthchecks
+  (Postgres `pg_isready`, dashboard `/health`) expose no secrets and don't require
+  mainnet; the DB persists in the `pgdata` volume across restarts.
+
 ## Instance isolation
 
 - `BOT_INSTANCE_ID` is required for `paper`, `shadow`, `bybit_demo`,
@@ -213,3 +260,18 @@ exposes no secrets; performance metrics (profit factor / expectancy / RR / net /
 drawdown) and equity/drawdown curves are correct; trade history honours date and
 attribute filters; controls mutate persisted state and audit under `opus`; and the
 dashboard imports no exchange/order-placement modules.
+
+`tests/exchange/` and `tests/execution/` prove demo execution: HMAC signing is
+deterministic; signed requests carry the API-key/sign headers but no secret in the
+body; responses map correctly and exchange errors raise explicit errors; the demo
+client refuses a mainnet environment and refuses foreign-prefix cancels; the broker
+persists under `opus`, is idempotent, blocks orders under emergency stop, marks
+exchange failures `failed`, and flattens only Opus-owned orders; reconciliation flags
+foreign/unknown/missing orders and position mismatches; and demo secrets are absent
+from safe config and `repr`.
+
+`tests/deploy/` proves deployment safety: every published compose port binds
+`127.0.0.1` only; PostgreSQL is not published; the DB volume, healthchecks, and
+restart policies exist; the image runs as non-root; the env templates contain
+placeholders only (no real secrets); a demo deployment requires dashboard auth; and
+mainnet stays disabled.

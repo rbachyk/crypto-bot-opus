@@ -26,6 +26,11 @@
   expectancy in R, planned vs realized RR, equity/drawdown curves, trade history
   with filters, decisions, and audit — plus authenticated pause/emergency-stop
   controls. Secrets are never exposed; the dashboard places no orders.
+- **Demo execution (Phase 8):** the **Gate C (shadow → Bybit demo)** capability —
+  real demo orders behind the risk engine, with order/cancel/flatten, reconciliation,
+  idempotent `CBOT_OPUS` client IDs, emergency-stop blocking, and demo/mainnet
+  separation. Demo only; foreign-prefix orders are never managed; mainnet stays
+  disabled.
 
 ## Backtest as a validation gate (Phase 4)
 

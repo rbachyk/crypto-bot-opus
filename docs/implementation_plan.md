@@ -27,8 +27,8 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 5 | Deterministic risk engine, sizing, loss limits, stale/spread filters | ✅ Done |
 | 6 | Paper & shadow trading (no real exchange orders) | ✅ Done |
 | 7 | Authenticated dashboard v1, analytics, equity curve, protected controls | ✅ Done |
-| 8 | Bybit **demo** execution, order lifecycle, reconciliation, flatten | ⬜ Planned |
-| 9 | VPS deployment, Docker Compose, Caddy/Cloudflare, localhost-only ports | ⬜ Planned |
+| 8 | Bybit **demo** execution, order lifecycle, reconciliation, flatten | ✅ Done |
+| 9 | VPS deployment, Docker Compose, Caddy/Cloudflare, localhost-only ports | ✅ Done |
 | 10+ | Walk-forward, regime router, controlled learning, multi-pair, mainnet prep | ⬜ Planned |
 
 ## What Phase 0 delivered
@@ -214,10 +214,65 @@ All money/price/quantity/fee/risk values use `decimal.Decimal`. Secrets use
 > control records a request — execution lands in Phase 8). Secrets are never
 > exposed; mainnet remains disabled.
 
+## What Phase 8 delivered
+
+- `src/crypto_trading_bot/exchange/bybit/` (the former `bybit.py` is now a package):
+  - `signing.py` — Bybit v5 HMAC-SHA256.
+  - `rest.py` — authenticated signed GET/POST transport (injectable `httpx`;
+    explicit `BybitAPIError`/`BybitTransportError`; no secrets logged).
+  - `demo.py` — `BybitDemoExecutionClient`: place/cancel/query orders, fills,
+    positions, wallet. Refuses a mainnet environment; refuses foreign-prefix
+    cancels; uses demo credentials + demo base URL only.
+  - `mapper.py` — responses → `ExchangeOrder`/`ExchangePosition`/`ExchangeFill`
+    and Bybit status → `ExecState`. `errors.py`, `public.py` (Phase 3 adapter).
+- `src/crypto_trading_bot/execution/`:
+  - `state.py` — order lifecycle state machine (`ExecState` + transitions).
+  - `demo_broker.py` — `DemoBroker`: risk-approved intent → demo order, with
+    persistence, **ownership**, **idempotency** (client-order-ID), **emergency-stop**
+    blocking, exchange-error → `failed`, cancel, and emergency `flatten`
+    (Opus-owned only).
+  - `reconciliation.py` — compare internal vs exchange orders/positions; flags
+    `foreign_prefix`, `unknown_exchange_order`, `missing_on_exchange`,
+    partial/filled/cancelled, and position mismatches.
+- Settings: `BYBIT_DEMO_API_KEY`/`_SECRET`, `BYBIT_DEMO_BASE_URL`,
+  `BYBIT_RECV_WINDOW_MS`; `has_demo_credentials` in safe config (never the values);
+  `ExecState` added to `domain.enums`.
+- Tests (`tests/exchange/`, `tests/execution/`, `tests/test_phase8_safety_regression.py`):
+  signing, mapping, signed-request construction, error handling, ownership refusal,
+  broker place/idempotency/emergency/failure/cancel/flatten, reconciliation state
+  transitions, and demo/mainnet separation + secret hygiene.
+
+> **Phase 8 is DEMO/test execution only.** No mainnet. Demo credentials are
+> separate from mainnet keys and never exposed. Only `CBOT_OPUS`-owned orders are
+> managed; foreign prefixes are refused/flagged. Mainnet stays disabled by default.
+> **Account-level position limitation:** Bybit positions are account-level per
+> symbol — clean A/B/C comparison requires separate demo accounts/subaccounts.
+
+## What Phase 9 delivered
+
+- `Dockerfile` (non-root, ships templates), `.dockerignore`, and
+  `docker-compose.yml` (project `crypto_bot_opus`): `postgres` (persistent `pgdata`
+  volume + `pg_isready` healthcheck, **not published**), one-shot `migrate`
+  (`alembic upgrade head`), and `dashboard` (FastAPI API+UI) published on
+  **`127.0.0.1:8503` only** with a `/health` healthcheck and `restart: unless-stopped`.
+- `.env.opus.example` deployment template (placeholders only; `.env.opus`
+  git-ignored), `Makefile` convenience targets, and `scripts/backup_db.sh` /
+  `scripts/restore_db.sh`.
+- Docs: `deployment_vps.md` (build/migrate/run/health/logs/restart/backup/verify),
+  `vps_caddy_cloudflare.md` (Cloudflare DNS, Caddy reverse-proxy + env-var Basic
+  Auth, safe reload, firewall, troubleshooting), `incident_response.md` (runbook).
+- Tests (`tests/deploy/`): compose binds ports `127.0.0.1`-only, Postgres
+  unpublished, volume/healthcheck/restart present, non-root image, env templates are
+  placeholders-only, demo deployment requires dashboard auth, mainnet stays disabled.
+
+> **Phase 9 is deployment/operational safety only.** No mainnet, no new strategies,
+> no ML. Raw Docker ports are never exposed publicly; the dashboard is reachable
+> only via Caddy → `127.0.0.1:8503`. Secrets stay in git-ignored env files.
+
 ## Explicitly out of scope right now
 
-Bybit **demo/private** API, real order placement, live trading, machine learning,
-and additional strategies. These are **(planned)** for later phases.
+Live mainnet, advanced/walk-forward backtesting, regime detection, new strategies,
+and machine learning. These are **(planned)** for later phases.
 
 ## Working protocol (per task)
 
@@ -228,8 +283,8 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 8 — Bybit demo execution**: a Bybit **demo** private-API adapter and
-execution engine (market/limit/reduce-only orders, stop/take-profit, cancellation,
-flatten, partial fills, reconciliation, idempotent client IDs), wired behind the
-risk engine. Demo orders only — no mainnet; `CBOT_OPUS` client-order-ID ownership
-enforced; demo API keys never committed. See `docs/bybit_demo_setup.md`.
+**Phase 10 — Execution-aware advanced backtesting**: improve backtest realism before
+adding strategies — walk-forward validation, parameter-sensitivity and cost-
+sensitivity reports, performance by regime/session/side/strategy-version, feature/
+no-trade-reason snapshots at decision time, and cost-adjusted expectancy. No new
+strategies, no ML, no mainnet.

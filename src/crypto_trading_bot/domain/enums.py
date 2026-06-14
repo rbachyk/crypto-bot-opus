@@ -93,6 +93,22 @@ class PositionSide(StrEnum):
     short = "short"
 
 
+class ExecState(StrEnum):
+    """Lifecycle state of a (demo/live) exchange order. (Phase 8.)"""
+
+    created = "created"
+    submitted = "submitted"
+    acknowledged = "acknowledged"
+    partially_filled = "partially_filled"
+    filled = "filled"
+    cancel_requested = "cancel_requested"
+    cancelled = "cancelled"
+    rejected = "rejected"
+    expired = "expired"
+    failed = "failed"
+    unknown_requires_reconciliation = "unknown_requires_reconciliation"
+
+
 class RejectReason(StrEnum):
     """Deterministic reasons the risk engine / pre-trade gates may reject a trade.
 

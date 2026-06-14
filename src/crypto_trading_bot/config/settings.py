@@ -78,9 +78,17 @@ class Settings(BaseSettings):
     mainnet_acknowledgement: str = ""
     emergency_stop_active: bool = False
 
-    # --- Exchange credentials (unused in Phase 1; never logged) -------------
+    # --- Exchange credentials (mainnet; never logged) ----------------------
     bybit_api_key: SecretStr | None = None
     bybit_api_secret: SecretStr | None = None
+
+    # --- Bybit DEMO execution credentials (Phase 8; never logged) ----------
+    # Separate from mainnet keys: demo never uses mainnet credentials and mainnet
+    # never uses demo credentials. Keys must NOT have withdrawal permission.
+    bybit_demo_api_key: SecretStr | None = None
+    bybit_demo_api_secret: SecretStr | None = None
+    bybit_demo_base_url: str = "https://api-demo.bybit.com"
+    bybit_recv_window_ms: int = 5000
 
     # --- Dashboard / API security ------------------------------------------
     dashboard_auth_enabled: bool = True
@@ -267,9 +275,32 @@ class Settings(BaseSettings):
             "public_dashboard_url": self.public_dashboard_url,
             "has_exchange_credentials": _secret_present(self.bybit_api_key)
             and _secret_present(self.bybit_api_secret),
+            # Only whether DEMO credentials are configured — never the values.
+            "has_demo_credentials": self.has_demo_credentials,
             # Only whether a database is configured — never the URL/credentials.
             "has_database_url": self.database_url is not None,
         }
+
+    @property
+    def has_demo_credentials(self) -> bool:
+        return _secret_present(self.bybit_demo_api_key) and _secret_present(
+            self.bybit_demo_api_secret
+        )
+
+    def demo_credentials(self) -> tuple[str, str]:
+        """Return (api_key, api_secret) for Bybit DEMO. Raises if not configured.
+
+        Demo credentials are never the mainnet keys and are never included in
+        :meth:`safe_public_config`.
+        """
+        if not self.has_demo_credentials:
+            raise ValueError("Bybit demo credentials are not configured")
+        assert self.bybit_demo_api_key is not None
+        assert self.bybit_demo_api_secret is not None
+        return (
+            self.bybit_demo_api_key.get_secret_value(),
+            self.bybit_demo_api_secret.get_secret_value(),
+        )
 
     def database_dsn(self) -> str:
         """Return the configured SQLAlchemy database URL.

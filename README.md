@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–7 implemented
+## Status — Phases 0–9 implemented
 
 Implemented so far:
 
@@ -41,10 +41,16 @@ Implemented so far:
   status, trade history with filters, performance analytics (profit factor,
   expectancy, RR, equity/drawdown curves), audit, and **authenticated** pause /
   emergency-stop / flatten controls. Read-mostly; secrets never exposed (Phase 7).
+- **Bybit DEMO execution:** signed demo private-API adapter + `DemoBroker` behind
+  the risk engine — place/cancel/flatten, reconciliation, idempotent `CBOT_OPUS`
+  client IDs, emergency-stop blocking. **Demo/test only — never mainnet**; demo
+  credentials are separate from mainnet keys and never exposed (Phase 8).
+- **VPS deployment:** Docker Compose (PostgreSQL + persistent volume, one-shot
+  migrations, dashboard) with host ports bound to **`127.0.0.1` only**, healthchecks,
+  restart policies, backup/restore, and Caddy/Cloudflare docs (Phase 9).
 
 **Not yet implemented** (planned — do not assume these exist):
-Bybit **demo/private** API, real order placement, live trading, machine learning,
-and additional strategies. See
+live mainnet trading, machine learning, and additional strategies. See
 [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
@@ -284,14 +290,28 @@ tests/           # safety + persistence + market-data + backtest + risk + execut
 docs/            # master plan, architecture, safety, data model, strategy contract, dashboard spec
 ```
 
-## Deployment (planned)
+## VPS deployment (Phase 9 — Docker Compose)
 
-The Opus dashboard/API will run on the VPS behind Caddy at
-`https://crypto-bot-opus.datonum.com`. Raw dashboard/API ports must **not** be
-exposed publicly; Docker host ports bind to `127.0.0.1` only and Caddy reverse
-proxies to those localhost ports with both Caddy Basic Auth and app-level auth.
-See [`docs/vps_caddy_cloudflare.md`](docs/vps_caddy_cloudflare.md). The dashboard
-itself is not implemented yet.
+Docker Compose runs PostgreSQL (persistent volume), one-shot migrations, and the
+authenticated dashboard/API bound to **`127.0.0.1:8503` only**. Caddy reverse-proxies
+`https://crypto-bot-opus.datonum.com` → `127.0.0.1:8503`. Raw ports are **never**
+exposed publicly; mainnet stays disabled.
+
+```bash
+cp .env.opus.example .env.opus          # placeholders only in the example; edit secrets
+docker compose --env-file .env.opus up -d --build   # migrate runs, then dashboard
+docker compose --env-file .env.opus ps              # status + health
+curl -fsS http://127.0.0.1:8503/health              # {"status":"ok","bot_instance_id":"opus"}
+docker compose --env-file .env.opus logs -f         # logs
+./scripts/backup_db.sh                              # backups/crypto_bot_opus_<ts>.sql.gz
+docker compose --env-file .env.opus down            # stop (keeps the pgdata volume)
+```
+
+(Or use the `make` targets: `make up`, `make ps`, `make logs`, `make migrate`,
+`make health`, `make backup`.) Required env: `POSTGRES_PASSWORD`, dashboard auth
+(`DASHBOARD_AUTH_PASSWORD_HASH` preferred), and `BYBIT_DEMO_API_KEY`/`_SECRET` (no
+withdrawal permission). See [`docs/deployment_vps.md`](docs/deployment_vps.md) and
+[`docs/vps_caddy_cloudflare.md`](docs/vps_caddy_cloudflare.md).
 
 ## License
 
