@@ -1,0 +1,187 @@
+"""FastAPI application factory for the dashboard / read API (Phase 7)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
+from fastapi.templating import Jinja2Templates
+from sqlalchemy.orm import Session
+
+from crypto_trading_bot.config.settings import Settings, get_settings
+from crypto_trading_bot.dashboard import performance
+from crypto_trading_bot.dashboard.auth import make_auth_dependency
+from crypto_trading_bot.dashboard.service import DashboardService
+from crypto_trading_bot.db.session import Database
+
+_TEMPLATES_DIR = Path(__file__).parent / "templates"
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        # A space here usually means a '+' offset was not URL-encoded; recover it.
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00").replace(" ", "+"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"invalid datetime: {value!r}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def create_app(settings: Settings | None = None, *, database: Database | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    database = database or Database.from_settings(settings)
+    require_auth = make_auth_dependency(settings)
+    templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+
+    app = FastAPI(title="crypto-trading-bot (opus) dashboard", version="0.1.0")
+    app.state.settings = settings
+    app.state.database = database
+
+    def get_session() -> Iterator[Session]:
+        with database.session() as session:
+            yield session
+
+    def get_service(session: Session = Depends(get_session)) -> DashboardService:
+        return DashboardService(session, settings)
+
+    starting_equity = settings.account_starting_capital_usd
+
+    # ----------------------------------------------------------- public
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "bot_instance_id": settings.bot_instance_id}
+
+    # --------------------------------------------------------- read API
+    @app.get("/status", dependencies=[Depends(require_auth)])
+    def status(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.status()
+
+    @app.get("/config", dependencies=[Depends(require_auth)])
+    def config() -> dict[str, Any]:
+        return settings.safe_public_config()  # secrets never included
+
+    @app.get("/positions", dependencies=[Depends(require_auth)])
+    def positions(
+        open_only: bool = False, svc: DashboardService = Depends(get_service)
+    ) -> list[dict[str, Any]]:
+        return svc.list_positions(open_only=open_only)
+
+    @app.get("/orders", dependencies=[Depends(require_auth)])
+    def orders(
+        limit: int = Query(100, ge=1, le=1000), svc: DashboardService = Depends(get_service)
+    ) -> list[dict[str, Any]]:
+        return svc.list_orders(limit=limit)
+
+    @app.get("/fills", dependencies=[Depends(require_auth)])
+    def fills(
+        limit: int = Query(100, ge=1, le=1000), svc: DashboardService = Depends(get_service)
+    ) -> list[dict[str, Any]]:
+        return svc.list_fills(limit=limit)
+
+    @app.get("/trades", dependencies=[Depends(require_auth)])
+    def trades(
+        start: str | None = None,
+        end: str | None = None,
+        symbol: str | None = None,
+        side: str | None = None,
+        strategy: str | None = None,
+        mode: str | None = None,
+        limit: int = Query(200, ge=1, le=1000),
+        offset: int = Query(0, ge=0),
+        svc: DashboardService = Depends(get_service),
+    ) -> list[dict[str, Any]]:
+        return svc.list_trades(
+            start=_parse_dt(start),
+            end=_parse_dt(end),
+            symbol=symbol,
+            side=side,
+            strategy=strategy,
+            mode=mode,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/signals", dependencies=[Depends(require_auth)])
+    def signals(
+        limit: int = Query(100, ge=1, le=1000), svc: DashboardService = Depends(get_service)
+    ) -> list[dict[str, Any]]:
+        return svc.list_signals(limit=limit)
+
+    @app.get("/decisions", dependencies=[Depends(require_auth)])
+    def decisions(
+        limit: int = Query(100, ge=1, le=1000), svc: DashboardService = Depends(get_service)
+    ) -> list[dict[str, Any]]:
+        return svc.list_decisions(limit=limit)
+
+    @app.get("/performance/summary", dependencies=[Depends(require_auth)])
+    def performance_summary(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return performance.summarize(svc._closed_trades(), starting_equity=starting_equity)
+
+    @app.get("/performance/equity-curve", dependencies=[Depends(require_auth)])
+    def equity_curve(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return performance.equity_curve_payload(
+            svc._closed_trades(), starting_equity=starting_equity
+        )
+
+    @app.get("/performance/drawdown", dependencies=[Depends(require_auth)])
+    def drawdown(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return performance.drawdown_curve_payload(
+            svc._closed_trades(), starting_equity=starting_equity
+        )
+
+    @app.get("/logs/recent", dependencies=[Depends(require_auth)])
+    def logs_recent(
+        limit: int = Query(50, ge=1, le=500), svc: DashboardService = Depends(get_service)
+    ) -> list[dict[str, Any]]:
+        # Structured app logs go to stdout/files; the queryable audit log is the DB.
+        return svc.list_audit(limit=limit)
+
+    @app.get("/audit", dependencies=[Depends(require_auth)])
+    def audit(
+        event_type: str | None = None,
+        limit: int = Query(100, ge=1, le=1000),
+        svc: DashboardService = Depends(get_service),
+    ) -> list[dict[str, Any]]:
+        return svc.list_audit(event_type=event_type, limit=limit)
+
+    # ------------------------------------------------- controls (auth'd)
+    @app.post("/bot/pause", dependencies=[Depends(require_auth)])
+    def bot_pause(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.pause()
+
+    @app.post("/bot/resume", dependencies=[Depends(require_auth)])
+    def bot_resume(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.resume()
+
+    @app.post("/bot/emergency-stop", dependencies=[Depends(require_auth)])
+    def bot_emergency_stop(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.emergency_stop()
+
+    @app.post("/bot/clear-emergency-stop", dependencies=[Depends(require_auth)])
+    def bot_clear_emergency_stop(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.clear_emergency_stop()
+
+    @app.post("/bot/flatten", dependencies=[Depends(require_auth)])
+    def bot_flatten(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.flatten()
+
+    # ------------------------------------------------------- dashboard UI
+    @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth)])
+    def index(request: Request) -> Any:
+        return templates.TemplateResponse(
+            request, "index.html", {"public_url": settings.public_dashboard_url}
+        )
+
+    # Avoid noisy 500s for a missing favicon when viewed in a browser.
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> dict[str, str]:
+        raise HTTPException(status_code=404, detail="no favicon")
+
+    return app

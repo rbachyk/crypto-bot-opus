@@ -1,9 +1,87 @@
-# Dashboard Spec (Opus) — (planned)
+# Dashboard Spec (Opus) — Phase 7
 
-> **Claude Opus implementation.** Status: **planned (Phase 7)** — not implemented.
+> **Claude Opus implementation.** Status: **implemented (Phase 7, v1).** A FastAPI
+> app over the persisted operational records with HTTP Basic auth and protected
+> controls. It is **read-mostly**: no exchange orders, no Bybit private API, no
+> credentials beyond dashboard auth. Mainnet remains disabled.
 
-This will specify the authenticated dashboard/API: trade-history filters,
-performance analytics (net profit, expectancy, expectancy in R, profit factor,
-planned vs realized RR, max drawdown), equity/drawdown curves, and
-authentication-protected control routes. Auth requirements are already enforced in
-`Settings` (see [`safety.md`](safety.md)); the dashboard itself is not built yet.
+## Running
+
+```bash
+# Localhost-only (Caddy reverse-proxies on the VPS); needs DATABASE_URL + migrations
+uv run python scripts/run_dashboard.py            # 127.0.0.1:<DASHBOARD_PORT=8503>
+```
+
+The app (`crypto_trading_bot.dashboard.create_app(settings, database=...)`) serves
+both the JSON API and a minimal HTML dashboard at `/`.
+
+## Authentication
+
+- **HTTP Basic** at the app level, complementing Caddy Basic Auth at the edge (see
+  [`vps_caddy_cloudflare.md`](vps_caddy_cloudflare.md) — both layers recommended).
+- Enabled whenever `DASHBOARD_AUTH_ENABLED=true`. Every route **except `/health`**
+  requires valid credentials, including the HTML page and all control routes.
+- Verifies a bcrypt `DASHBOARD_AUTH_PASSWORD_HASH` (e.g. from `caddy hash-password`)
+  if set, else a plaintext `DASHBOARD_AUTH_PASSWORD`; constant-time comparison.
+- Credentials are never logged or returned. `/config` returns only
+  `Settings.safe_public_config()` — **no secrets**.
+
+## Routes
+
+| Method & path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /health` | public | liveness (`{status, bot_instance_id}`) |
+| `GET /status` | ✅ | full bot/account status (see below) |
+| `GET /config` | ✅ | safe public config (no secrets) |
+| `GET /positions` | ✅ | positions (`?open_only=true`) |
+| `GET /orders` `GET /fills` | ✅ | order/fill records |
+| `GET /trades` | ✅ | closed trades + filters |
+| `GET /signals` `GET /decisions` | ✅ | strategy signals / decisions |
+| `GET /performance/summary` | ✅ | metrics (below) |
+| `GET /performance/equity-curve` | ✅ | realized equity points |
+| `GET /performance/drawdown` | ✅ | drawdown curve + max drawdown |
+| `GET /logs/recent` `GET /audit` | ✅ | audit log (`?event_type=`) |
+| `POST /bot/pause` `…/resume` | ✅ | toggle new-entries-paused |
+| `POST /bot/emergency-stop` `…/clear-emergency-stop` | ✅ | toggle emergency stop |
+| `POST /bot/flatten` | ✅ | record a flatten request (Phase 8 executes) |
+
+All records are scoped to this instance's `bot_instance_id=opus`.
+
+### `/trades` filters
+
+`start`, `end` (ISO-8601 UTC; invalid → `400`), `symbol`, `side`, `strategy`,
+`mode`, `limit`, `offset`.
+
+### `/status` fields
+
+bot status; environment; trading mode; exchange; bot instance ID; active symbols;
+current positions; current equity; realized / unrealized / daily / weekly P&L;
+open risk; active strategy + version; current regime (null until Phase 11); last
+decision; last data timestamp; risk state; emergency-stop state.
+
+## Performance metrics
+
+`dashboard/performance.py` computes from persisted `ClosedTrade` rows (Decimal-exact;
+formulas per CLAUDE.md): trade count, win/loss rate, net profit, gross profit/loss,
+total fees/funding, average win/loss, largest win/loss, **profit factor**,
+**expectancy**, **expectancy in R**, average R, **planned vs realized RR**, equity
+curve, **max drawdown** (+ %). Reuses `analytics.metrics` for equity/drawdown.
+
+## Operational controls
+
+Control routes flip **persisted** flags in `bot_control_state` (one row per
+instance) and record an audit event. A trading loop consults these flags; the
+dashboard never places orders. `flatten` records the request and reports open
+positions — actual position flattening lands with demo execution in **Phase 8**.
+
+## Security & deployment
+
+- Bind to **`127.0.0.1`** only; never expose raw ports publicly — Caddy reverse
+  proxies `crypto-bot-opus.datonum.com` → `127.0.0.1:8503`.
+- Auth required for demo/mainnet-style deployments (enforced by `Settings`).
+- Secrets never exposed; `Decimal` preserved as strings in JSON.
+
+## Out of scope (Phase 7)
+
+No real order placement, no Bybit private API, no live/demo execution, no ML, no
+new strategies. The `flatten` control is a recorded request only until Phase 8.

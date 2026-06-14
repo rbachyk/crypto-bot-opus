@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>crypto-trading-bot (opus) — dashboard</title>
+  <style>
+    :root { --bg:#0f1419; --panel:#1b232d; --fg:#e6edf3; --muted:#8b98a5; --accent:#3fb950; --bad:#f85149; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
+    header { padding:12px 20px; border-bottom:1px solid #283039; display:flex; gap:16px; align-items:baseline; }
+    header h1 { font-size:16px; margin:0; }
+    header .muted { color:var(--muted); font-size:12px; }
+    main { padding:16px 20px; display:grid; grid-template-columns:1fr 1fr; gap:16px; max-width:1100px; }
+    .panel { background:var(--panel); border:1px solid #283039; border-radius:8px; padding:14px; }
+    .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 10px; }
+    .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; font-variant-numeric:tabular-nums; }
+    .kv div:nth-child(odd){ color:var(--muted); }
+    .full { grid-column:1 / -1; }
+    table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
+    th,td { text-align:right; padding:4px 8px; border-bottom:1px solid #283039; white-space:nowrap; }
+    th:first-child, td:first-child { text-align:left; }
+    .pos { color:var(--accent); } .neg { color:var(--bad); }
+    button { background:#21262d; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:6px 10px; cursor:pointer; }
+    button:hover { border-color:#8b98a5; }
+    .controls { display:flex; gap:8px; flex-wrap:wrap; }
+    .badge { padding:2px 8px; border-radius:999px; font-size:12px; }
+    .badge.active { background:#16331f; color:var(--accent); }
+    .badge.paused { background:#3a2e12; color:#d29922; }
+    .badge.emergency_stop { background:#3a1518; color:var(--bad); }
+    svg { width:100%; height:80px; }
+    .note { color:var(--muted); font-size:12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>crypto-trading-bot <span class="muted">opus</span></h1>
+    <span class="muted" id="hdr-mode"></span>
+    <span class="muted">{{ public_url }}</span>
+    <span id="hdr-status"></span>
+  </header>
+  <main>
+    <section class="panel">
+      <h2>Status</h2>
+      <div class="kv" id="status"></div>
+    </section>
+    <section class="panel">
+      <h2>Performance (net, after costs)</h2>
+      <div class="kv" id="perf"></div>
+    </section>
+    <section class="panel">
+      <h2>Equity curve</h2>
+      <svg id="equity" viewBox="0 0 300 80" preserveAspectRatio="none"></svg>
+    </section>
+    <section class="panel">
+      <h2>Drawdown</h2>
+      <svg id="drawdown" viewBox="0 0 300 80" preserveAspectRatio="none"></svg>
+    </section>
+    <section class="panel full">
+      <h2>Controls <span class="note">(authenticated — paper/shadow flags)</span></h2>
+      <div class="controls">
+        <button onclick="ctl('pause')">Pause</button>
+        <button onclick="ctl('resume')">Resume</button>
+        <button onclick="ctl('emergency-stop')">Emergency stop</button>
+        <button onclick="ctl('clear-emergency-stop')">Clear emergency</button>
+        <button onclick="ctl('flatten')">Flatten</button>
+      </div>
+    </section>
+    <section class="panel full">
+      <h2>Recent trades</h2>
+      <table id="trades"><thead><tr>
+        <th>closed_at</th><th>symbol</th><th>side</th><th>mode</th><th>qty</th>
+        <th>net_pnl</th><th>R</th></tr></thead><tbody></tbody></table>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    async function get(path){ const r = await fetch(path); if(!r.ok) throw new Error(path+': '+r.status); return r.json(); }
+    function kv(el, obj){ el.innerHTML=''; for(const [k,v] of Object.entries(obj)){
+      const a=document.createElement('div'); a.textContent=k; const b=document.createElement('div');
+      b.textContent = (v===null||v===undefined)? '—' : (typeof v==='object'? JSON.stringify(v): v);
+      el.append(a,b); } }
+    function spark(el, values, invert){
+      el.innerHTML=''; if(!values.length) return;
+      const n=values.length, min=Math.min(...values), max=Math.max(...values), span=(max-min)||1;
+      const pts=values.map((v,i)=>{ const x=(i/(Math.max(1,n-1)))*300; let y=80-((v-min)/span)*76-2; return x.toFixed(1)+','+y.toFixed(1); }).join(' ');
+      const p=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+      p.setAttribute('points',pts); p.setAttribute('fill','none');
+      p.setAttribute('stroke', invert?'#f85149':'#3fb950'); p.setAttribute('stroke-width','1.5'); el.append(p);
+    }
+    async function ctl(action){ await fetch('/bot/'+action,{method:'POST'}); refresh(); }
+    async function refresh(){
+      try {
+        const s = await get('/status');
+        $('hdr-mode').textContent = s.environment+' / '+s.trading_mode+' / '+s.exchange;
+        const badge=document.createElement('span'); badge.className='badge '+s.bot_status; badge.textContent=s.bot_status;
+        $('hdr-status').innerHTML=''; $('hdr-status').append(badge);
+        kv($('status'), {
+          instance:s.bot_instance_id, symbols:(s.active_symbols||[]).join(','),
+          equity:s.current_equity, realized_pnl:s.realized_pnl, unrealized_pnl:s.unrealized_pnl,
+          daily_pnl:s.daily_pnl, weekly_pnl:s.weekly_pnl, open_positions:s.open_position_count,
+          strategy:s.active_strategy+' v'+s.strategy_version, regime:s.current_regime,
+          last_data:s.last_data_timestamp, emergency_stop:s.emergency_stop_active });
+        const p = await get('/performance/summary');
+        kv($('perf'), { trades:p.trade_count, win_rate:p.win_rate, net_profit:p.net_profit,
+          profit_factor:p.profit_factor, expectancy:p.expectancy, expectancy_R:p.expectancy_r,
+          avg_planned_RR:p.average_planned_rr, avg_realized_RR:p.average_realized_rr,
+          max_drawdown:p.max_drawdown, total_fees:p.total_fees });
+        const eq = await get('/performance/equity-curve');
+        spark($('equity'), eq.points.map(x=>parseFloat(x.equity)), false);
+        const dd = await get('/performance/drawdown');
+        spark($('drawdown'), dd.points.map(x=>parseFloat(x.drawdown)), true);
+        const t = await get('/trades?limit=25');
+        const tb=$('trades').querySelector('tbody'); tb.innerHTML='';
+        for(const x of t){ const tr=document.createElement('tr');
+          const cls = parseFloat(x.net_pnl)>=0?'pos':'neg';
+          tr.innerHTML = `<td>${x.closed_at||''}</td><td>${x.symbol}</td><td>${x.side}</td>`+
+            `<td>${x.trading_mode}</td><td>${x.quantity}</td>`+
+            `<td class="${cls}">${x.net_pnl}</td><td>${x.r_multiple||''}</td>`;
+          tb.append(tr); }
+      } catch(e){ console.error(e); }
+    }
+    refresh(); setInterval(refresh, 5000);
+  </script>
+</body>
+</html>

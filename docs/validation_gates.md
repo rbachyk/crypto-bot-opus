@@ -17,6 +17,15 @@
   drawdown/exposure limits, stop-distance and spread filters, and the full
   `RejectReason` catalogue. Every decision is explainable and tagged
   `bot_instance_id=opus`. See [`safety.md`](safety.md).
+- **Paper & shadow (Phase 6):** simulated/theoretical execution behind the risk
+  engine. Every decision (accepted/rejected/no-trade) is persisted under
+  `bot_instance_id=opus`; rejected trades carry their `RejectReason`; emergency
+  stop / pause / stale data block entries; **no real orders** are placed.
+- **Dashboard observability (Phase 7):** an authenticated read API surfaces the
+  evidence a promotion review needs — net profit, profit factor, expectancy,
+  expectancy in R, planned vs realized RR, equity/drawdown curves, trade history
+  with filters, decisions, and audit — plus authenticated pause/emergency-stop
+  controls. Secrets are never exposed; the dashboard places no orders.
 
 ## Backtest as a validation gate (Phase 4)
 
@@ -53,5 +62,5 @@ violating risk:
 
 Promotion gates between modes (backtest → paper → shadow → demo → mainnet),
 walk-forward validation, and champion/challenger acceptance criteria arrive in
-later phases. **Phase 5 includes no paper/shadow/demo/live trading, Bybit private
-API, or order placement.**
+later phases. **Phase 6 adds paper/shadow (simulated) only — no demo/live trading,
+no Bybit private API, and no real order placement. Bybit demo execution is Phase 8.**

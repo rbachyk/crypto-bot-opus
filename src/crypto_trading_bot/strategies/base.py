@@ -50,6 +50,7 @@ class Strategy(ABC):
     """Deterministic strategy interface."""
 
     name: str = "strategy"
+    version: str = "0.1.0"
 
     @property
     @abstractmethod

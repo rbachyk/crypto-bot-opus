@@ -122,6 +122,50 @@ Conservative ~$100 defaults (in `RiskConfig`, capital limits pulled from
 > Phase 5 is the **risk engine only** — no paper/shadow/demo/live trading, no Bybit
 > private API, and no order placement. Mainnet remains disabled by default.
 
+## Paper & shadow trading (Phase 6)
+
+The paper/shadow runner (`execution/`) is **simulated execution only**: it places
+**no real exchange orders**, uses **no Bybit private API**, and needs **no API
+credentials**.
+
+- **Paper** = simulated internal orders, fills, positions, closed trades, and P&L.
+- **Shadow** = theoretical order *intents* and recorded decisions only (no fills,
+  no positions) — "what would have happened" conservatively.
+- The **risk engine remains the final authority**: a proposal that the engine
+  rejects produces **no** simulated order; the rejection is persisted with its
+  explicit `RejectReason`. Emergency stop, paused entries, and stale data all block
+  new entries (via the engine), and the runner audits them.
+- Every operational record carries `bot_instance_id=opus`; simulated
+  client-order-IDs use `CBOT_OPUS`; foreign prefixes (`CBOT_CODEX`/`CBOT_CLAUDE`)
+  are refused by the recorder.
+- Fills are conservative/adverse and intrabar stop+target conflicts resolve to the
+  **stop**; runs are deterministic on replayed/fixture data. Neither mode proves
+  live profitability.
+
+> Phase 6 does **not** place real orders and does **not** use the Bybit private
+> API. Bybit **demo** execution begins only in Phase 8. Mainnet remains disabled.
+
+## Dashboard auth & controls (Phase 7)
+
+The dashboard/API (`dashboard/`) is **read-mostly** — it places no exchange orders
+and uses no Bybit private API.
+
+- **Authentication:** HTTP Basic, app-level (complements Caddy Basic Auth at the
+  edge). When `DASHBOARD_AUTH_ENABLED=true`, every route except `/health` requires
+  valid credentials — including the HTML page and **all** control routes. A bcrypt
+  `DASHBOARD_AUTH_PASSWORD_HASH` is preferred (e.g. `caddy hash-password`), with a
+  plaintext `DASHBOARD_AUTH_PASSWORD` fallback; comparison is constant-time.
+- **Secret hygiene:** `/config` returns only `Settings.safe_public_config()` —
+  never API keys, the dashboard password/hash, the database URL, or the mainnet
+  acknowledgement. Credentials are never logged or returned.
+- **Controls:** `POST /bot/{pause,resume,emergency-stop,clear-emergency-stop,
+  flatten}` flip **persisted** flags in `bot_control_state` (one row per instance,
+  tagged `bot_instance_id=opus`) and record an audit event. They do **not** place
+  orders; `flatten` records a request only (execution arrives in Phase 8). A
+  trading loop consults these flags — the risk engine remains final authority.
+- **Network:** bind to `127.0.0.1` only; never expose raw ports publicly (Caddy
+  reverse-proxies). Mainnet remains disabled.
+
 ## Instance isolation
 
 - `BOT_INSTANCE_ID` is required for `paper`, `shadow`, `bybit_demo`,
@@ -155,3 +199,17 @@ high, insufficient balance, min-order-size, disabled long/short/symbol/strategy,
 many positions); decisions carry `bot_instance_id=opus` and a clear reason code;
 size does not escalate after losses; and the mainnet gate blocks unpermitted mainnet
 contexts.
+
+`tests/execution/` proves paper/shadow: paper creates simulated decisions/orders/
+fills/positions/closed-trades/P&L; shadow creates theoretical intents but **no**
+fills/positions; rejected/no-trade decisions are recorded; emergency stop, paused
+entries, and stale data block new entries; a risk rejection prevents any simulated
+order; all records carry `bot_instance_id=opus`; client-order-IDs use `CBOT_OPUS`
+and foreign prefixes are refused; and runs are deterministic on fixture data.
+
+`tests/dashboard/` proves the dashboard: `/health` is public and every other route
+(incl. controls) requires valid Basic auth; bad credentials are rejected; `/config`
+exposes no secrets; performance metrics (profit factor / expectancy / RR / net /
+drawdown) and equity/drawdown curves are correct; trade history honours date and
+attribute filters; controls mutate persisted state and audit under `opus`; and the
+dashboard imports no exchange/order-placement modules.

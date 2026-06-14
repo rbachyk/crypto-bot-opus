@@ -1,0 +1,282 @@
+"""Read/aggregate service backing the dashboard routes.
+
+Reads persisted operational records (scoped to this instance's ``bot_instance_id``)
+and assembles the status/analytics payloads. Decimal columns are stored as text on
+SQLite, so monetary aggregates are summed in Python (Decimal-exact) rather than via
+SQL ``SUM``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from crypto_trading_bot.config.settings import Settings
+from crypto_trading_bot.db.models import (
+    AccountSnapshot,
+    AuditEvent,
+    ClosedTrade,
+    Fill,
+    MarketKline,
+    Order,
+    Position,
+    StrategyDecision,
+    StrategySignal,
+)
+from crypto_trading_bot.db.repositories import AuditEventRepository, BotControlStateRepository
+from crypto_trading_bot.serialization import decimal_str
+from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
+
+_ZERO = Decimal("0")
+
+
+def serialize_row(obj: Any) -> dict[str, Any]:
+    """Generic ORM→dict serializer (Decimal→string, datetime→ISO-8601)."""
+    out: dict[str, Any] = {}
+    for attr in sa_inspect(obj).mapper.column_attrs:
+        value = getattr(obj, attr.key)
+        if isinstance(value, Decimal):
+            out[attr.key] = decimal_str(value)
+        elif isinstance(value, datetime):
+            out[attr.key] = value.isoformat()
+        else:
+            out[attr.key] = value
+    return out
+
+
+class DashboardService:
+    def __init__(self, session: Session, settings: Settings) -> None:
+        self.session = session
+        self.settings = settings
+        self.instance = settings.bot_instance_id
+        self.control = BotControlStateRepository(session)
+        self.audit = AuditEventRepository(session)
+
+    # ------------------------------------------------------------- generic
+    def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
+        stmt: Any = select(model).where(model.bot_instance_id == self.instance)
+        return stmt.order_by(order_col.desc() if newest_first else order_col.asc())
+
+    def _sum_decimal(self, values: Sequence[Decimal]) -> Decimal:
+        return sum(values, _ZERO)
+
+    # --------------------------------------------------------------- lists
+    def list_orders(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self.session.scalars(self._scoped(Order, Order.created_at).limit(limit)).all()
+        return [serialize_row(r) for r in rows]
+
+    def list_fills(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self.session.scalars(self._scoped(Fill, Fill.created_at).limit(limit)).all()
+        return [serialize_row(r) for r in rows]
+
+    def list_positions(self, *, open_only: bool = False, limit: int = 100) -> list[dict[str, Any]]:
+        stmt = self._scoped(Position, Position.created_at)
+        if open_only:
+            stmt = stmt.where(Position.is_open.is_(True))
+        return [serialize_row(r) for r in self.session.scalars(stmt.limit(limit)).all()]
+
+    def list_signals(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self.session.scalars(
+            self._scoped(StrategySignal, StrategySignal.created_at).limit(limit)
+        ).all()
+        return [serialize_row(r) for r in rows]
+
+    def list_decisions(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self.session.scalars(
+            self._scoped(StrategyDecision, StrategyDecision.created_at).limit(limit)
+        ).all()
+        return [serialize_row(r) for r in rows]
+
+    def list_audit(
+        self, *, event_type: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        stmt = self._scoped(AuditEvent, AuditEvent.created_at)
+        if event_type:
+            stmt = stmt.where(AuditEvent.event_type == event_type)
+        return [serialize_row(r) for r in self.session.scalars(stmt.limit(limit)).all()]
+
+    def list_trades(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        symbol: str | None = None,
+        side: str | None = None,
+        strategy: str | None = None,
+        mode: str | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        stmt = self._scoped(ClosedTrade, ClosedTrade.closed_at)
+        if start is not None:
+            stmt = stmt.where(ClosedTrade.closed_at >= start)
+        if end is not None:
+            stmt = stmt.where(ClosedTrade.closed_at <= end)
+        if symbol:
+            stmt = stmt.where(ClosedTrade.symbol == symbol)
+        if side:
+            stmt = stmt.where(ClosedTrade.side == side)
+        if strategy:
+            stmt = stmt.where(ClosedTrade.strategy_name == strategy)
+        if mode:
+            stmt = stmt.where(ClosedTrade.trading_mode == mode)
+        rows = self.session.scalars(stmt.offset(offset).limit(limit)).all()
+        return [serialize_row(r) for r in rows]
+
+    def _closed_trades(self) -> list[ClosedTrade]:
+        stmt = (
+            select(ClosedTrade)
+            .where(ClosedTrade.bot_instance_id == self.instance)
+            .order_by(ClosedTrade.closed_at.asc())
+        )
+        return list(self.session.scalars(stmt).all())
+
+    # -------------------------------------------------------------- status
+    def _pnl_since(self, since: datetime) -> Decimal:
+        stmt = select(ClosedTrade).where(
+            ClosedTrade.bot_instance_id == self.instance, ClosedTrade.closed_at >= since
+        )
+        return self._sum_decimal([t.net_pnl for t in self.session.scalars(stmt).all()])
+
+    def status(self) -> dict[str, Any]:
+        control = self.control.get_or_create(bot_instance_id=self.instance)
+        emergency = bool(self.settings.emergency_stop_active or control.emergency_stop_active)
+        paused = bool(control.new_entries_paused)
+        bot_status = "emergency_stop" if emergency else ("paused" if paused else "active")
+
+        open_positions = self.session.scalars(
+            select(Position).where(
+                Position.bot_instance_id == self.instance, Position.is_open.is_(True)
+            )
+        ).all()
+
+        latest_snapshot = self.session.scalars(
+            self._scoped(AccountSnapshot, AccountSnapshot.created_at).limit(1)
+        ).first()
+        starting = Decimal(str(self.settings.account_starting_capital_usd))
+        all_trades = self._closed_trades()
+        realized = self._sum_decimal([t.net_pnl for t in all_trades])
+        current_equity = latest_snapshot.equity if latest_snapshot else starting + realized
+        unrealized = self._sum_decimal([p.unrealized_pnl for p in open_positions])
+
+        now = datetime.now(UTC)
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        week_start = day_start - timedelta(days=now.weekday())
+
+        last_decision = self.session.scalars(
+            self._scoped(StrategyDecision, StrategyDecision.created_at).limit(1)
+        ).first()
+        last_kline = self.session.scalars(
+            self._scoped(MarketKline, MarketKline.open_time).limit(1)
+        ).first()
+        baseline = MovingAverageTrendPullback()
+        active_strategy = last_decision.strategy_name if last_decision else baseline.name
+
+        return {
+            "bot_status": bot_status,
+            "bot_instance_id": self.instance,
+            "environment": self.settings.environment.value,
+            "trading_mode": self.settings.trading_mode.value,
+            "exchange": self.settings.exchange,
+            "active_symbols": list(self.settings.symbols),
+            "current_positions": [serialize_row(p) for p in open_positions],
+            "open_position_count": len(open_positions),
+            "current_equity": decimal_str(current_equity),
+            "realized_pnl": decimal_str(realized),
+            "unrealized_pnl": decimal_str(unrealized),
+            "daily_pnl": decimal_str(self._pnl_since(day_start)),
+            "weekly_pnl": decimal_str(self._pnl_since(week_start)),
+            "open_risk": decimal_str(_ZERO),  # per-position stop risk: tracked from Phase 8
+            "active_strategy": active_strategy,
+            "strategy_version": baseline.version,
+            "current_regime": None,  # regime detection arrives in Phase 11
+            "last_decision": serialize_row(last_decision) if last_decision else None,
+            "last_data_timestamp": last_kline.open_time.isoformat() if last_kline else None,
+            "risk_state": {
+                "emergency_stop_active": emergency,
+                "new_entries_paused": paused,
+                "max_daily_loss_pct": str(self.settings.max_daily_loss_pct),
+                "max_total_drawdown_pct": str(self.settings.max_total_drawdown_pct),
+            },
+            "emergency_stop_active": emergency,
+        }
+
+    def control_state(self) -> dict[str, Any]:
+        return serialize_row(self.control.get_or_create(bot_instance_id=self.instance))
+
+    # ------------------------------------------------------------ controls
+    def _set_control(
+        self,
+        *,
+        event_type: str,
+        message: str,
+        severity: str = "info",
+        new_entries_paused: bool | None = None,
+        emergency_stop_active: bool | None = None,
+        flatten_requested: bool = False,
+    ) -> dict[str, Any]:
+        state = self.control.set_flags(
+            bot_instance_id=self.instance,
+            new_entries_paused=new_entries_paused,
+            emergency_stop_active=emergency_stop_active,
+            flatten_requested=flatten_requested,
+        )
+        self.audit.record(
+            bot_instance_id=self.instance,
+            event_type=event_type,
+            message=message,
+            severity=severity,
+            trading_mode=self.settings.trading_mode.value,
+            context={"source": "dashboard"},
+        )
+        return serialize_row(state)
+
+    def pause(self) -> dict[str, Any]:
+        return self._set_control(
+            event_type="control_pause", message="new entries paused", new_entries_paused=True
+        )
+
+    def resume(self) -> dict[str, Any]:
+        return self._set_control(
+            event_type="control_resume", message="new entries resumed", new_entries_paused=False
+        )
+
+    def emergency_stop(self) -> dict[str, Any]:
+        return self._set_control(
+            event_type="control_emergency_stop",
+            message="emergency stop activated",
+            severity="critical",
+            emergency_stop_active=True,
+            new_entries_paused=True,
+        )
+
+    def clear_emergency_stop(self) -> dict[str, Any]:
+        return self._set_control(
+            event_type="control_clear_emergency_stop",
+            message="emergency stop cleared",
+            severity="warning",
+            emergency_stop_active=False,
+        )
+
+    def flatten(self) -> dict[str, Any]:
+        open_count = self.session.scalars(
+            select(Position).where(
+                Position.bot_instance_id == self.instance, Position.is_open.is_(True)
+            )
+        ).all()
+        state = self._set_control(
+            event_type="control_flatten",
+            message=f"flatten requested ({len(open_count)} open position(s))",
+            severity="warning",
+            flatten_requested=True,
+        )
+        # No real/demo execution exists yet (Phase 8); this records the request only.
+        state["open_positions"] = len(open_count)
+        state["note"] = "flatten request recorded; execution begins in Phase 8 (demo)"
+        return state

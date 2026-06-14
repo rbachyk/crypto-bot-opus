@@ -1,0 +1,75 @@
+"""Performance analytics + trade-history filters."""
+
+from __future__ import annotations
+
+from sqlalchemy.orm import Session
+
+from crypto_trading_bot.domain.market_data import utc_from_millis
+from tests.dashboard.conftest import MIN, DashboardHarness, make_closed_trade
+
+
+def _seed_mixed(session: Session) -> None:
+    # net: +20, -10, +30, -10  -> profit factor 50/20 = 2.5, expectancy 7.5, avg R 0.75
+    make_closed_trade(session, net_pnl="20", r_multiple="2", closed_at=utc_from_millis(1 * MIN))
+    make_closed_trade(session, net_pnl="-10", r_multiple="-1", closed_at=utc_from_millis(2 * MIN))
+    make_closed_trade(session, net_pnl="30", r_multiple="3", closed_at=utc_from_millis(3 * MIN))
+    make_closed_trade(session, net_pnl="-10", r_multiple="-1", closed_at=utc_from_millis(4 * MIN))
+
+
+def test_summary_metrics(dash: DashboardHarness) -> None:
+    dash.seed(_seed_mixed)
+    p = dash.client.get("/performance/summary", auth=dash.auth).json()
+    assert p["trade_count"] == 4
+    assert p["net_profit"] == "30"  # 20-10+30-10
+    assert p["gross_profit"] == "50"
+    assert p["gross_loss"] == "-20"
+    assert p["profit_factor"] == "2.5"
+    assert p["win_rate"] == "0.5"
+    assert p["expectancy"] == "7.5"
+    assert p["expectancy_r"] == "0.75"
+    assert p["average_planned_rr"] == "2"
+
+
+def test_equity_and_drawdown_curves(dash: DashboardHarness) -> None:
+    dash.seed(_seed_mixed)
+    eq = dash.client.get("/performance/equity-curve", auth=dash.auth).json()
+    # seed + 4 trades -> 5 points, ending at 100+50
+    assert [pt["equity"] for pt in eq["points"]] == ["100", "120", "110", "140", "130"]
+
+    dd = dash.client.get("/performance/drawdown", auth=dash.auth).json()
+    assert dd["max_drawdown"] == "10"  # peak 120 -> 110
+    assert len(dd["points"]) == 5
+
+
+def test_empty_performance_is_safe(dash: DashboardHarness) -> None:
+    p = dash.client.get("/performance/summary", auth=dash.auth).json()
+    assert p["trade_count"] == 0
+    assert p["net_profit"] == "0"
+    assert p["profit_factor"] is None
+
+
+def test_trade_date_filters(dash: DashboardHarness) -> None:
+    dash.seed(_seed_mixed)
+    # Window covering minutes 2..3 only -> 2 trades. Use params= for correct encoding.
+    params = {
+        "start": utc_from_millis(2 * MIN).isoformat(),
+        "end": utc_from_millis(3 * MIN).isoformat(),
+    }
+    rows = dash.client.get("/trades", params=params, auth=dash.auth).json()
+    assert len(rows) == 2
+
+
+def test_invalid_date_filter_returns_400(dash: DashboardHarness) -> None:
+    r = dash.client.get("/trades", params={"start": "not-a-date"}, auth=dash.auth)
+    assert r.status_code == 400
+
+
+def test_trade_symbol_and_mode_filters(dash: DashboardHarness) -> None:
+    def seed(session: Session) -> None:
+        make_closed_trade(session, symbol="ETHUSDT", trading_mode="paper")
+        make_closed_trade(session, symbol="BTCUSDT", trading_mode="shadow")
+
+    dash.seed(seed)
+    assert len(dash.client.get("/trades?symbol=ETHUSDT", auth=dash.auth).json()) == 1
+    assert len(dash.client.get("/trades?mode=shadow", auth=dash.auth).json()) == 1
+    assert len(dash.client.get("/trades", auth=dash.auth).json()) == 2

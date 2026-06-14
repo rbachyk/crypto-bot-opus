@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     environment: Environment = Environment.development
     trading_mode: TradingMode = TradingMode.paper
 
+    # --- Market scope -------------------------------------------------------
+    exchange: str = "bybit"
+    default_symbol: str = "ETHUSDT"
+    symbols: list[str] = Field(default_factory=lambda: ["ETHUSDT"])
+
     # --- Instance isolation -------------------------------------------------
     bot_instance_id: str = "opus"
     bot_name: str = "crypto-trading-bot-opus"
@@ -241,6 +246,9 @@ class Settings(BaseSettings):
             "order_client_id_prefix": self.order_client_id_prefix,
             "environment": self.environment.value,
             "trading_mode": self.trading_mode.value,
+            "exchange": self.exchange,
+            "default_symbol": self.default_symbol,
+            "symbols": list(self.symbols),
             "account_starting_capital_usd": str(self.account_starting_capital_usd),
             "risk_per_trade_pct": str(self.risk_per_trade_pct),
             "max_daily_loss_pct": str(self.max_daily_loss_pct),

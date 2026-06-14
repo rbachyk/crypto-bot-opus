@@ -56,11 +56,26 @@ src/crypto_trading_bot/
     sources.py           # candle sources: repository + JSON fixture fallback
   analytics/             # performance metrics (Phase 4)
     metrics.py           # after-cost metrics, equity curve, drawdown
-  db/                    # persistence (Phase 2) incl. market_klines table
+  risk/                  # deterministic risk engine — final authority (Phase 5)
+  execution/             # paper & shadow trading — SIMULATED only (Phase 6)
+    broker.py            # SimulatedBroker (adverse fills, single position, ambiguity→stop)
+    recorder.py          # OperationalRecorder (records + instance/prefix isolation)
+    runner.py            # TradingRunner (strategy → risk → simulated execution)
+    session.py / cli.py  # wire-up + shared CLI for the runners
+  dashboard/             # authenticated read API + minimal UI (Phase 7)
+    app.py               # FastAPI app factory (all routes)
+    auth.py              # HTTP Basic (bcrypt/plaintext, constant-time)
+    service.py           # status + filtered listings + control-state ops
+    performance.py       # summary/equity/drawdown from ClosedTrade rows
+    templates/index.html # minimal dashboard page
+  db/                    # persistence (Phase 2) incl. market_klines, bot_control_state
 scripts/
   download_history.py    # fetch + store public klines (needs DATABASE_URL)
   validate_market_data.py # report duplicates/gaps/staleness for stored klines
   run_backtest.py        # run baseline backtest over stored/fixture candles
+  run_paper.py           # run the PAPER loop (simulated orders/fills/positions)
+  run_shadow.py          # run the SHADOW loop (theoretical intents + decisions)
+  run_dashboard.py       # serve the dashboard/API on 127.0.0.1:<DASHBOARD_PORT>
 ```
 
 ### Settings (`config/settings.py`)
@@ -130,6 +145,49 @@ fallback (same validated `Kline` type — the fallback does not weaken Phase 3).
 
 > **OHLCV backtesting has limitations.** Positive backtest results do **not** prove
 > live profitability; realistic 1m execution needs data beyond OHLCV.
+
+### Paper & shadow trading (`execution/`, `risk/`) — Phases 5–6
+
+**Simulated only — no real exchange orders, no private API, no credentials.** The
+runner threads each bar through the deterministic risk engine, which has **final
+authority**:
+
+```
+candles ─▶ Strategy.evaluate ─▶ Signal ─▶ TradeProposal
+                                              │
+                              MarketConditions ▼ (emergency/pause/stale/spread)
+                                        RiskEngine.evaluate  ── FINAL AUTHORITY
+                                       /            \
+                              rejected              approved (sized: risk-at-stop)
+                                 │                      │
+                   record RiskDecision           OrderIntent (CBOT_OPUS-...)
+                   (+ reason code, audit)        /                 \
+                                          PAPER                    SHADOW
+                                    Order(filled)+Fill+        Order(status=intent)
+                                    Position; on exit          only; theoretical
+                                    ClosedTrade + equity       ClosedTrade record
+```
+
+* **Paper** simulates internal orders, fills, positions, and closed trades; **shadow**
+  records only theoretical order *intents* and decisions (plus a theoretical closed
+  trade) — no fills, no positions.
+* Fills are conservative/adverse; intrabar stop+target both touched → **stop**
+  (worst case). Non-lookahead: signals fill at the next bar's open.
+* Every record carries `bot_instance_id=opus`; client-order-IDs use `CBOT_OPUS`;
+  foreign prefixes (`CBOT_CODEX`/`CBOT_CLAUDE`) are refused.
+* Deterministic on replayed/fixture data. Bybit **demo** execution is Phase 8.
+
+### Dashboard & read API (`dashboard/`) — Phase 7
+
+A **read-mostly** FastAPI app over the persisted operational records — no exchange
+orders, no Bybit private API. HTTP Basic auth (bcrypt hash preferred) guards every
+route except `/health`; `/config` exposes only `safe_public_config()` (no secrets).
+Performance analytics (`performance.py`) compute Decimal-exact profit factor /
+expectancy / RR / equity / drawdown from `ClosedTrade`, reusing `analytics.metrics`.
+Operational controls (`POST /bot/*`) flip **persisted** flags in `bot_control_state`
+(one row per instance) and audit the action — a trading loop consults them; the
+dashboard itself never trades. Served on `127.0.0.1` only; Caddy reverse-proxies
+`crypto-bot-opus.datonum.com`. See [`dashboard_spec.md`](dashboard_spec.md).
 
 ## Trading modes
 

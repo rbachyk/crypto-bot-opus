@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–5 implemented
+## Status — Phases 0–7 implemented
 
 Implemented so far:
 
@@ -33,10 +33,18 @@ Implemented so far:
   risk-at-stop sizing for ~$100, loss/drawdown/exposure limits, stop-distance and
   spread filters, the full `RejectReason` catalogue, and explainable decisions
   tagged `bot_instance_id=opus`. Anti-martingale; never escalates risk (Phase 5).
+- **Paper & shadow trading (simulated):** strategy → risk engine → simulated
+  execution. Paper records simulated orders/fills/positions/closed-trades/P&L;
+  shadow records theoretical order intents + accepted/rejected/no-trade decisions
+  (no fills/positions). **No real orders, no private API, no credentials** (Phase 6).
+- **Authenticated dashboard / read API:** FastAPI over the persisted records —
+  status, trade history with filters, performance analytics (profit factor,
+  expectancy, RR, equity/drawdown curves), audit, and **authenticated** pause /
+  emergency-stop / flatten controls. Read-mostly; secrets never exposed (Phase 7).
 
 **Not yet implemented** (planned — do not assume these exist):
-paper/shadow execution, exchange execution, Bybit **private** API, order placement,
-the dashboard, live trading, machine learning, and additional strategies. See
+Bybit **demo/private** API, real order placement, live trading, machine learning,
+and additional strategies. See
 [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
@@ -210,6 +218,48 @@ decision = engine.evaluate(
 > Phase 5 is the **risk engine only** — no paper/shadow/demo/live trading, no Bybit
 > private API, no order placement. Mainnet remains disabled by default.
 
+## Paper & shadow trading (Phase 6 — simulated only)
+
+Runs strategy → risk engine (final authority) → **simulated** execution. **No real
+exchange orders, no Bybit private API, no credentials.** Requires `DATABASE_URL`
+(+ migrated schema) for the `db` source, or a JSON fixture.
+
+```bash
+# Paper: simulated internal orders, fills, positions, closed trades, P&L
+uv run python scripts/run_paper.py --symbol ETHUSDT --timeframe 1m
+
+# Shadow: theoretical order intents + recorded decisions only (no fills/positions)
+uv run python scripts/run_shadow.py --source fixture --fixture-file candles.json
+```
+
+Every record is persisted under `bot_instance_id=opus`; simulated client-order-IDs
+use `CBOT_OPUS` (foreign prefixes are refused); rejected and no-trade decisions are
+recorded with explicit reason codes; runs are deterministic on fixture data.
+
+> Both modes are **simulated** and do **not** prove live profitability. Bybit
+> **demo** execution begins only in Phase 8. Mainnet remains disabled.
+
+## Dashboard / read API (Phase 7 — authenticated, read-mostly)
+
+A FastAPI app over the persisted records: status, trade history with filters,
+performance analytics (profit factor, expectancy, RR, equity/drawdown curves),
+audit, and **authenticated** pause / emergency-stop / flatten controls. It places
+**no exchange orders**, uses **no Bybit private API**, and never exposes secrets.
+
+```bash
+# Requires DATABASE_URL + migrated schema. Binds to 127.0.0.1 only.
+uv run python scripts/run_dashboard.py            # 127.0.0.1:8503
+
+# HTTP Basic: DASHBOARD_AUTH_USERNAME + DASHBOARD_AUTH_PASSWORD (or _HASH)
+curl -s -u admin:secret http://127.0.0.1:8503/status
+curl -s http://127.0.0.1:8503/health             # /health is public
+```
+
+> Raw ports must **not** be exposed publicly — Caddy reverse-proxies
+> `crypto-bot-opus.datonum.com` → `127.0.0.1:8503`. See
+> [`docs/dashboard_spec.md`](docs/dashboard_spec.md) and
+> [`docs/vps_caddy_cloudflare.md`](docs/vps_caddy_cloudflare.md).
+
 ## Project layout
 
 ```
@@ -223,13 +273,15 @@ src/crypto_trading_bot/
   backtest/      # candle-based engine, conservative costs, candle sources
   analytics/     # deterministic performance metrics, equity/drawdown curves
   risk/          # deterministic risk engine (final authority, risk-at-stop sizing)
+  execution/     # paper & shadow trading — SIMULATED only (broker/recorder/runner)
+  dashboard/     # authenticated FastAPI read API + minimal UI (Phase 7)
   db/            # SQLAlchemy models, Decimal-safe types, repositories, session
   logging_config.py
   cli.py
 migrations/      # Alembic env + versioned migrations
-scripts/         # download_history.py, validate_market_data.py, run_backtest.py
-tests/           # safety + persistence + market-data + backtest test suites
-docs/            # master plan, architecture, safety, data model, strategy contract
+scripts/         # download_history, validate_market_data, run_backtest, run_paper, run_shadow, run_dashboard
+tests/           # safety + persistence + market-data + backtest + risk + execution + dashboard
+docs/            # master plan, architecture, safety, data model, strategy contract, dashboard spec
 ```
 
 ## Deployment (planned)

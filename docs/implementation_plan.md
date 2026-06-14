@@ -25,8 +25,8 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 3 | Bybit historical + live **public** market data, quality checks | ✅ Done |
 | 4 | Baseline backtester, strategy interface, cost/fill model, metrics | ✅ Done |
 | 5 | Deterministic risk engine, sizing, loss limits, stale/spread filters | ✅ Done |
-| 6 | Paper & shadow trading (no real exchange orders) | ⬜ Planned |
-| 7 | Authenticated dashboard v1, analytics, equity curve, protected controls | ⬜ Planned |
+| 6 | Paper & shadow trading (no real exchange orders) | ✅ Done |
+| 7 | Authenticated dashboard v1, analytics, equity curve, protected controls | ✅ Done |
 | 8 | Bybit **demo** execution, order lifecycle, reconciliation, flatten | ⬜ Planned |
 | 9 | VPS deployment, Docker Compose, Caddy/Cloudflare, localhost-only ports | ⬜ Planned |
 | 10+ | Walk-forward, regime router, controlled learning, multi-pair, mainnet prep | ⬜ Planned |
@@ -158,11 +158,66 @@ All money/price/quantity/fee/risk values use `decimal.Decimal`. Secrets use
 > grid/leverage escalation; compounding is a disabled placeholder). Mainnet remains
 > disabled by default.
 
+## What Phase 6 delivered
+
+- `src/crypto_trading_bot/execution/` — paper & shadow trading (**simulated only**):
+  - `broker.py` — `SimulatedBroker`: conservative adverse fills, single-position
+    lifecycle, intrabar stop/target ambiguity → stop, after-cost economics.
+  - `recorder.py` — `OperationalRecorder`: persists strategy/risk decisions, orders,
+    fills, positions, closed trades, account snapshots, and audit events; enforces
+    `bot_instance_id=opus` and refuses foreign-prefix client-order-IDs.
+  - `runner.py` — `TradingRunner`: drives strategy → **risk engine (final
+    authority)** → simulated execution; non-lookahead (next-bar-open fills);
+    records accepted / rejected (with reason) / no-trade decisions; audits run
+    start/stop and emergency-stop/pause blocks.
+  - `session.py` / `cli.py` — wire-up + shared CLI for the two runners.
+- `scripts/run_paper.py`, `scripts/run_shadow.py`.
+- Tests (`tests/execution/`, `tests/test_phase6_safety_regression.py`): paper
+  lifecycle (decisions/orders/fills/positions/trades/P&L), shadow intents (no
+  fills/positions), emergency-stop/pause/stale blocking, risk-rejection prevents
+  orders, `bot_instance_id=opus` on every record, `CBOT_OPUS` client IDs,
+  foreign-prefix refusal, determinism on fixtures, plus the Phase 0–5 regression.
+
+> **Phase 6 places no real exchange orders.** Paper = simulated internal
+> execution; shadow = theoretical order intents + decision tracking. Neither proves
+> live profitability. No Bybit private API, no credentials. Bybit **demo** execution
+> begins only in Phase 8. The risk engine remains final authority; mainnet stays
+> disabled.
+
+## What Phase 7 delivered
+
+- `src/crypto_trading_bot/dashboard/` — FastAPI app (`create_app`) over the
+  persisted records:
+  - `auth.py` — HTTP Basic (bcrypt hash preferred, plaintext fallback); all routes
+    except `/health` require auth when enabled.
+  - `service.py` — `/status` assembly, filtered listings, generic ORM→JSON
+    serialization (Decimal→string), and control-state operations.
+  - `performance.py` — Decimal-exact summary / equity-curve / drawdown from
+    `ClosedTrade` (reuses `analytics.metrics`).
+  - `app.py` — all routes (`/health`, `/status`, `/config`, `/positions`, `/orders`,
+    `/fills`, `/trades`+filters, `/signals`, `/decisions`, `/performance/*`,
+    `/logs/recent`, `/audit`, `POST /bot/{pause,resume,emergency-stop,
+    clear-emergency-stop,flatten}`), plus a minimal HTML dashboard at `/`.
+- Persistence: `bot_control_state` table (`BotControlState` + repository) for
+  durable pause/emergency flags; migration `0003_bot_control_state` (no drift).
+- Settings: added `EXCHANGE` / `DEFAULT_SYMBOL` / `SYMBOLS` (+ safe-config), and a
+  `version` attribute on `Strategy` (status display).
+- `scripts/run_dashboard.py` (binds `127.0.0.1` only).
+- Tests (`tests/dashboard/`, `tests/test_phase7_safety_regression.py`): auth on
+  every protected route, secret hygiene on `/config`, status fields, performance
+  metrics (profit factor/expectancy/RR/net/drawdown), equity/drawdown curves,
+  trade date+attribute filters, controls mutate state + audit under `opus`, plus
+  the Phase 0–6 regression.
+
+> **Phase 7 places no real orders and uses no Bybit private API.** It is
+> read-mostly; control routes only flip persisted flags + audit (the `flatten`
+> control records a request — execution lands in Phase 8). Secrets are never
+> exposed; mainnet remains disabled.
+
 ## Explicitly out of scope right now
 
-Paper/shadow execution, exchange execution, Bybit **private** API, order placement,
-dashboard implementation, machine learning, and additional strategies. These are
-**(planned)** for later phases.
+Bybit **demo/private** API, real order placement, live trading, machine learning,
+and additional strategies. These are **(planned)** for later phases.
 
 ## Working protocol (per task)
 
@@ -173,8 +228,8 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 6 — Paper & shadow trading**: a no-real-orders execution layer that turns
-risk-approved proposals into simulated (paper) fills and theoretical (shadow) order
-intents, tracks positions/equity, and persists operational records — wiring
-together strategy → risk engine → simulated execution. **No real exchange orders,
-no Bybit private API, mainnet still disabled.**
+**Phase 8 — Bybit demo execution**: a Bybit **demo** private-API adapter and
+execution engine (market/limit/reduce-only orders, stop/take-profit, cancellation,
+flatten, partial fills, reconciliation, idempotent client IDs), wired behind the
+risk engine. Demo orders only — no mainnet; `CBOT_OPUS` client-order-ID ownership
+enforced; demo API keys never committed. See `docs/bybit_demo_setup.md`.

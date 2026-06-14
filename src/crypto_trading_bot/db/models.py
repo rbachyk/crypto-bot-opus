@@ -242,6 +242,24 @@ class MarketKline(RecordBase):
     )
 
 
+class BotControlState(RecordBase):
+    """Operational control flags for one instance (Phase 7 dashboard controls).
+
+    A single row per ``bot_instance_id`` holds pause / emergency-stop state that the
+    dashboard mutates and a trading loop would consult. Persisting it keeps the
+    control state durable across restarts and observable in the dashboard.
+    """
+
+    __tablename__ = "bot_control_state"
+
+    new_entries_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    emergency_stop_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    flatten_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    __table_args__ = (UniqueConstraint("bot_instance_id", name="uq_bot_control_state_instance"),)
+
+
 # Composite index examples for common query patterns (instance + symbol).
 Index("ix_orders_instance_symbol", Order.bot_instance_id, Order.symbol)
 Index("ix_closed_trades_instance_symbol", ClosedTrade.bot_instance_id, ClosedTrade.symbol)

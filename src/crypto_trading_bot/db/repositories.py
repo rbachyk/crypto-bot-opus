@@ -14,9 +14,11 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from crypto_trading_bot.db.base import RecordBase
+from crypto_trading_bot.db.base import utcnow as _utcnow
 from crypto_trading_bot.db.models import (
     AccountSnapshot,
     AuditEvent,
+    BotControlState,
     ClosedTrade,
     ConfigSnapshot,
     Fill,
@@ -220,3 +222,36 @@ class ConfigSnapshotRepository(BaseRepository[ConfigSnapshot]):
             trading_mode=trading_mode,
             config=config,
         )
+
+
+class BotControlStateRepository(BaseRepository[BotControlState]):
+    model = BotControlState
+
+    def get_or_create(self, *, bot_instance_id: str) -> BotControlState:
+        stmt = select(BotControlState).where(BotControlState.bot_instance_id == bot_instance_id)
+        existing = self.session.scalars(stmt).first()
+        if existing is not None:
+            return existing
+        return self.create(
+            bot_instance_id=bot_instance_id,
+            new_entries_paused=False,
+            emergency_stop_active=False,
+        )
+
+    def set_flags(
+        self,
+        *,
+        bot_instance_id: str,
+        new_entries_paused: bool | None = None,
+        emergency_stop_active: bool | None = None,
+        flatten_requested: bool = False,
+    ) -> BotControlState:
+        state = self.get_or_create(bot_instance_id=bot_instance_id)
+        changes: dict[str, Any] = {"updated_at": _utcnow()}
+        if new_entries_paused is not None:
+            changes["new_entries_paused"] = new_entries_paused
+        if emergency_stop_active is not None:
+            changes["emergency_stop_active"] = emergency_stop_active
+        if flatten_requested:
+            changes["flatten_requested_at"] = _utcnow()
+        return self.update(state, **changes)
