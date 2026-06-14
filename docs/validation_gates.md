@@ -31,6 +31,11 @@
   idempotent `CBOT_OPUS` client IDs, emergency-stop blocking, and demo/mainnet
   separation. Demo only; foreign-prefix orders are never managed; mainnet stays
   disabled.
+- **Execution-aware backtesting (Phase 10):** the evidence **Gate A** needs —
+  cost-adjusted net P&L (fees/spread/slippage/funding), expectancy after costs, R =
+  net/initial-risk, conservative intrabar handling (no target-first), strategy/config
+  versioning, a **chronological** out-of-sample/walk-forward foundation, a
+  parameter-sensitivity diagnostic, and per-side/strategy/session breakdowns.
 
 ## Backtest as a validation gate (Phase 4)
 

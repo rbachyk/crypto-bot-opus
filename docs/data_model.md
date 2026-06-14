@@ -61,8 +61,15 @@ values for portability.
 
 > Operational-record tables describe data the bot will write in later phases.
 > Population of orders/fills/positions happens once paper/shadow (Phase 6) and demo
-> execution (Phase 8) land — **(planned)**. `market_klines` is populated now (Phase
-> 3) from **public** market data.
+> execution (Phase 8) land. `market_klines` is populated now (Phase 3) from
+> **public** market data.
+
+> **Backtest records (Phase 10) are in-memory, not DB rows.** The `BacktestTrade`
+> object now also carries `funding`, `strategy_name`, `strategy_version`,
+> `config_version`, and a `regime` placeholder (Phase 11); `net_pnl` is after fees +
+> spread + slippage + funding, and `r_multiple` is `net_pnl / initial_risk` (or
+> `null`). The DB `closed_trades` table already stores `funding`; persisting the
+> version/regime fields is **(planned)** alongside regime detection.
 
 ## Market data: `market_klines` (Phase 3)
 

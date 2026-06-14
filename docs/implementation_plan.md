@@ -29,7 +29,8 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 7 | Authenticated dashboard v1, analytics, equity curve, protected controls | ✅ Done |
 | 8 | Bybit **demo** execution, order lifecycle, reconciliation, flatten | ✅ Done |
 | 9 | VPS deployment, Docker Compose, Caddy/Cloudflare, localhost-only ports | ✅ Done |
-| 10+ | Walk-forward, regime router, controlled learning, multi-pair, mainnet prep | ⬜ Planned |
+| 10 | Execution-aware backtesting: bps costs+funding, OOS split, sensitivity, breakdowns | ✅ Done |
+| 11+ | Regime detection, strategy router, controlled learning, multi-pair, mainnet prep | ⬜ Planned |
 
 ## What Phase 0 delivered
 
@@ -269,10 +270,42 @@ All money/price/quantity/fee/risk values use `decimal.Decimal`. Secrets use
 > no ML. Raw Docker ports are never exposed publicly; the dashboard is reachable
 > only via Caddy → `127.0.0.1:8503`. Secrets stay in git-ignored env files.
 
+## What Phase 10 delivered
+
+Execution-aware **measurement quality** improvements to the existing backtester
+(no new strategies):
+
+- `backtest/costs.py` — explicit, configurable costs: `from_bps(...)` (maker/taker
+  fee bps, spread bps, slippage bps, funding bps/8h), maker-vs-taker `fee(...)`,
+  and a conservative pro-rated `funding_cost(...)`. Funding is **always a cost**.
+- `BacktestTrade` now records `funding`, `strategy_name`, `strategy_version`,
+  `config_version`, and a `regime` placeholder; `net_pnl` is after fees + spread +
+  slippage + funding; `r_multiple = net_pnl / initial_risk` (or `None` if invalid).
+  `PerformanceMetrics` adds `total_funding`. Intrabar stop+target is still resolved
+  to the **stop** (never target-first), flagged `ambiguous`.
+- `backtest/versioning.py` — deterministic `config_version` over strategy (name +
+  version + `params()`), cost model, and config; `Strategy.params()` added.
+- `backtest/walkforward.py` — **chronological** `chronological_split`,
+  `walk_forward_windows` (expanding), and `out_of_sample_report` (in-sample vs
+  out-of-sample). No random shuffling.
+- `backtest/sensitivity.py` — `param_grid` + `parameter_sensitivity` (one after-cost
+  row per config, with `config_version`) + `summarize_sensitivity` (dispersion /
+  overfitting signal — not an optimizer).
+- `analytics/breakdowns.py` — performance `by_side` / `by_strategy` /
+  `by_strategy_version` / `by_session` (hour-of-day); `by_regime` supported but
+  unpopulated until **Phase 11**.
+- `scripts/run_backtest.py` — `--taker-fee-bps`/`--maker-fee-bps`/`--spread-bps`/
+  `--slippage-bps`/`--funding-bps-8h`, `--oos-split`, and a side/strategy breakdown
+  in the output.
+
+> **Phase 10 is measurement quality, not signal generation.** No new strategies, no
+> regime detection (Phase 11), no ML, no mainnet. Net P&L is **after** all estimated
+> costs; positive backtests still do **not** prove live profitability.
+
 ## Explicitly out of scope right now
 
-Live mainnet, advanced/walk-forward backtesting, regime detection, new strategies,
-and machine learning. These are **(planned)** for later phases.
+Market regime detection (Phase 11), new advanced strategies, ML, and live mainnet.
+These are **(planned)** for later phases.
 
 ## Working protocol (per task)
 
@@ -283,8 +316,8 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 10 — Execution-aware advanced backtesting**: improve backtest realism before
-adding strategies — walk-forward validation, parameter-sensitivity and cost-
-sensitivity reports, performance by regime/session/side/strategy-version, feature/
-no-trade-reason snapshots at decision time, and cost-adjusted expectancy. No new
-strategies, no ML, no mainnet.
+**Phase 11 — Market regime detection v1**: a rule-based, inspectable, logged regime
+detector (trend up/down, range, volatility expansion/compression, no-trade regimes)
+using only past/current data, stored with every signal/decision/trade so the Phase
+10 `by_regime` breakdown becomes populated. No-trade regimes block entries. No new
+trading strategies, no ML, no mainnet.

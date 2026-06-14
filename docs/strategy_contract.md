@@ -11,10 +11,16 @@
 ```python
 class Strategy(ABC):
     name: str
+    version: str                                      # strategy version (recorded on trades)
+    def params(self) -> dict[str, str]: ...           # tunable params (config-version + sensitivity)
     @property
     def warmup(self) -> int: ...                      # candles needed before signals
     def evaluate(self, history: Sequence[Kline]) -> Signal: ...
 ```
+
+`version` and `params()` feed the deterministic **config version** recorded on every
+backtest trade/result (`backtest/versioning.py`), so results are attributable to an
+exact configuration and tested configs can be tracked (overfitting hygiene).
 
 - `history` is ordered oldest→newest and ends at the **current closed candle**.
 - `evaluate` must be **deterministic** (same history ⇒ same `Signal`) and must not
@@ -58,10 +64,35 @@ validation only**, deliberately simple and easy to inspect:
 - Exits are by stop, target, optional time limit, or end-of-data.
 - **Intrabar ambiguity:** if a candle touches both the stop and the target, the
   order is unknown, so the engine assumes the **stop filled first** (worst case)
-  and flags the trade `ambiguous`. See [`data_model.md`](data_model.md) and
-  [`architecture.md`](architecture.md).
+  and flags the trade `ambiguous`. There is **no** target-first assumption. See
+  [`data_model.md`](data_model.md) and [`architecture.md`](architecture.md).
 
-## Out of scope (Phase 4)
+## Cost & measurement assumptions (Phase 10)
+
+- **Costs are explicit and configurable** (`ConservativeCostModel.from_bps`): maker
+  fee, taker fee, spread (bps), slippage (bps), and an optional **funding** estimate
+  (bps per 8h). All adjustments are **adverse** (never favorable).
+- **Net P&L** = gross − fees − spread − slippage − **funding**. Expectancy and
+  reports are computed **after** these estimated costs.
+- **Funding** is conservatively pro-rated over holding time and modeled as a cost
+  regardless of direction (direction is unknown in a backtest); default 0 until set.
+- **R multiple** = `net_pnl / initial_risk_at_stop` — **never** from gross P&L or
+  arbitrary notional. If risk-at-stop is invalid, R is reported as **unavailable**
+  (`null`) and excluded from average-R.
+- **Exit reasons** include `stop_loss`, `take_profit`, `time_exit`, `signal_exit`,
+  `end_of_data` (and `order_not_filled`/`order_timeout`, reserved for limit/timeout
+  fill models — **planned**). Conservative stop-first ambiguity = `stop_loss` +
+  `ambiguous=True`.
+- **Validation foundations:** chronological in-sample/out-of-sample split and
+  expanding walk-forward (never shuffled); a parameter-sensitivity grid (a
+  diagnostic, **not** an optimizer); breakdowns by side/strategy/version/session.
+  `by_regime` is supported but populated only once Phase 11 lands.
+
+> **OHLCV limitations** remain: realistic 1m fills need spread/bid-ask/trades/order-
+> book data beyond OHLCV. Positive backtests do **not** prove live profitability, and
+> a strategy is never enabled for demo/live by default.
+
+## Out of scope (Phase 4 / Phase 10)
 
 No risk engine (beyond minimal sizing assumptions inside the backtester), no
 paper/shadow/demo/live trading, no Bybit private API, no order placement, no

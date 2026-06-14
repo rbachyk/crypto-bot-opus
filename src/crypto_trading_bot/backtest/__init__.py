@@ -16,10 +16,23 @@ from crypto_trading_bot.backtest.models import (
     BacktestTrade,
     ExitReason,
 )
+from crypto_trading_bot.backtest.sensitivity import (
+    SensitivityRow,
+    param_grid,
+    parameter_sensitivity,
+    summarize_sensitivity,
+)
 from crypto_trading_bot.backtest.sources import (
     klines_from_dicts,
     klines_from_repository,
     load_klines_from_json,
+)
+from crypto_trading_bot.backtest.versioning import config_signature, config_version
+from crypto_trading_bot.backtest.walkforward import (
+    OutOfSampleReport,
+    chronological_split,
+    out_of_sample_report,
+    walk_forward_windows,
 )
 
 __all__ = [
@@ -32,7 +45,17 @@ __all__ = [
     "BacktestTrade",
     "ConservativeCostModel",
     "ExitReason",
+    "OutOfSampleReport",
+    "SensitivityRow",
+    "chronological_split",
+    "config_signature",
+    "config_version",
     "klines_from_dicts",
     "klines_from_repository",
     "load_klines_from_json",
+    "out_of_sample_report",
+    "param_grid",
+    "parameter_sensitivity",
+    "summarize_sensitivity",
+    "walk_forward_windows",
 ]

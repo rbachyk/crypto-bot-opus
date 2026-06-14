@@ -22,9 +22,12 @@ import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 
+from crypto_trading_bot.analytics.breakdowns import breakdown_to_dict, by_side, by_strategy
+from crypto_trading_bot.backtest.costs import ConservativeCostModel
 from crypto_trading_bot.backtest.engine import BacktestEngine
 from crypto_trading_bot.backtest.models import BacktestConfig
 from crypto_trading_bot.backtest.sources import klines_from_repository, load_klines_from_json
+from crypto_trading_bot.backtest.walkforward import out_of_sample_report
 from crypto_trading_bot.config.settings import get_settings
 from crypto_trading_bot.domain.market_data import Timeframe, validate_symbol
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
@@ -53,6 +56,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stop-pct", default="0.01")
     parser.add_argument("--reward-rr", default="2")
     parser.add_argument("--max-holding-bars", type=int, default=None)
+    # --- explicit, configurable costs (basis points) -------------------------
+    parser.add_argument("--taker-fee-bps", default="5.5")
+    parser.add_argument("--maker-fee-bps", default="2")
+    parser.add_argument("--spread-bps", default="2", help="full bid/ask spread in bps")
+    parser.add_argument("--slippage-bps", default="2")
+    parser.add_argument("--funding-bps-8h", default="0", help="funding estimate per 8h")
+    # --- validation foundation -----------------------------------------------
+    parser.add_argument(
+        "--oos-split",
+        type=float,
+        default=None,
+        help="chronological train fraction (e.g. 0.7) -> include in/out-of-sample report",
+    )
     return parser
 
 
@@ -105,20 +121,44 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    strategy = MovingAverageTrendPullback(
-        fast_period=args.fast_period,
-        slow_period=args.slow_period,
-        stop_pct=Decimal(args.stop_pct),
-        reward_rr=Decimal(args.reward_rr),
+    def make_strategy() -> MovingAverageTrendPullback:
+        return MovingAverageTrendPullback(
+            fast_period=args.fast_period,
+            slow_period=args.slow_period,
+            stop_pct=Decimal(args.stop_pct),
+            reward_rr=Decimal(args.reward_rr),
+        )
+
+    cost_model = ConservativeCostModel.from_bps(
+        taker_fee_bps=args.taker_fee_bps,
+        maker_fee_bps=args.maker_fee_bps,
+        spread_bps=args.spread_bps,
+        slippage_bps=args.slippage_bps,
+        funding_bps_per_8h=args.funding_bps_8h,
     )
     config = BacktestConfig.from_settings(settings, max_holding_bars=args.max_holding_bars)
-    engine = BacktestEngine(strategy, config=config)
-    result = engine.run(candles)
+    result = BacktestEngine(make_strategy(), cost_model=cost_model, config=config).run(candles)
 
-    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    starting_equity = config.starting_equity
+    output = result.to_dict()
+    output["cost_model"] = cost_model.signature()
+    output["breakdowns"] = {
+        "by_side": breakdown_to_dict(by_side(result.trades, starting_equity=starting_equity)),
+        "by_strategy": breakdown_to_dict(
+            by_strategy(result.trades, starting_equity=starting_equity)
+        ),
+        # by_regime is supported but unpopulated until Phase 11.
+    }
+    if args.oos_split is not None:
+        report = out_of_sample_report(
+            candles, make_strategy, train_frac=args.oos_split, cost_model=cost_model, config=config
+        )
+        output["out_of_sample_report"] = report.to_dict()
+
+    print(json.dumps(output, indent=2, sort_keys=True))
     print(
-        "\nNOTE: baseline strategy for framework validation only — "
-        "backtest results do NOT prove live profitability.",
+        "\nNOTE: baseline strategy for framework validation only — net results are "
+        "AFTER fees/spread/slippage/funding; they do NOT prove live profitability.",
         file=sys.stderr,
     )
     return 0

@@ -58,6 +58,15 @@ class MovingAverageTrendPullback(Strategy):
         self.reward_rr = reward_rr
         self.allow_short = allow_short
 
+    def params(self) -> dict[str, str]:
+        return {
+            "fast_period": str(self.fast_period),
+            "slow_period": str(self.slow_period),
+            "stop_pct": str(self.stop_pct),
+            "reward_rr": str(self.reward_rr),
+            "allow_short": str(self.allow_short),
+        }
+
     @property
     def warmup(self) -> int:
         return self.slow_period

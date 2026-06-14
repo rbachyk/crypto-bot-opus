@@ -169,13 +169,13 @@ idempotent and replay is deterministic.
 > order is unknown). Realistic 1m fills later need spread, best bid/ask, trades, or
 > order-book data.
 
-## Backtesting (Phase 4 — framework validation only)
+## Backtesting (Phase 4 + Phase 10 — framework validation only)
 
 A deterministic, conservative, candle-based backtester driven by one baseline
 strategy (`MovingAverageTrendPullback`). Net results are **after fees + spread +
-slippage**; signals fill at the next bar's open (no lookahead); and a candle that
-touches both stop and target is resolved to the **stop** (worst case) and flagged
-ambiguous.
+slippage + funding**; signals fill at the next bar's open (no lookahead); a candle
+that touches both stop and target is resolved to the **stop** (worst case, never
+target-first) and flagged ambiguous. R multiple = `net_pnl / initial_risk`.
 
 ```bash
 # From stored Phase 3 data (needs DATABASE_URL + downloaded klines)
@@ -183,15 +183,22 @@ uv run python scripts/run_backtest.py --symbol ETHUSDT --timeframe 1m
 
 # From a JSON fixture (no database required)
 uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json
+
+# Phase 10: configurable costs (bps) + chronological out-of-sample split
+uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
+    --taker-fee-bps 5.5 --spread-bps 2 --slippage-bps 2 --funding-bps-8h 1 --oos-split 0.7
 ```
 
-It prints a trade log plus metrics (net profit, fees/slippage, win rate,
-expectancy, expectancy in R, profit factor, planned vs realized RR, R multiples,
-equity curve, drawdown).
+Output includes a trade log (with `strategy_version`/`config_version`), metrics
+(net profit, fees/spread/slippage/**funding**, expectancy + expectancy in R, profit
+factor, R multiples, equity/drawdown), the cost-model signature, performance
+**breakdowns** (by side/strategy), and an optional **in-sample vs out-of-sample**
+report. A parameter-sensitivity foundation (`backtest.parameter_sensitivity`) and
+walk-forward windows are available programmatically.
 
 > **This is a framework, not a profitable strategy.** Positive backtest results do
-> **not** prove live profitability. Phase 4 has no risk engine, no
-> paper/shadow/demo/live trading, no private API, and places no orders.
+> **not** prove live profitability (even after costs). No risk engine in the loop,
+> no paper/shadow/demo/live trading, no private API, no orders; mainnet disabled.
 
 ## Risk engine (Phase 5 — final authority)
 

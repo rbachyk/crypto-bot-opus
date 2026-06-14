@@ -153,6 +153,28 @@ fallback (same validated `Kline` type — the fallback does not weaken Phase 3).
 > **OHLCV backtesting has limitations.** Positive backtest results do **not** prove
 > live profitability; realistic 1m execution needs data beyond OHLCV.
 
+### Execution-aware measurement (Phase 10)
+
+Phase 10 sharpened the backtester's **measurement quality** (no new strategies):
+
+- **Explicit, configurable costs** (`backtest/costs.py`): `from_bps(...)` for
+  maker/taker fee, spread, slippage, and a **funding** estimate (bps per 8h).
+  Funding is conservatively pro-rated over holding time and is **always a cost**.
+  `net_pnl = gross − fees − spread − slippage − funding`; `R = net_pnl /
+  initial_risk` (or `None` if risk-at-stop is invalid).
+- **Config versioning** (`backtest/versioning.py`): a deterministic `config_version`
+  over strategy (name + version + `params()`) + cost model + config is recorded on
+  every trade and the result, so runs are attributable and tested configs trackable.
+- **Out-of-sample foundation** (`backtest/walkforward.py`): **chronological** train/
+  test split, expanding walk-forward windows, and an in-sample vs out-of-sample
+  report. Time series are **never** shuffled.
+- **Parameter sensitivity** (`backtest/sensitivity.py`): a small parameter grid →
+  one after-cost row per config; a dispersion summary flags fragile/parameter-
+  dependent "edge". It is a diagnostic, **not** an optimizer.
+- **Breakdowns** (`analytics/breakdowns.py`): performance by side / strategy /
+  strategy-version / session(hour). `by_regime` is wired but populated only once
+  regime detection lands in Phase 11.
+
 ### Paper & shadow trading (`execution/`, `risk/`) — Phases 5–6
 
 **Simulated only — no real exchange orders, no private API, no credentials.** The

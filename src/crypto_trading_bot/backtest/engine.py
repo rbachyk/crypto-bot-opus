@@ -30,6 +30,7 @@ from crypto_trading_bot.backtest.models import (
     BacktestTrade,
     ExitReason,
 )
+from crypto_trading_bot.backtest.versioning import config_version
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
 
@@ -62,10 +63,14 @@ class BacktestResult:
     metrics: PerformanceMetrics
     skipped_signals: int
     warnings: list[str]
+    strategy_version: str = ""
+    config_version: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "strategy_name": self.strategy_name,
+            "strategy_version": self.strategy_version,
+            "config_version": self.config_version,
             "symbol": self.symbol,
             "timeframe": self.timeframe,
             "candle_count": self.candle_count,
@@ -90,12 +95,14 @@ class BacktestEngine:
         self.config = config or BacktestConfig()
         self._symbol = ""
         self._timeframe = ""
+        self._config_version = ""
 
     # ----------------------------------------------------------------- public
     def run(self, candles: Sequence[Kline]) -> BacktestResult:
         symbol, timeframe = self._validate(candles)
         self._symbol = symbol
         self._timeframe = timeframe
+        self._config_version = config_version(self.strategy, self.cost_model, self.config)
 
         equity = self.config.starting_equity
         position: _OpenPosition | None = None
@@ -145,6 +152,8 @@ class BacktestEngine:
         metrics = compute_metrics(trades, starting_equity=self.config.starting_equity)
         return BacktestResult(
             strategy_name=self.strategy.name,
+            strategy_version=self.strategy.version,
+            config_version=self._config_version,
             symbol=symbol,
             timeframe=timeframe,
             candle_count=len(candles),
@@ -267,10 +276,13 @@ class BacktestEngine:
             pos.entry_ref, qty
         ) + self.cost_model.slippage_cost(exit_ref, qty)
         fees = self.cost_model.fee(pos.entry_ref * qty) + self.cost_model.fee(exit_ref * qty)
-        net_pnl = raw_pnl - spread_cost - slippage_cost - fees
+        holding_seconds = (exit_time - pos.entry_time).total_seconds()
+        funding = self.cost_model.funding_cost(pos.entry_ref * qty, holding_seconds)
+        net_pnl = raw_pnl - spread_cost - slippage_cost - fees - funding
 
         initial_risk = pos.risk_per_unit * qty
-        r_multiple = net_pnl / initial_risk
+        # R = net P&L / initial risk-at-stop; unavailable if risk-at-stop is invalid.
+        r_multiple = (net_pnl / initial_risk) if initial_risk > 0 else None
         planned_rr = abs(pos.target - pos.entry_ref) / pos.risk_per_unit
         realized_rr = ((exit_ref - pos.entry_ref) * direction) / pos.risk_per_unit
 
@@ -289,6 +301,7 @@ class BacktestEngine:
             fees=fees,
             slippage_cost=slippage_cost,
             spread_cost=spread_cost,
+            funding=funding,
             net_pnl=net_pnl,
             initial_risk=initial_risk,
             r_multiple=r_multiple,
@@ -298,4 +311,7 @@ class BacktestEngine:
             exit_reason=reason,
             ambiguous=ambiguous,
             rationale=pos.rationale,
+            strategy_name=self.strategy.name,
+            strategy_version=self.strategy.version,
+            config_version=self._config_version,
         )

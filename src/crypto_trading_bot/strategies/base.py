@@ -52,6 +52,13 @@ class Strategy(ABC):
     name: str = "strategy"
     version: str = "0.1.0"
 
+    def params(self) -> dict[str, str]:
+        """Configurable parameters (for config-version hashing & sensitivity runs).
+
+        Default: none. Override to expose tunable parameters as ``str`` values.
+        """
+        return {}
+
     @property
     @abstractmethod
     def warmup(self) -> int:

@@ -114,6 +114,7 @@ class PerformanceMetrics:
     total_fees: Decimal
     total_slippage: Decimal
     total_spread: Decimal
+    total_funding: Decimal
     average_win: Decimal
     average_loss: Decimal
     largest_win: Decimal
@@ -150,6 +151,7 @@ class PerformanceMetrics:
             "total_fees": decimal_str(self.total_fees),
             "total_slippage": decimal_str(self.total_slippage),
             "total_spread": decimal_str(self.total_spread),
+            "total_funding": decimal_str(self.total_funding),
             "average_win": decimal_str(self.average_win),
             "average_loss": decimal_str(self.average_loss),
             "largest_win": decimal_str(self.largest_win),
@@ -196,7 +198,8 @@ def compute_metrics(
     largest_loss = min(net_pnls, default=_ZERO)
 
     expectancy = (win_rate * average_win) - (loss_rate * abs(average_loss))
-    average_r = _mean([t.r_multiple for t in trades])
+    # R is net_pnl / initial_risk; skip trades where it is unavailable (None).
+    average_r = _mean([t.r_multiple for t in trades if t.r_multiple is not None])
     profit_factor = (gross_profit / abs(gross_loss)) if gross_loss < 0 else None
 
     equity_curve = build_equity_curve(trades, starting_equity)
@@ -215,6 +218,7 @@ def compute_metrics(
         total_fees=sum((t.fees for t in trades), _ZERO),
         total_slippage=sum((t.slippage_cost for t in trades), _ZERO),
         total_spread=sum((t.spread_cost for t in trades), _ZERO),
+        total_funding=sum((t.funding for t in trades), _ZERO),
         average_win=average_win,
         average_loss=average_loss,
         largest_win=largest_win,

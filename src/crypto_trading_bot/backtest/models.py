@@ -15,10 +15,22 @@ from crypto_trading_bot.serialization import decimal_str
 
 
 class ExitReason(StrEnum):
+    """Why a backtest position was closed (the fill model's outcome).
+
+    ``stop_loss`` with ``ambiguous=True`` is the conservative *stop-first* resolution
+    of a candle that touched both stop and target (see :class:`AmbiguityPolicy`).
+    ``signal_exit``/``order_not_filled``/``order_timeout`` are supported values for
+    fill models that use them (the baseline market-order model does not emit the
+    last two — documented as planned for limit/timeout handling).
+    """
+
     stop_loss = "stop_loss"
     take_profit = "take_profit"
     time_exit = "time_exit"
+    signal_exit = "signal_exit"
     end_of_data = "end_of_data"
+    order_not_filled = "order_not_filled"
+    order_timeout = "order_timeout"
 
 
 class AmbiguityPolicy(StrEnum):
@@ -70,15 +82,21 @@ class BacktestTrade:
     fees: Decimal
     slippage_cost: Decimal
     spread_cost: Decimal
-    net_pnl: Decimal  # after fees + slippage + spread
+    net_pnl: Decimal  # after fees + slippage + spread + funding
     initial_risk: Decimal  # planned $ risk at stop
-    r_multiple: Decimal  # net_pnl / initial_risk
+    r_multiple: Decimal | None  # net_pnl / initial_risk; None if risk-at-stop invalid
     planned_rr: Decimal
     realized_rr: Decimal
     bars_held: int
     exit_reason: ExitReason
     ambiguous: bool
     rationale: str = ""
+    # --- Phase 10 additions (defaults keep older constructors working) -------
+    funding: Decimal = Decimal("0")  # funding estimate (included in net_pnl)
+    strategy_name: str = ""
+    strategy_version: str = ""
+    config_version: str = ""
+    regime: str | None = None  # populated by regime detection in Phase 11 (placeholder)
 
     @property
     def is_win(self) -> bool:
@@ -104,6 +122,7 @@ class BacktestTrade:
             "fees": decimal_str(self.fees),
             "slippage_cost": decimal_str(self.slippage_cost),
             "spread_cost": decimal_str(self.spread_cost),
+            "funding": decimal_str(self.funding),
             "net_pnl": decimal_str(self.net_pnl),
             "initial_risk": decimal_str(self.initial_risk),
             "r_multiple": decimal_str(self.r_multiple),
@@ -113,4 +132,8 @@ class BacktestTrade:
             "exit_reason": self.exit_reason.value,
             "ambiguous": self.ambiguous,
             "rationale": self.rationale,
+            "strategy_name": self.strategy_name,
+            "strategy_version": self.strategy_version,
+            "config_version": self.config_version,
+            "regime": self.regime,
         }
