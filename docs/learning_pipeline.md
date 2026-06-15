@@ -25,5 +25,7 @@ pipeline will build on — **no ML, no automatic promotion**, just the bookkeepi
 
 **Planned (not yet built):** per-symbol single-champion enforcement, a
 `last_validation_report_id` link, persisted router/validation decisions, and the ML
-trade-quality filter itself (Phase 16). The two current candidates are registered as
+trade-quality filter itself (Phase 16). The three current candidates
+(`VolatilityExpansionBreakoutStrategy`, `RegimeTrendContinuationStrategy`, and the
+`RangeMeanReversionVWAPStrategy` countertrend challenger) are registered as
 `backtest_only` challengers with promotion blocked pending Gate A.

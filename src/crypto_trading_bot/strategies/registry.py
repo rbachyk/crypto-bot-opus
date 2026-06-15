@@ -197,6 +197,7 @@ def build_default_registry() -> StrategyRegistry:
     """
     # Imported lazily to avoid any import cycle and keep this module metadata-only.
     from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
+    from crypto_trading_bot.strategies.mean_reversion import RangeMeanReversionVWAPStrategy
     from crypto_trading_bot.strategies.trend_continuation import RegimeTrendContinuationStrategy
     from crypto_trading_bot.strategies.volatility_breakout import (
         VolatilityExpansionBreakoutStrategy,
@@ -228,6 +229,17 @@ def build_default_registry() -> StrategyRegistry:
                 is_challenger=True,
                 promotion_blocked_reason="awaiting Gate A out-of-sample validation",
                 notes="Phase 13 candidate — disabled for demo/live until validated.",
+            ),
+            StrategyEntry(
+                strategy=RangeMeanReversionVWAPStrategy(),
+                validation_status=ValidationStatus.backtest_only,
+                allowed_regimes=frozenset({"range"}),  # range / low-trend only
+                priority=5,
+                is_challenger=True,
+                promotion_blocked_reason="disabled-by-default countertrend challenger; "
+                "awaiting Gate A out-of-sample validation",
+                notes="Phase 15 mean-reversion challenger — range-only, disabled for "
+                "demo/live; no averaging down / martingale / grid.",
             ),
         ]
     )

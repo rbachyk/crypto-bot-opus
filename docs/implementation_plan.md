@@ -34,7 +34,8 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 12 | VolatilityExpansionBreakoutStrategy v1 (disabled for demo/live by default) | ✅ Done |
 | 13 | RegimeTrendContinuationStrategy v1 (disabled for demo/live by default) | ✅ Done |
 | 14 | Strategy registry + inspectable regime/mode/validation-gated router | ✅ Done |
-| 15+ | Mean-reversion challenger, controlled ML filter, multi-pair, mainnet prep | ⬜ Planned |
+| 15 | RangeMeanReversionVWAPStrategy v1 (disabled-by-default range-only challenger) | ✅ Done |
+| 16+ | Controlled ML trade-quality filter, multi-pair, mainnet prep | ⬜ Planned |
 
 ## What Phase 0 delivered
 
@@ -448,10 +449,48 @@ weakening any safety control:
 > demo/live that its status/flag don't already permit. Router-decision **DB persistence**
 > is **(planned)** — decisions are computed on demand / structured-loggable today.
 
+## What Phase 15 delivered
+
+`RangeMeanReversionVWAPStrategy` v1 — the third candidate and first *countertrend* one
+(`strategies/mean_reversion.py`), a **disabled-by-default challenger**:
+
+- **Concept:** range regime → price stretched from VWAP/mean → failed continuation
+  (rejection) → bounded revert toward VWAP → execution/cost filter → propose.
+  Deterministic, no-look-ahead, warmup ≈ 23 bars.
+- **Strict range-only eligibility:** trades **only** in the `range` regime; blocked in
+  `trend_up`/`trend_down` (`trend_regime_blocked`), `volatility_expansion`
+  (`volatility_expansion_blocked`), and `volatility_compression` / all `*_no_trade` /
+  `no_trade` (`blocked_regime`). A short is never produced because price is high in an
+  uptrend, nor a long because price is low in a downtrend.
+- **VWAP/mean deviation:** a rolling volume-weighted average (explicit rolling-mean
+  fallback when volume is unavailable, flagged `vwap_available`); the *stretch* is
+  measured at the rejection **extreme** (low for long / high for short), ATR-normalized
+  with an ATR that excludes the current bar.
+- **Failed-continuation rejection (never a band touch):** a poke to a new recent extreme
+  that closes back in the upper/lower part of its own bar with a long rejection wick.
+- **Hard prohibitions (constitutional — no code exists for them, test-enforced):** no
+  averaging down, martingale, grid escalation, adding to losers, or recovery logic. The
+  strategy is stateless and proposes a single bounded trade per setup.
+- **Stop/target + costs:** hard stop beyond the rejection extreme, target at VWAP, with
+  a planned-RR floor and the same spread/expected-move/cost-buffer filter as Phase 12/13.
+  Reason codes: `trend_regime_blocked`, `volatility_expansion_blocked`, `blocked_regime`,
+  `insufficient_warmup`, `missing_required_data`, `vwap_or_mean_unavailable`,
+  `deviation_too_small`, `trend_strength_too_high`, `failed_reversal_not_confirmed`,
+  `spread_too_high`, `expected_move_too_small`, `cost_buffer_not_met`,
+  `stop_distance_invalid`, `risk_reward_invalid`.
+- **Registry/router:** registered as a `backtest_only`, `is_challenger=True` entry
+  (`allowed_regimes={"range"}`), so the router rejects it (`mode_not_approved`) in
+  paper/shadow/demo/live. Backtestable via `run_backtest.py --strategy mean_reversion`.
+
+> **Phase 15 is a disabled challenger's plumbing — not edge.** Not approved for
+> demo/live, not a champion, never auto-promoted; positive backtests do **not** prove
+> live profitability. Rolling-window VWAP (not session-anchored), config-based costs, and
+> no band/order-book inputs are documented limitations (**planned**).
+
 ## Explicitly out of scope right now
 
-Mean reversion (Phase 15), a controlled ML trade-quality filter (Phase 16), multi-pair
-(Phase 17), and live mainnet. These are **(planned)** for later phases.
+A controlled ML trade-quality filter (Phase 16), multi-pair (Phase 17), and live
+mainnet. These are **(planned)** for later phases.
 
 ## Working protocol (per task)
 
@@ -462,10 +501,10 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 15 — RangeMeanReversionVWAPStrategy as a disabled challenger**: a mean-reversion
-candidate that may *only* trade in range / low-trend regimes (blocked in `trend_up`,
-`trend_down`, `volatility_expansion`, and all no-trade regimes), with **no** averaging
-down, martingale, or grid behavior, and a hard stop. Reuse the Phase 12/13
-execution-aware contract (reason codes, feature snapshot, cost filter) and register it
-in the Phase 14 registry as a `backtest_only` challenger so the router keeps it out of
-demo/live. Disabled for demo/live by default; no ML, no mainnet.
+**Phase 16 — Controlled ML trade-quality filter**: a dataset builder over recorded
+candidate trades + features, documented labels, a chronological train/validation/test
+split with walk-forward, and a simple first model (logistic regression / random forest)
+that may only **approve or reject** rule-based candidate trades after offline validation.
+It must not generate signals, must not bypass the risk engine, must not self-modify
+live, and may only be promoted via champion/challenger gates (with rollback). Start with
+the dataset/labels/versioning foundation; no live model, no online learning, no mainnet.

@@ -36,14 +36,17 @@
   net/initial-risk, conservative intrabar handling (no target-first), strategy/config
   versioning, a **chronological** out-of-sample/walk-forward foundation, a
   parameter-sensitivity diagnostic, and per-side/strategy/session/**regime** breakdowns.
-- **Strategy candidates (Phases 12–13):** `VolatilityExpansionBreakoutStrategy` and
-  `RegimeTrendContinuationStrategy` are the first strategies to enter this gate pipeline.
-  Both are **disabled for demo/live by default** (`Strategy.enabled_for_live = False`)
-  and may only flip to enabled after **Gate A** evidence shows cost-adjusted positive
-  expectancy out-of-sample, robust parameter sensitivity, and acceptable regime/session
-  breakdowns — then **Gate B/C** (paper → shadow → demo). No backtest result promotes a
-  strategy on its own; promotion is a manual review. Until then they run in backtest
-  only.
+- **Strategy candidates (Phases 12–13, 15):** `VolatilityExpansionBreakoutStrategy`,
+  `RegimeTrendContinuationStrategy`, and the `RangeMeanReversionVWAPStrategy` challenger
+  are the strategies in this gate pipeline. All are **disabled for demo/live by default**
+  (`Strategy.enabled_for_live = False`, `validation_status = backtest_only`,
+  `is_challenger`) and may only flip to enabled after **Gate A** evidence shows
+  cost-adjusted positive expectancy out-of-sample, robust parameter sensitivity, and
+  acceptable regime/session breakdowns — then **Gate B/C** (paper → shadow → demo). No
+  backtest result promotes a strategy on its own; promotion is a manual review. The
+  mean-reversion challenger is **countertrend** and range-only, so it additionally carries
+  the hard prohibitions on averaging down / martingale / grid. Until promoted they run in
+  backtest only.
 - **Strategy registry & router (Phase 14):** the router is now the machine-enforced gate
   for these promotions. Each strategy carries a `validation_status`
   (`backtest_only … approved_for_demo … approved_for_mainnet`) and the router selects a

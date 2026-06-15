@@ -77,4 +77,8 @@ def test_router_in_paper_mode_does_not_select_unvalidated_candidates(
     assert body["trading_mode"] == "paper"
     assert body["chosen_strategy"] is None
     assert body["no_trade_reason"] == "no_eligible_strategy"
-    assert all(r["reason"] == "mode_not_approved" for r in body["rejected"])
+    # Nothing is selectable: backtest-only candidates fail the mode gate; the range-only
+    # mean-reversion challenger additionally fails the regime gate in trend_up.
+    assert all(
+        r["reason"] in {"mode_not_approved", "regime_not_allowed"} for r in body["rejected"]
+    )

@@ -1,11 +1,12 @@
-# Strategy Contract (Opus) — Phases 4, 11, 12, 13
+# Strategy Contract (Opus) — Phases 4, 11, 12, 13, 14, 15
 
 > **Claude Opus implementation.** Status: **interface + baseline strategy (Phase 4),
-> regime detection (Phase 11), and two serious candidates —
-> `VolatilityExpansionBreakoutStrategy` (Phase 12) and `RegimeTrendContinuationStrategy`
-> (Phase 13), both DISABLED for demo/live by default.** Strategies **propose**; they
-> never size risk, place orders, or contact an exchange. The deterministic risk engine
-> has final authority.
+> regime detection (Phase 11), three candidates —
+> `VolatilityExpansionBreakoutStrategy` (Phase 12), `RegimeTrendContinuationStrategy`
+> (Phase 13), and `RangeMeanReversionVWAPStrategy` (Phase 15) — and the registry/router
+> (Phase 14). All three candidates are DISABLED for demo/live by default.** Strategies
+> **propose**; they never size risk, place orders, or contact an exchange. The
+> deterministic risk engine has final authority.
 
 ## Interface
 
@@ -238,6 +239,54 @@ Thresholds are documented defaults, **not** sample-tuned. Backtest via
 `scripts/run_backtest.py --strategy trend_continuation`; `enabled_for_live` stays
 `False` until the validation gates pass.
 
+## RangeMeanReversionVWAPStrategy (Phase 15) — disabled-by-default challenger
+
+The third candidate and first *countertrend* one — implemented **only** to test whether
+ETHUSDT has a cost-aware mean-reversion edge in range/low-trend regimes. Concept:
+
+    range regime → price stretched from VWAP/mean → failed continuation (rejection)
+    → bounded revert toward VWAP → execution/cost filter → propose
+
+`strategies/mean_reversion.py` (`name="range_mean_reversion_vwap"`, `version="0.1.0"`,
+`enabled_for_live=False`). Deterministic, no-look-ahead, warmup ≈ 23 bars. Registered as
+a **`backtest_only` challenger** (`is_challenger=True`, `allowed_regimes={"range"}`) so
+the router keeps it out of paper/shadow/demo/live.
+
+**Regime eligibility** — allowed: `range` only. Blocked: `trend_up`/`trend_down`
+(`trend_regime_blocked`), `volatility_expansion` (`volatility_expansion_blocked`), and
+`volatility_compression` / all `*_no_trade` / `no_trade` (`blocked_regime`). A short is
+never produced because price is high in an uptrend, nor a long because price is low in a
+downtrend.
+
+**Hard prohibitions (constitutional — there is deliberately no code for any, and a test
+asserts their absence):** no averaging down, no martingale, no grid escalation, no adding
+to a losing position, no leverage escalation after a loss, no automatic recovery. The
+strategy is **stateless** and proposes a **single bounded** trade per setup; the risk
+engine sizes/approves it.
+
+**Gates (in order; the first failure is the decisive no-trade reason):**
+
+| # | Gate | Rule (defaults — round, **not** tuned) | No-trade reason |
+| --- | --- | --- | --- |
+| 0 | warmup / data | `len ≥ warmup`; ATR > 0; VWAP > 0 | `insufficient_warmup` / `missing_required_data` / `vwap_or_mean_unavailable` |
+| 1 | regime | `range` only | `trend_regime_blocked` / `volatility_expansion_blocked` / `blocked_regime` |
+| 2 | stretch | extreme deviation from VWAP ≥ `0.8` ATR (side from close vs VWAP) | `deviation_too_small` |
+| 3 | trend strength | `|sma_fast−sma_slow|/price ≤ 0.004` | `trend_strength_too_high` |
+| 4 | rejection | poke to a new extreme, close in the upper/lower `0.5` of the bar, wick ≥ `0.4` | `failed_reversal_not_confirmed` |
+| 5 | stop | hard stop beyond the rejection extreme; stop %∈ [`0.2%`,`5%`]; target = VWAP, RR ≥ `1.0` | `stop_distance_invalid` / `risk_reward_invalid` |
+| 6 | spread / cost | `spread ≤ max`; move ≥ `0.3%`; move ≥ `2×` round-trip cost | `spread_too_high` / `expected_move_too_small` / `cost_buffer_not_met` |
+
+**VWAP/mean:** a *rolling* volume-weighted average over `vwap_window` bars; when volume
+is unavailable it falls back to a rolling mean (explicit, flagged `vwap_available=0`).
+The stretch is measured at the rejection **extreme** (low for long / high for short),
+ATR-normalized with an ATR that **excludes the current bar** (so the spike bar's own size
+doesn't shrink the measured stretch).
+
+**Known limitations (planned):** rolling-window VWAP (not session-anchored), no
+band/Keltner deviation, live spread bps, order-book/liquidity depth, or funding estimate;
+volume z-score is computed but not a hard gate. Thresholds are documented defaults, **not**
+sample-tuned. Backtest via `scripts/run_backtest.py --strategy mean_reversion`.
+
 ## Strategy registry & router (Phase 14)
 
 The `strategies/registry.py` registry holds per-strategy metadata — `version`,
@@ -251,16 +300,16 @@ codes, chosen strategy + versions, or a `no_trade_reason`).
 The router is the **enforcement point** for "disabled for demo/live by default": a
 strategy reaches `bybit_demo` only with `validation_status = approved_for_demo` **and**
 `enabled_for_live = True`; `live_mainnet` only with `approved_for_mainnet` **and**
-`enabled_for_live` (and the separate mainnet hard gates elsewhere). The two candidates
-above are registered as `backtest_only` challengers, so the router keeps them out of
-paper/shadow/demo/live. The router **selects only** — it never sizes risk, places
-orders, or contacts an exchange; the deterministic risk engine remains the final
-authority on any selected proposal. See `docs/validation_gates.md`.
+`enabled_for_live` (and the separate mainnet hard gates elsewhere). All three candidates
+above (Phases 12/13/15) are registered as `backtest_only` challengers, so the router
+keeps them out of paper/shadow/demo/live. The router **selects only** — it never sizes
+risk, places orders, or contacts an exchange; the deterministic risk engine remains the
+final authority on any selected proposal. See `docs/validation_gates.md`.
 
-## Out of scope (Phases 4 / 10 / 12 / 13 / 14)
+## Out of scope (Phases 4 / 10 / 12 / 13 / 14 / 15)
 
 No paper/shadow/demo/live enablement of the candidate strategies by default, no Bybit
-private API, no order placement from strategy/router code, no machine learning, no
-mean-reversion strategy (Phase 15). The router does not change the existing
-single-strategy runner; router-decision persistence is **planned**. The risk engine
-remains the final authority; mainnet remains disabled.
+private API, no order placement from strategy/router code, no machine learning or ML
+trade filter (Phase 16). The router does not change the existing single-strategy runner;
+router-decision persistence is **planned**. The risk engine remains the final authority;
+mainnet remains disabled.

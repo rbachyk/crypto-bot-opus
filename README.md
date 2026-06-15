@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–14 implemented
+## Status — Phases 0–15 implemented
 
 Implemented so far:
 
@@ -73,11 +73,16 @@ Implemented so far:
   reason codes, chosen strategy, or a no-trade reason). Backtest-only candidates are
   never selectable for paper/shadow/demo/live; the risk engine stays the final
   authority. Read-only `GET /strategies` and `GET /router` on the dashboard (Phase 14).
+- **Mean-reversion challenger:** `RangeMeanReversionVWAPStrategy` — **range-only**,
+  countertrend: stretch from a rolling VWAP/mean → failed-continuation rejection → bounded
+  revert to VWAP. **No averaging down / martingale / grid** (constitutional, stateless).
+  A **disabled-by-default `backtest_only` challenger**; blocked in all trend / expansion /
+  no-trade regimes; backtest only via `--strategy mean_reversion` (Phase 15).
 
 **Not yet implemented** (planned — do not assume these exist):
-a mean-reversion challenger (Phase 15), machine learning (Phase 16), multi-pair
-(Phase 17), and live mainnet trading. See
-[`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
+a controlled ML trade-quality filter (Phase 16), multi-pair (Phase 17), and live mainnet
+trading. See [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase
+roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
 > Bybit API, no orders, no risk engine, no paper/shadow/demo/live trading. The
@@ -200,11 +205,12 @@ idempotent and replay is deterministic.
 A deterministic, conservative, candle-based backtester. Net results are **after fees +
 spread + slippage + funding**; signals fill at the next bar's open (no lookahead); a
 candle that touches both stop and target is resolved to the **stop** (worst case, never
-target-first) and flagged ambiguous. R multiple = `net_pnl / initial_risk`. Two
+target-first) and flagged ambiguous. R multiple = `net_pnl / initial_risk`. Four
 strategies are selectable via `--strategy`: `ma_pullback` (Phase 4 baseline),
-`vol_breakout` (`VolatilityExpansionBreakoutStrategy`, Phase 12), and
-`trend_continuation` (`RegimeTrendContinuationStrategy`, Phase 13). Both candidates are
-**disabled for demo/live** (backtest validation only).
+`vol_breakout` (`VolatilityExpansionBreakoutStrategy`, Phase 12),
+`trend_continuation` (`RegimeTrendContinuationStrategy`, Phase 13), and
+`mean_reversion` (`RangeMeanReversionVWAPStrategy`, Phase 15 range challenger). All three
+candidates are **disabled for demo/live** (backtest validation only).
 
 ```bash
 # From stored Phase 3 data (needs DATABASE_URL + downloaded klines)
@@ -217,11 +223,13 @@ uv run python scripts/run_backtest.py --source fixture --fixture-file candles.js
 uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
     --taker-fee-bps 5.5 --spread-bps 2 --slippage-bps 2 --funding-bps-8h 1 --oos-split 0.7
 
-# Phase 12 / 13: the strategy candidates (with by-regime breakdown)
+# Phase 12 / 13 / 15: the strategy candidates (with by-regime breakdown)
 uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
     --strategy vol_breakout
 uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
     --strategy trend_continuation
+uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
+    --strategy mean_reversion
 ```
 
 Output includes a trade log (with `strategy_version`/`config_version`), metrics
@@ -320,7 +328,7 @@ src/crypto_trading_bot/
   safety/        # deterministic pre-trade gates + order-ownership checks
   exchange/      # PUBLIC market-data adapters (Bybit kline)
   data/          # market-data storage, quality checks, replay, downloader
-  strategies/    # Strategy interface + baseline MA trend-pullback
+  strategies/    # Strategy interface, baseline + 3 candidates, registry + router
   backtest/      # candle-based engine, conservative costs, candle sources
   analytics/     # deterministic performance metrics, equity/drawdown curves, breakdowns
   features/      # rule-based market regime detector (classifies/explains only)

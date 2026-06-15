@@ -38,6 +38,7 @@ from crypto_trading_bot.domain.market_data import Timeframe, validate_symbol
 from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.strategies.base import Strategy
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
+from crypto_trading_bot.strategies.mean_reversion import RangeMeanReversionVWAPStrategy
 from crypto_trading_bot.strategies.trend_continuation import RegimeTrendContinuationStrategy
 from crypto_trading_bot.strategies.volatility_breakout import VolatilityExpansionBreakoutStrategy
 
@@ -62,11 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--end", default=None, help="ISO-8601 UTC window end (db source)")
     parser.add_argument(
         "--strategy",
-        choices=["ma_pullback", "vol_breakout", "trend_continuation"],
+        choices=["ma_pullback", "vol_breakout", "trend_continuation", "mean_reversion"],
         default="ma_pullback",
-        help="ma_pullback = Phase 4 baseline; vol_breakout = Phase 12 candidate; "
-        "trend_continuation = Phase 13 candidate (both candidates DISABLED for "
-        "demo/live; backtest validation only)",
+        help="ma_pullback = Phase 4 baseline; vol_breakout = Phase 12; "
+        "trend_continuation = Phase 13; mean_reversion = Phase 15 range challenger "
+        "(all candidates DISABLED for demo/live; backtest validation only)",
     )
     parser.add_argument("--fast-period", type=int, default=10, help="ma_pullback only")
     parser.add_argument("--slow-period", type=int, default=30)
@@ -148,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
             return VolatilityExpansionBreakoutStrategy()
         if args.strategy == "trend_continuation":
             return RegimeTrendContinuationStrategy()
+        if args.strategy == "mean_reversion":
+            return RangeMeanReversionVWAPStrategy()
         return MovingAverageTrendPullback(
             fast_period=args.fast_period,
             slow_period=args.slow_period,
@@ -195,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(output, indent=2, sort_keys=True))
     gate = (
         "DISABLED for demo/live until validation gates pass"
-        if args.strategy in ("vol_breakout", "trend_continuation")
+        if args.strategy in ("vol_breakout", "trend_continuation", "mean_reversion")
         else "framework validation baseline"
     )
     print(

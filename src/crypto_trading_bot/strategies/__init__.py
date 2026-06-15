@@ -19,6 +19,10 @@ from __future__ import annotations
 
 from crypto_trading_bot.strategies.base import FLAT, Signal, SignalType, Strategy, no_trade
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
+from crypto_trading_bot.strategies.mean_reversion import (
+    RangeMeanReversionConfig,
+    RangeMeanReversionVWAPStrategy,
+)
 from crypto_trading_bot.strategies.registry import (
     StrategyEntry,
     StrategyRegistry,
@@ -43,6 +47,8 @@ from crypto_trading_bot.strategies.volatility_breakout import (
 __all__ = [
     "FLAT",
     "MovingAverageTrendPullback",
+    "RangeMeanReversionConfig",
+    "RangeMeanReversionVWAPStrategy",
     "RegimeTrendContinuationStrategy",
     "RouterDecision",
     "Signal",

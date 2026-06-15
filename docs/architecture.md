@@ -55,6 +55,7 @@ src/crypto_trading_bot/
     baseline.py          # MovingAverageTrendPullback (validation baseline)
     volatility_breakout.py   # VolatilityExpansionBreakoutStrategy (Phase 12, live-disabled)
     trend_continuation.py    # RegimeTrendContinuationStrategy (Phase 13, live-disabled)
+    mean_reversion.py    # RangeMeanReversionVWAPStrategy (Phase 15 challenger, live-disabled)
     registry.py          # StrategyEntry/Registry + ValidationStatus (Phase 14)
     router.py            # StrategyRouter — inspectable, deterministic selection (Phase 14)
   backtest/              # backtest framework (Phase 4)
@@ -213,6 +214,17 @@ instability → ATR-normalized pullback depth (the *retracement* of the leg, mea
 normalized **excluding the current bar**) → continuation trigger → exhaustion → structural
 stop/target → spread & cost-buffer filter. Deterministic, no-look-ahead, propose-only;
 the risk engine remains the final authority. See `docs/strategy_contract.md`.
+
+### RangeMeanReversionVWAPStrategy (`strategies/mean_reversion.py`) — Phase 15
+
+The third candidate (first countertrend), a **disabled-by-default challenger** that
+trades **only** in the `range` regime. Same flow/contract as Phases 12/13 (regime
+detector → router → proposal → risk engine → execution): range regime → stretch from a
+rolling VWAP/mean → failed-continuation rejection (poke to a new extreme that closes back
+with a wick — never just a band touch) → hard stop beyond the extreme + VWAP target →
+spread/cost filter. **No averaging down, martingale, or grid** (constitutional, stateless,
+single proposal — test-enforced). Registered `backtest_only` / `is_challenger` so the
+router keeps it out of demo/live. See `docs/strategy_contract.md`.
 
 ### Strategy registry & router (`strategies/registry.py`, `router.py`) — Phase 14
 

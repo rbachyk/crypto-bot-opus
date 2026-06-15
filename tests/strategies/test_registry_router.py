@@ -62,7 +62,8 @@ def test_registry_registers_strategies() -> None:
     assert "ma_trend_pullback" in names
     assert "vol_expansion_breakout" in names
     assert "regime_trend_continuation" in names
-    assert len(reg) == 3
+    assert "range_mean_reversion_vwap" in names
+    assert len(reg) == 4
 
 
 def test_registry_rejects_duplicate_names() -> None:
@@ -179,7 +180,11 @@ def test_default_candidates_never_selectable_outside_backtest() -> None:
     ):
         d = _select(r, regime="trend_up", mode=mode)
         assert d.chosen_strategy is None, mode
-        assert all(rej.reason == "mode_not_approved" for rej in d.rejected)
+        # Trend-eligible candidates fail the mode gate; the range-only mean-reversion
+        # challenger additionally fails the regime gate in trend_up.
+        assert all(
+            rej.reason in {"mode_not_approved", "regime_not_allowed"} for rej in d.rejected
+        )
 
 
 def test_mode_policy_is_conservative() -> None:
