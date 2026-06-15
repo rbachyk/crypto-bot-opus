@@ -32,7 +32,9 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 10 | Execution-aware backtesting: bps costs+funding, OOS split, sensitivity, breakdowns | ✅ Done |
 | 11 | Market regime detection v1 (rule-based, deterministic, no-look-ahead) | ✅ Done |
 | 12 | VolatilityExpansionBreakoutStrategy v1 (disabled for demo/live by default) | ✅ Done |
-| 13+ | Trend-continuation strategy, strategy router, controlled learning, mainnet prep | ⬜ Planned |
+| 13 | RegimeTrendContinuationStrategy v1 (disabled for demo/live by default) | ✅ Done |
+| 14 | Strategy registry + inspectable regime/mode/validation-gated router | ✅ Done |
+| 15+ | Mean-reversion challenger, controlled ML filter, multi-pair, mainnet prep | ⬜ Planned |
 
 ## What Phase 0 delivered
 
@@ -371,11 +373,85 @@ places orders and never overrides the deterministic risk engine:
 > same-series HTF-slope proxy are documented limitations (true HTF data, live spread,
 > order-book/liquidity, funding estimate are **planned**).
 
+## What Phase 13 delivered
+
+`RegimeTrendContinuationStrategy` v1 — the second serious candidate
+(`strategies/trend_continuation.py`), **disabled for demo/live by default**
+(`enabled_for_live=False`):
+
+- **Concept:** confirmed trend regime → statistically valid pullback → continuation
+  trigger → execution/cost filter → propose. Not a discretionary EMA-pullback.
+  Deterministic, no-look-ahead, warmup ≈ 42 bars.
+- **Strict regime-derived side:** the candidate side comes *from the regime* —
+  `trend_up` → long only, `trend_down` → short only — so a long is never produced in a
+  downtrend and a short never in an uptrend (test-enforced). All other regimes blocked;
+  `high_volatility_chop_no_trade` reports the dedicated `high_volatility_chop` reason.
+- **Measurable pullback:** retracement of the trend leg, ATR-normalized and measured
+  **excluding the current bar** (and using an ATR that excludes the current bar), so a
+  clean trend reads as *too-shallow*, not deep, and the trigger bar's size can't change
+  the pullback's validity. Bounds: 0.5–1.5 ATR.
+- **Explainable:** ordered gates each with a reason code (`blocked_regime`,
+  `wrong_side_for_regime`, `trend_not_confirmed`, `pullback_too_shallow`,
+  `pullback_too_deep`, `continuation_not_confirmed`, `trend_exhaustion_detected`,
+  `high_volatility_chop`, `stop_distance_invalid`, `spread_too_high`,
+  `expected_move_too_small`, `cost_buffer_not_met`, `missing_required_data`, …); a
+  no-trade is an **explicit** `flat` signal with reasons + a feature snapshot.
+- **Execution-aware:** structural stop beyond the pullback swing extreme, planned RR
+  1.5, with the same spread/expected-move/cost-buffer filter as Phase 12. Integrated
+  into the backtester (`run_backtest.py --strategy trend_continuation`) with
+  regime/side breakdowns, costs, ambiguity count, and `config_version`. Reuses the
+  Phase 12 `Signal` metadata + `config_hash()` + `enabled_for_live` contract (no
+  further `Signal`/schema changes).
+
+> **Phase 13 is a second candidate's plumbing — not edge.** Disabled for demo/live;
+> positive backtests do **not** prove live profitability. Single-timeframe input,
+> same-series slope proxies, config-based costs, and no VWAP/order-book inputs are
+> documented limitations (**planned**).
+
+## What Phase 14 delivered
+
+A **strategy registry** and an **inspectable, deterministic router** that make strategy
+selection controlled, explainable, regime-aware, and validation-aware — without
+weakening any safety control:
+
+- `strategies/registry.py` — `StrategyEntry` metadata (version, `config_version`,
+  `enabled`, `enabled_for_live`, `validation_status`, allowed/blocked regimes, allowed
+  trading modes, symbols, `priority`, `is_champion`/`is_challenger`,
+  `disabled_reason`/`promotion_blocked_reason`, notes, `created_at`); a
+  `ValidationStatus` enum (`planned … approved_for_mainnet … disabled/rejected`); a
+  conservative status→modes policy (`modes_for_status`); `StrategyRegistry`; and
+  `build_default_registry()` (the baseline + the two Phase 12/13 candidates, all
+  **backtest-only**).
+- `strategies/router.py` — `StrategyRouter.select(...)` returns a structured
+  `RouterDecision` (timestamp, `bot_instance_id`, symbol, trading mode, regime,
+  candidate/eligible/rejected strategies with per-strategy reason codes, chosen
+  strategy + version/config/validation, or a `no_trade_reason`). **Selects only** — it
+  imports no exchange/execution module (test-enforced) and never sizes risk or places
+  orders.
+- **Safety filtering (ordered, deterministic):** `disabled` → `symbol_not_supported` →
+  `insufficient_regime_data` → `regime_no_trade` → `regime_not_allowed` →
+  `mode_not_approved` → `not_enabled_for_live`. Demo/live require an explicit
+  `approved_*` status **and** the strategy's own `enabled_for_live` flag, so the
+  backtest-only candidates are never selectable in paper/shadow/demo/live. No-trade
+  reasons: `no_strategies_registered`, `insufficient_regime_data`, `no_trade_regime`,
+  `no_eligible_strategy`.
+- **Dashboard (read-only, auth'd):** `GET /strategies` (registry metadata) and
+  `GET /router` (current decision for the instance's symbol + trading mode, regime from
+  the latest klines).
+- **Champion/challenger foundation:** `is_champion` / `is_challenger` /
+  `validation_status` / `promotion_blocked_reason` metadata; the two candidates are
+  registered as challengers blocked from promotion pending Gate A.
+
+> **Phase 14 is controlled *selection*, not edge and not new trading.** The router does
+> not change the existing runner (still single-strategy); it adds the selection layer +
+> visibility. It never bypasses the risk engine and cannot enable a strategy for
+> demo/live that its status/flag don't already permit. Router-decision **DB persistence**
+> is **(planned)** — decisions are computed on demand / structured-loggable today.
+
 ## Explicitly out of scope right now
 
-A trend-continuation strategy (Phase 13), a regime-gated **strategy router** (Phase 14),
-mean reversion (Phase 15), ML (Phase 16), and live mainnet. These are **(planned)** for
-later phases.
+Mean reversion (Phase 15), a controlled ML trade-quality filter (Phase 16), multi-pair
+(Phase 17), and live mainnet. These are **(planned)** for later phases.
 
 ## Working protocol (per task)
 
@@ -386,9 +462,10 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 13 — RegimeTrendContinuationStrategy**: a statistical, regime-based trend
-continuation candidate (trend regime confirmed → pullback within ATR-normalized bounds
-→ continuation trigger → risk/execution filter), long only in `trend_up` and short only
-in `trend_down`, reusing the Phase 12 execution-aware contract (reason codes, feature
-snapshot, cost filter). Disabled for demo/live by default. No discretionary EMA-pullback
-logic, no ML, no mainnet. Then **Phase 14** builds the regime-gated strategy router.
+**Phase 15 — RangeMeanReversionVWAPStrategy as a disabled challenger**: a mean-reversion
+candidate that may *only* trade in range / low-trend regimes (blocked in `trend_up`,
+`trend_down`, `volatility_expansion`, and all no-trade regimes), with **no** averaging
+down, martingale, or grid behavior, and a hard stop. Reuse the Phase 12/13
+execution-aware contract (reason codes, feature snapshot, cost filter) and register it
+in the Phase 14 registry as a `backtest_only` challenger so the router keeps it out of
+demo/live. Disabled for demo/live by default; no ML, no mainnet.

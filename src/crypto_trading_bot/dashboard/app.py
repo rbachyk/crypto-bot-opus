@@ -145,6 +145,16 @@ def create_app(settings: Settings | None = None, *, database: Database | None = 
         # Read-only current market-regime classification (labels/explains only).
         return svc.current_regime()
 
+    @app.get("/strategies", dependencies=[Depends(require_auth)])
+    def strategies(svc: DashboardService = Depends(get_service)) -> list[dict[str, Any]]:
+        # Read-only strategy registry metadata (version/config/validation/enabled/regimes).
+        return svc.list_strategies()
+
+    @app.get("/router", dependencies=[Depends(require_auth)])
+    def router(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        # Read-only router decision (selection only; risk engine remains final authority).
+        return svc.router_decision()
+
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(
         limit: int = Query(50, ge=1, le=500), svc: DashboardService = Depends(get_service)

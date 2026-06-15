@@ -36,13 +36,24 @@
   net/initial-risk, conservative intrabar handling (no target-first), strategy/config
   versioning, a **chronological** out-of-sample/walk-forward foundation, a
   parameter-sensitivity diagnostic, and per-side/strategy/session/**regime** breakdowns.
-- **First strategy candidate (Phase 12):** `VolatilityExpansionBreakoutStrategy` is the
-  first strategy to enter this gate pipeline. It is **disabled for demo/live by default**
-  (`Strategy.enabled_for_live = False`) and may only flip to enabled after **Gate A**
-  evidence shows cost-adjusted positive expectancy out-of-sample, robust parameter
-  sensitivity, and acceptable regime/session breakdowns — then **Gate B/C** (paper →
-  shadow → demo). No backtest result promotes it on its own; promotion is a manual
-  review. Until then it runs in backtest only.
+- **Strategy candidates (Phases 12–13):** `VolatilityExpansionBreakoutStrategy` and
+  `RegimeTrendContinuationStrategy` are the first strategies to enter this gate pipeline.
+  Both are **disabled for demo/live by default** (`Strategy.enabled_for_live = False`)
+  and may only flip to enabled after **Gate A** evidence shows cost-adjusted positive
+  expectancy out-of-sample, robust parameter sensitivity, and acceptable regime/session
+  breakdowns — then **Gate B/C** (paper → shadow → demo). No backtest result promotes a
+  strategy on its own; promotion is a manual review. Until then they run in backtest
+  only.
+- **Strategy registry & router (Phase 14):** the router is now the machine-enforced gate
+  for these promotions. Each strategy carries a `validation_status`
+  (`backtest_only … approved_for_demo … approved_for_mainnet`) and the router selects a
+  strategy for a trading mode only when its status (and, for demo/live, its own
+  `enabled_for_live` flag) permits — otherwise it records a `mode_not_approved` /
+  `not_enabled_for_live` rejection. Promotion across a gate therefore means advancing a
+  strategy's `validation_status` after manual review; no backtest result advances it
+  automatically. The mainnet **hard gates** (environment, acknowledgement, withdrawal-
+  disabled keys) remain separate and unchanged — the router enforces the *strategy
+  approval* gate, not the mainnet activation gate.
 
 ## Backtest as a validation gate (Phase 4)
 

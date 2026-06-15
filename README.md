@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–12 implemented
+## Status — Phases 0–14 implemented
 
 Implemented so far:
 
@@ -62,10 +62,21 @@ Implemented so far:
   aware, deterministic, no-look-ahead, with explicit reason codes + feature snapshots
   on every entry/no-trade. **Disabled for demo/live by default** until validation gates
   pass; backtest only via `--strategy vol_breakout` (Phase 12).
+- **Second strategy candidate:** `RegimeTrendContinuationStrategy` — confirmed trend
+  regime → statistically valid (ATR-normalized) pullback → continuation trigger →
+  execution/cost filter. Strict regime-derived side (`trend_up` → long only,
+  `trend_down` → short only). **Disabled for demo/live by default**; backtest only via
+  `--strategy trend_continuation` (Phase 13).
+- **Strategy registry + inspectable router:** controlled, explainable, regime- and
+  validation-aware strategy selection. Filters by enabled status, regime, trading mode,
+  and `validation_status`; returns a structured decision (candidate/eligible/rejected +
+  reason codes, chosen strategy, or a no-trade reason). Backtest-only candidates are
+  never selectable for paper/shadow/demo/live; the risk engine stays the final
+  authority. Read-only `GET /strategies` and `GET /router` on the dashboard (Phase 14).
 
 **Not yet implemented** (planned — do not assume these exist):
-a trend-continuation strategy (Phase 13), a regime-gated strategy router (Phase 14),
-mean reversion (Phase 15), machine learning (Phase 16), and live mainnet trading. See
+a mean-reversion challenger (Phase 15), machine learning (Phase 16), multi-pair
+(Phase 17), and live mainnet trading. See
 [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
@@ -190,9 +201,10 @@ A deterministic, conservative, candle-based backtester. Net results are **after 
 spread + slippage + funding**; signals fill at the next bar's open (no lookahead); a
 candle that touches both stop and target is resolved to the **stop** (worst case, never
 target-first) and flagged ambiguous. R multiple = `net_pnl / initial_risk`. Two
-strategies are selectable via `--strategy`: `ma_pullback` (Phase 4 baseline) and
-`vol_breakout` (`VolatilityExpansionBreakoutStrategy`, **disabled for demo/live**;
-backtest validation only).
+strategies are selectable via `--strategy`: `ma_pullback` (Phase 4 baseline),
+`vol_breakout` (`VolatilityExpansionBreakoutStrategy`, Phase 12), and
+`trend_continuation` (`RegimeTrendContinuationStrategy`, Phase 13). Both candidates are
+**disabled for demo/live** (backtest validation only).
 
 ```bash
 # From stored Phase 3 data (needs DATABASE_URL + downloaded klines)
@@ -205,9 +217,11 @@ uv run python scripts/run_backtest.py --source fixture --fixture-file candles.js
 uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
     --taker-fee-bps 5.5 --spread-bps 2 --slippage-bps 2 --funding-bps-8h 1 --oos-split 0.7
 
-# Phase 12: the volatility-expansion breakout candidate (with by-regime breakdown)
+# Phase 12 / 13: the strategy candidates (with by-regime breakdown)
 uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
     --strategy vol_breakout
+uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
+    --strategy trend_continuation
 ```
 
 Output includes a trade log (with `strategy_version`/`config_version`), metrics
@@ -278,9 +292,10 @@ recorded with explicit reason codes; runs are deterministic on fixture data.
 A FastAPI app over the persisted records: status (incl. **current regime**), trade
 history with filters, performance analytics (profit factor, expectancy, RR,
 equity/drawdown curves, and a **by-regime** breakdown), a read-only **`/regime`**
-classification of the latest klines, audit, and **authenticated** pause /
-emergency-stop / flatten controls. It places **no exchange orders**, uses **no Bybit
-private API**, and never exposes secrets.
+classification of the latest klines, **`/strategies`** + **`/router`** (registry
+metadata and the current strategy-selection decision), audit, and **authenticated**
+pause / emergency-stop / flatten controls. It places **no exchange orders**, uses **no
+Bybit private API**, and never exposes secrets.
 
 ```bash
 # Requires DATABASE_URL + migrated schema. Binds to 127.0.0.1 only.

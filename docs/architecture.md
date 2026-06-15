@@ -53,7 +53,10 @@ src/crypto_trading_bot/
   strategies/            # deterministic strategy interface (Phase 4)
     base.py              # Strategy ABC, Signal (+reason codes/features), no_trade()
     baseline.py          # MovingAverageTrendPullback (validation baseline)
-    volatility_breakout.py  # VolatilityExpansionBreakoutStrategy (Phase 12, live-disabled)
+    volatility_breakout.py   # VolatilityExpansionBreakoutStrategy (Phase 12, live-disabled)
+    trend_continuation.py    # RegimeTrendContinuationStrategy (Phase 13, live-disabled)
+    registry.py          # StrategyEntry/Registry + ValidationStatus (Phase 14)
+    router.py            # StrategyRouter — inspectable, deterministic selection (Phase 14)
   backtest/              # backtest framework (Phase 4)
     engine.py            # BacktestEngine (next-bar fills, conservative ambiguity)
     costs.py             # ConservativeCostModel (adverse-only fees/spread/slippage)
@@ -199,6 +202,33 @@ stop/target → spread & cost-buffer filter). It *proposes* only — every outco
 no-trade) carries reason codes + a feature snapshot, and the deterministic risk engine
 remains the final authority. Deterministic, no-look-ahead, execution-aware (rejects when
 the expected move doesn't clear ~2× round-trip cost). See `docs/strategy_contract.md`.
+
+### RegimeTrendContinuationStrategy (`strategies/trend_continuation.py`) — Phase 13
+
+The second serious candidate, **disabled for demo/live by default**. Same flow and
+contract as Phase 12 (regime detector → proposal → risk engine → execution) with a
+**strict regime-derived side**: `trend_up` → long only, `trend_down` → short only; all
+other regimes blocked. Ordered, explainable gates: trend confirmation → realized-vol
+instability → ATR-normalized pullback depth (the *retracement* of the leg, measured and
+normalized **excluding the current bar**) → continuation trigger → exhaustion → structural
+stop/target → spread & cost-buffer filter. Deterministic, no-look-ahead, propose-only;
+the risk engine remains the final authority. See `docs/strategy_contract.md`.
+
+### Strategy registry & router (`strategies/registry.py`, `router.py`) — Phase 14
+
+The registry holds per-strategy metadata (version, `config_version`, `enabled`,
+`enabled_for_live`, `validation_status`, allowed/blocked regimes, allowed trading modes,
+symbols, priority, champion/challenger flags). The router takes the current regime,
+symbol, and trading mode and returns a structured, **explainable** `RouterDecision`:
+candidate / eligible / rejected strategies (each rejection with a reason code), the
+chosen strategy + version/config/validation, or a `no_trade_reason`. It **selects
+only** — deterministic, offline-testable, importing no exchange/execution module — so
+the flow is `regime → registry → router → strategy proposal → risk engine → execution`
+with risk as the final authority. Conservative gating makes demo/live require an
+explicit `approved_*` status **and** the strategy's `enabled_for_live` flag, so
+backtest-only candidates are never selected outside backtest. Read-only `GET /strategies`
+and `GET /router` expose this on the dashboard; router-decision DB persistence is
+**planned**.
 
 ### Paper & shadow trading (`execution/`, `risk/`) — Phases 5–6
 

@@ -42,6 +42,8 @@ both the JSON API and a minimal HTML dashboard at `/`.
 | `GET /performance/drawdown` | ✅ | drawdown curve + max drawdown |
 | `GET /performance/by-regime` | ✅ | closed-trade metrics grouped by entry regime |
 | `GET /regime` | ✅ | current `RegimeSnapshot` from latest klines (`null` if no data) |
+| `GET /strategies` | ✅ | strategy registry metadata (Phase 14) |
+| `GET /router` | ✅ | current router decision (selection only; risk stays final authority) |
 | `GET /logs/recent` `GET /audit` | ✅ | audit log (`?event_type=`) |
 | `POST /bot/pause` `…/resume` | ✅ | toggle new-entries-paused |
 | `POST /bot/emergency-stop` `…/clear-emergency-stop` | ✅ | toggle emergency stop |
@@ -64,6 +66,19 @@ data); last decision; last data timestamp; risk state; emergency-stop state.
 
 The regime surface is read-only and never gates orders here — it labels/explains
 only; the deterministic risk engine remains the sole authority on entries.
+
+## Strategy registry & router (Phase 14)
+
+`GET /strategies` returns registry metadata per strategy: `name`, `version`,
+`config_version`, `enabled`, `enabled_for_live`, `validation_status`, `allowed_regimes`,
+`allowed_trading_modes`, `symbols`, `priority`, `is_champion`/`is_challenger`,
+`disabled_reason`/`promotion_blocked_reason`, `notes`. `GET /router` returns the current
+`RouterDecision` for the instance's `default_symbol` and configured `trading_mode`:
+detected regime, candidate / eligible / rejected strategies (each with a reason code),
+the chosen strategy + version/config/validation, or a `no_trade_reason`. Both are
+**read-only and authenticated**; the router *selects only* and never places orders — the
+risk engine stays the final authority. Enable/disable and promotion controls are
+**planned** (and will be authenticated + audited); they are not exposed in this phase.
 
 ## Performance metrics
 

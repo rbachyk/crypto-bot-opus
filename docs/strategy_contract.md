@@ -1,10 +1,11 @@
-# Strategy Contract (Opus) — Phases 4, 11, 12
+# Strategy Contract (Opus) — Phases 4, 11, 12, 13
 
 > **Claude Opus implementation.** Status: **interface + baseline strategy (Phase 4),
-> regime detection (Phase 11), and the first serious candidate —
-> `VolatilityExpansionBreakoutStrategy` (Phase 12, DISABLED for demo/live by
-> default).** Strategies **propose**; they never size risk, place orders, or contact
-> an exchange. The deterministic risk engine has final authority.
+> regime detection (Phase 11), and two serious candidates —
+> `VolatilityExpansionBreakoutStrategy` (Phase 12) and `RegimeTrendContinuationStrategy`
+> (Phase 13), both DISABLED for demo/live by default.** Strategies **propose**; they
+> never size risk, place orders, or contact an exchange. The deterministic risk engine
+> has final authority.
 
 ## Interface
 
@@ -185,9 +186,81 @@ positive expectancy out-of-sample, parameter-sensitivity robustness, regime/sess
 breakdowns). `enabled_for_live` stays `False` until then. Backtest it via
 `scripts/run_backtest.py --strategy vol_breakout`.
 
-## Out of scope (Phase 4 / Phase 10 / Phase 12)
+## RegimeTrendContinuationStrategy (Phase 13)
 
-No paper/shadow/demo/live enablement of `vol_breakout` by default, no Bybit private
-API, no order placement from strategy code, no machine learning, no strategy router
-(Phase 14), no trend-continuation or mean-reversion strategies (Phases 13/15). The
-risk engine remains the final authority; mainnet remains disabled.
+The second serious candidate — **not** a discretionary EMA-pullback. Concept:
+
+    confirmed trend regime → statistically valid pullback → continuation trigger
+    → execution/cost filter → propose
+
+`strategies/trend_continuation.py` (`name="regime_trend_continuation"`,
+`version="0.1.0"`, `enabled_for_live=False`). Deterministic, no-look-ahead, warmup
+≈ 42 bars. **Strict regime-derived side:** the candidate side comes *from the regime* —
+`trend_up` → long only, `trend_down` → short only — so a long is never produced in a
+downtrend and a short never in an uptrend. Emits reason codes + a feature snapshot on
+**every** outcome.
+
+**Regime eligibility** — allowed: `trend_up` (long), `trend_down` (short). Blocked:
+`range`, `volatility_compression`, and all `*_no_trade` / `no_trade` regimes
+(`high_volatility_chop_no_trade` reports the dedicated `high_volatility_chop` reason).
+
+**Gates (in order; the first failure is the decisive no-trade reason):**
+
+| # | Gate | Rule (defaults — round, **not** tuned) | No-trade reason |
+| --- | --- | --- | --- |
+| 0 | warmup / data | `len ≥ warmup`; ATR > 0 | `insufficient_warmup` / `missing_required_data` |
+| 1 | regime | not chop, regime ∈ {`trend_up`,`trend_down`} | `high_volatility_chop` / `blocked_regime` |
+| 2 | side enabled | required side (from regime) allowed | `wrong_side_for_regime` |
+| 3 | trend confirm | mid-slope sign, 1h-slope sign, price vs long mean | `trend_not_confirmed` |
+| 4 | instability | realized vol ≤ `chop_vol_max` | `high_volatility_chop` |
+| 5 | pullback | retracement depth ∈ [`0.5`, `1.5`] ATR | `pullback_too_shallow` / `pullback_too_deep` |
+| 6 | continuation | strong close in trend dir, breaks pullback structure, reclaims short mean | `continuation_not_confirmed` |
+| 7 | exhaustion | close not > `2.5` ATR beyond short mean | `trend_exhaustion_detected` |
+| 8 | stop | structural stop (pullback extreme ± buffer); stop %∈ [`0.2%`,`5%`] | `stop_distance_invalid` |
+| 9 | spread / cost | `spread ≤ max`; move ≥ `0.3%`; move ≥ `2×` round-trip cost | `spread_too_high` / `expected_move_too_small` / `cost_buffer_not_met` |
+
+**Pullback measurement** is the *retracement* of the trend leg, **excluding** the
+current continuation bar: the leg swing extreme comes from bars *before* the pullback
+window, the pullback extreme from the window itself, normalized by an ATR that also
+**excludes** the current bar (so the trigger bar's size never changes whether the prior
+pullback was "valid depth"). A clean, uninterrupted trend therefore reads as
+*too-shallow* (no retracement), not deep.
+
+**Stop/target:** structural stop just beyond the pullback swing extreme
+(`pullback_low − buffer·ATR` for longs), target at `target_rr × risk` (planned RR 1.5).
+The backtester still resolves same-candle stop+target conflicts to the **stop**.
+
+**Known limitations (planned):** single-timeframe input only — "15m/1h slope" are
+medium/long-lookback slopes on the *same* series; VWAP distance, true higher-timeframe
+data, live spread bps, order-book/liquidity depth, and a funding estimate are not yet
+wired in. Volume confirmation (`volume_ratio`) is computed but not a hard gate.
+Thresholds are documented defaults, **not** sample-tuned. Backtest via
+`scripts/run_backtest.py --strategy trend_continuation`; `enabled_for_live` stays
+`False` until the validation gates pass.
+
+## Strategy registry & router (Phase 14)
+
+The `strategies/registry.py` registry holds per-strategy metadata — `version`,
+`config_version` (`config_hash()`), `enabled`, `enabled_for_live`, `validation_status`
+(`planned … approved_for_mainnet … disabled/rejected`), allowed/blocked regimes, allowed
+trading modes, symbols, `priority`, and `is_champion`/`is_challenger`. `strategies/router.py`
+selects **at most one** eligible strategy for the current regime/symbol/trading-mode and
+returns an explainable `RouterDecision` (candidate / eligible / rejected with reason
+codes, chosen strategy + versions, or a `no_trade_reason`).
+
+The router is the **enforcement point** for "disabled for demo/live by default": a
+strategy reaches `bybit_demo` only with `validation_status = approved_for_demo` **and**
+`enabled_for_live = True`; `live_mainnet` only with `approved_for_mainnet` **and**
+`enabled_for_live` (and the separate mainnet hard gates elsewhere). The two candidates
+above are registered as `backtest_only` challengers, so the router keeps them out of
+paper/shadow/demo/live. The router **selects only** — it never sizes risk, places
+orders, or contacts an exchange; the deterministic risk engine remains the final
+authority on any selected proposal. See `docs/validation_gates.md`.
+
+## Out of scope (Phases 4 / 10 / 12 / 13 / 14)
+
+No paper/shadow/demo/live enablement of the candidate strategies by default, no Bybit
+private API, no order placement from strategy/router code, no machine learning, no
+mean-reversion strategy (Phase 15). The router does not change the existing
+single-strategy runner; router-decision persistence is **planned**. The risk engine
+remains the final authority; mainnet remains disabled.

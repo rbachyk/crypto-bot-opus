@@ -34,6 +34,8 @@ from crypto_trading_bot.db.repositories import AuditEventRepository, BotControlS
 from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.serialization import decimal_str
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
+from crypto_trading_bot.strategies.registry import build_default_registry
+from crypto_trading_bot.strategies.router import StrategyRouter
 
 _ZERO = Decimal("0")
 
@@ -60,6 +62,9 @@ class DashboardService:
         self.control = BotControlStateRepository(session)
         self.audit = AuditEventRepository(session)
         self.regime_detector = RegimeDetector()
+        # Phase 14: registry + router for read-only strategy/selection visibility.
+        self.registry = build_default_registry()
+        self.router = StrategyRouter(self.registry, bot_instance_id=self.instance)
 
     # ------------------------------------------------------------- generic
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
@@ -258,6 +263,27 @@ class DashboardService:
             regime: performance.summarize(trades, starting_equity=starting_equity)
             for regime, trades in sorted(groups.items())
         }
+
+    # -------------------------------------------------------- strategies
+    def list_strategies(self) -> list[dict[str, Any]]:
+        """Inspectable registry metadata (version/config/validation/enabled/regimes)."""
+        return [entry.metadata() for entry in self.registry.all()]
+
+    def router_decision(self) -> dict[str, Any]:
+        """The current router decision for this instance's symbol + trading mode.
+
+        Read-only: classifies the live regime from the latest stored klines, then runs
+        the deterministic router. It selects only — it never places orders, and the
+        deterministic risk engine remains the final authority on any selected proposal.
+        """
+        regime = self.current_regime()
+        regime_value = regime.get("regime") if regime else None
+        decision = self.router.select(
+            regime=regime_value,
+            symbol=self.settings.default_symbol,
+            trading_mode=self.settings.trading_mode,
+        )
+        return decision.to_dict()
 
     def control_state(self) -> dict[str, Any]:
         return serialize_row(self.control.get_or_create(bot_instance_id=self.instance))
