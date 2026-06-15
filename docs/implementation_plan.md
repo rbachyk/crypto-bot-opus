@@ -31,7 +31,8 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 9 | VPS deployment, Docker Compose, Caddy/Cloudflare, localhost-only ports | ✅ Done |
 | 10 | Execution-aware backtesting: bps costs+funding, OOS split, sensitivity, breakdowns | ✅ Done |
 | 11 | Market regime detection v1 (rule-based, deterministic, no-look-ahead) | ✅ Done |
-| 12+ | Strategy router (regime-gated), controlled learning, multi-pair, mainnet prep | ⬜ Planned |
+| 12 | VolatilityExpansionBreakoutStrategy v1 (disabled for demo/live by default) | ✅ Done |
+| 13+ | Trend-continuation strategy, strategy router, controlled learning, mainnet prep | ⬜ Planned |
 
 ## What Phase 0 delivered
 
@@ -338,10 +339,43 @@ places orders and never overrides the deterministic risk engine:
 > needing data beyond OHLCV (spread bps, VWAP distance, funding proximity,
 > order-book/liquidity depth) are **(planned)**; liquidity currently uses a volume floor.
 
+## What Phase 12 delivered
+
+`VolatilityExpansionBreakoutStrategy` v1 — the first serious algorithmic candidate
+(`strategies/volatility_breakout.py`), **disabled for demo/live by default**
+(`enabled_for_live=False`):
+
+- **Concept:** compression → expansion → directional confirmation → execution/cost
+  filter → propose. Not a naive high/low break. Deterministic, no-look-ahead,
+  warmup ≈ 43 bars.
+- **Regime-aware:** classifies regime itself (Phase 11 detector, same history slice)
+  and only proposes in `volatility_expansion` / `trend_up` (long) / `trend_down`
+  (short); blocked in `range`, `volatility_compression`, and all no-trade regimes.
+- **Explainable:** ordered gates each with a reason code (`no_compression`,
+  `no_breakout`, `blocked_regime`, `insufficient_volatility_expansion`,
+  `weak_directional_confirmation`, `stop_distance_invalid`, `spread_too_high`,
+  `expected_move_too_small`, `cost_buffer_not_met`, …); a no-trade is an **explicit**
+  `flat` signal carrying reasons + a feature snapshot, never silent.
+- **Execution-aware:** rejects when the expected move doesn't clear ~2× the round-trip
+  cost (fee + spread + slippage), when spread is too high, or when the stop distance is
+  out of bounds. Volatility-scaled stop/target (`risk = ATR`, planned RR = 2.0).
+- **Contract:** extends `Signal` with optional `reason_codes` / `features` / `regime` /
+  `expected_move` / `planned_rr` (backward-compatible); adds `Strategy.config_hash()`
+  and `Strategy.enabled_for_live`. Integrated into the backtester
+  (`run_backtest.py --strategy vol_breakout`) with regime/side breakdowns, costs,
+  ambiguity count, and `config_version`.
+
+> **Phase 12 proves the *plumbing* for an execution-aware strategy — not edge.** The
+> strategy is disabled for demo/live; positive backtests do **not** prove live
+> profitability. Single-timeframe input, conservative config-based costs, and a
+> same-series HTF-slope proxy are documented limitations (true HTF data, live spread,
+> order-book/liquidity, funding estimate are **planned**).
+
 ## Explicitly out of scope right now
 
-A regime-gated **strategy router** (Phase 12), new advanced strategies, ML, and live
-mainnet. These are **(planned)** for later phases.
+A trend-continuation strategy (Phase 13), a regime-gated **strategy router** (Phase 14),
+mean reversion (Phase 15), ML (Phase 16), and live mainnet. These are **(planned)** for
+later phases.
 
 ## Working protocol (per task)
 
@@ -352,8 +386,9 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 12 — Regime-gated strategy router**: a deterministic router that maps each
-regime to the set of strategies allowed to *propose* in it (no-trade regimes propose
-nothing), still passing every proposal through the unchanged risk engine as final
-authority. Consume the Phase 11 `RegimeSnapshot` at decision time; surface the active
-strategy/regime mapping on the dashboard. No new edge claims, no ML, no mainnet.
+**Phase 13 — RegimeTrendContinuationStrategy**: a statistical, regime-based trend
+continuation candidate (trend regime confirmed → pullback within ATR-normalized bounds
+→ continuation trigger → risk/execution filter), long only in `trend_up` and short only
+in `trend_down`, reusing the Phase 12 execution-aware contract (reason codes, feature
+snapshot, cost filter). Disabled for demo/live by default. No discretionary EMA-pullback
+logic, no ML, no mainnet. Then **Phase 14** builds the regime-gated strategy router.

@@ -36,7 +36,9 @@ from crypto_trading_bot.backtest.walkforward import out_of_sample_report
 from crypto_trading_bot.config.settings import get_settings
 from crypto_trading_bot.domain.market_data import Timeframe, validate_symbol
 from crypto_trading_bot.features.regime import RegimeDetector
+from crypto_trading_bot.strategies.base import Strategy
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
+from crypto_trading_bot.strategies.volatility_breakout import VolatilityExpansionBreakoutStrategy
 
 
 def _parse_dt(value: str | None) -> datetime | None:
@@ -57,7 +59,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--exchange", default="bybit")
     parser.add_argument("--start", default=None, help="ISO-8601 UTC window start (db source)")
     parser.add_argument("--end", default=None, help="ISO-8601 UTC window end (db source)")
-    parser.add_argument("--fast-period", type=int, default=10)
+    parser.add_argument(
+        "--strategy",
+        choices=["ma_pullback", "vol_breakout"],
+        default="ma_pullback",
+        help="ma_pullback = Phase 4 baseline; vol_breakout = Phase 12 candidate "
+        "(DISABLED for demo/live; backtest validation only)",
+    )
+    parser.add_argument("--fast-period", type=int, default=10, help="ma_pullback only")
     parser.add_argument("--slow-period", type=int, default=30)
     parser.add_argument("--stop-pct", default="0.01")
     parser.add_argument("--reward-rr", default="2")
@@ -132,7 +141,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    def make_strategy() -> MovingAverageTrendPullback:
+    def make_strategy() -> Strategy:
+        if args.strategy == "vol_breakout":
+            return VolatilityExpansionBreakoutStrategy()
         return MovingAverageTrendPullback(
             fast_period=args.fast_period,
             slow_period=args.slow_period,
@@ -178,9 +189,14 @@ def main(argv: list[str] | None = None) -> int:
         output["out_of_sample_report"] = report.to_dict()
 
     print(json.dumps(output, indent=2, sort_keys=True))
+    gate = (
+        "DISABLED for demo/live until validation gates pass"
+        if args.strategy == "vol_breakout"
+        else "framework validation baseline"
+    )
     print(
-        "\nNOTE: baseline strategy for framework validation only — net results are "
-        "AFTER fees/spread/slippage/funding; they do NOT prove live profitability.",
+        f"\nNOTE: strategy '{args.strategy}' — {gate}. Net results are AFTER "
+        "fees/spread/slippage/funding; they do NOT prove live profitability.",
         file=sys.stderr,
     )
     return 0

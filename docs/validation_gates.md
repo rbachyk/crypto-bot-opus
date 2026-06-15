@@ -35,7 +35,14 @@
   cost-adjusted net P&L (fees/spread/slippage/funding), expectancy after costs, R =
   net/initial-risk, conservative intrabar handling (no target-first), strategy/config
   versioning, a **chronological** out-of-sample/walk-forward foundation, a
-  parameter-sensitivity diagnostic, and per-side/strategy/session breakdowns.
+  parameter-sensitivity diagnostic, and per-side/strategy/session/**regime** breakdowns.
+- **First strategy candidate (Phase 12):** `VolatilityExpansionBreakoutStrategy` is the
+  first strategy to enter this gate pipeline. It is **disabled for demo/live by default**
+  (`Strategy.enabled_for_live = False`) and may only flip to enabled after **Gate A**
+  evidence shows cost-adjusted positive expectancy out-of-sample, robust parameter
+  sensitivity, and acceptable regime/session breakdowns — then **Gate B/C** (paper →
+  shadow → demo). No backtest result promotes it on its own; promotion is a manual
+  review. Until then it runs in backtest only.
 
 ## Backtest as a validation gate (Phase 4)
 

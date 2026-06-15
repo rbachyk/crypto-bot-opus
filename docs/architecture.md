@@ -51,8 +51,9 @@ src/crypto_trading_bot/
     replay.py            # MarketDataReplayer (deterministic replay)
     downloader.py        # HistoricalKlineDownloader (paginated, idempotent)
   strategies/            # deterministic strategy interface (Phase 4)
-    base.py              # Strategy ABC, Signal, SignalType (propose-only)
+    base.py              # Strategy ABC, Signal (+reason codes/features), no_trade()
     baseline.py          # MovingAverageTrendPullback (validation baseline)
+    volatility_breakout.py  # VolatilityExpansionBreakoutStrategy (Phase 12, live-disabled)
   backtest/              # backtest framework (Phase 4)
     engine.py            # BacktestEngine (next-bar fills, conservative ambiguity)
     costs.py             # ConservativeCostModel (adverse-only fees/spread/slippage)
@@ -185,7 +186,19 @@ returns one of nine `MarketRegime` values (five tradeable, four non-tradeable). 
 warmup/empty → safe `no_trade`). The backtest engine and paper/shadow runner optionally
 take a detector and tag the regime at the **decision bar** onto decisions and closed
 trades (migration `0004`). The dashboard exposes `GET /regime` (current snapshot) and
-`GET /performance/by-regime`. Strategy *gating* on regime is deferred to Phase 12.
+`GET /performance/by-regime`. A regime-gated strategy *router* is deferred to Phase 14.
+
+### VolatilityExpansionBreakoutStrategy (`strategies/volatility_breakout.py`) — Phase 12
+
+The first serious algorithmic candidate, **disabled for demo/live by default**
+(`enabled_for_live=False`). It follows the flow **market data → regime detector →
+strategy proposal → risk engine → execution**: the strategy classifies regime itself
+(Phase 11 detector, same slice) for eligibility, then applies ordered, explainable gates
+(compression → close-break → expansion → directional confirmation → volatility-scaled
+stop/target → spread & cost-buffer filter). It *proposes* only — every outcome (entry or
+no-trade) carries reason codes + a feature snapshot, and the deterministic risk engine
+remains the final authority. Deterministic, no-look-ahead, execution-aware (rejects when
+the expected move doesn't clear ~2× round-trip cost). See `docs/strategy_contract.md`.
 
 ### Paper & shadow trading (`execution/`, `risk/`) — Phases 5–6
 

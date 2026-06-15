@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–11 implemented
+## Status — Phases 0–12 implemented
 
 Implemented so far:
 
@@ -57,10 +57,15 @@ Implemented so far:
   regimes) that **classifies and explains only** — it never places orders or overrides
   the risk engine. Regime is tagged at the decision bar onto decisions/closed trades
   and surfaced on the dashboard; no-trade regimes are marked non-tradeable (Phase 11).
+- **First serious strategy candidate:** `VolatilityExpansionBreakoutStrategy` —
+  compression → expansion → directional confirmation → execution/cost filter. Regime-
+  aware, deterministic, no-look-ahead, with explicit reason codes + feature snapshots
+  on every entry/no-trade. **Disabled for demo/live by default** until validation gates
+  pass; backtest only via `--strategy vol_breakout` (Phase 12).
 
 **Not yet implemented** (planned — do not assume these exist):
-a regime-gated strategy router (Phase 12), live mainnet trading, machine learning, and
-additional strategies. See
+a trend-continuation strategy (Phase 13), a regime-gated strategy router (Phase 14),
+mean reversion (Phase 15), machine learning (Phase 16), and live mainnet trading. See
 [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
@@ -179,13 +184,15 @@ idempotent and replay is deterministic.
 > order is unknown). Realistic 1m fills later need spread, best bid/ask, trades, or
 > order-book data.
 
-## Backtesting (Phase 4 + Phase 10 — framework validation only)
+## Backtesting (Phase 4 + Phase 10 + Phase 12 — framework validation only)
 
-A deterministic, conservative, candle-based backtester driven by one baseline
-strategy (`MovingAverageTrendPullback`). Net results are **after fees + spread +
-slippage + funding**; signals fill at the next bar's open (no lookahead); a candle
-that touches both stop and target is resolved to the **stop** (worst case, never
-target-first) and flagged ambiguous. R multiple = `net_pnl / initial_risk`.
+A deterministic, conservative, candle-based backtester. Net results are **after fees +
+spread + slippage + funding**; signals fill at the next bar's open (no lookahead); a
+candle that touches both stop and target is resolved to the **stop** (worst case, never
+target-first) and flagged ambiguous. R multiple = `net_pnl / initial_risk`. Two
+strategies are selectable via `--strategy`: `ma_pullback` (Phase 4 baseline) and
+`vol_breakout` (`VolatilityExpansionBreakoutStrategy`, **disabled for demo/live**;
+backtest validation only).
 
 ```bash
 # From stored Phase 3 data (needs DATABASE_URL + downloaded klines)
@@ -197,6 +204,10 @@ uv run python scripts/run_backtest.py --source fixture --fixture-file candles.js
 # Phase 10: configurable costs (bps) + chronological out-of-sample split
 uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
     --taker-fee-bps 5.5 --spread-bps 2 --slippage-bps 2 --funding-bps-8h 1 --oos-split 0.7
+
+# Phase 12: the volatility-expansion breakout candidate (with by-regime breakdown)
+uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
+    --strategy vol_breakout
 ```
 
 Output includes a trade log (with `strategy_version`/`config_version`), metrics
