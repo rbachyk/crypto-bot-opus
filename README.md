@@ -248,6 +248,11 @@ uv run python scripts/run_backtest.py --source fixture --fixture-file candles.js
 # Gate A for ALL strategies over real history (downloads from 2020, stores results,
 # shows them on the dashboard at GET /gate-a). Evidence only — never enables demo/live.
 uv run python scripts/run_gate_a.py --symbol ETHUSDT --timeframe 1h --start 2020-01-01T00:00:00Z
+
+# ...or backtest your own OHLCV CSV files (Bybit exports; .csv/.csv.gz; header sniffed,
+# epoch s/ms/µs or ISO timestamps; multi-file concat + dedupe). Use --no-store for no DB.
+uv run python scripts/run_gate_a.py --symbol ETHUSDT --timeframe 1m \
+    --csv-file data/ETHUSDT_1m_*.csv
 ```
 
 > Gate A is **research evidence, not authorization**: a `passed` strategy is **not**

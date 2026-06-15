@@ -38,7 +38,9 @@
   parameter-sensitivity diagnostic, and per-side/strategy/session/**regime** breakdowns.
 - **Automated Gate A runner (`scripts/run_gate_a.py` + `backtest/gate_a.py`):** runs the
   backtest + chronological out-of-sample split for **every** strategy over a historical
-  window (default ETHUSDT from 2020-01-01), evaluates a deterministic, conservative Gate A
+  window (default ETHUSDT from 2020-01-01; candles from the DB/download **or** from local
+  OHLCV CSV files via `--csv-file`, with `--no-store` for a DB-free run), evaluates a
+  deterministic, conservative Gate A
   (sufficient OOS trades, positive OOS net + expectancy-R, profit factor ≥ threshold,
   drawdown within limit — **all** must pass), and **stores** one `gate_a_reports` row per
   strategy. The dashboard surfaces the latest run read-only (`GET /gate-a`). **A stored

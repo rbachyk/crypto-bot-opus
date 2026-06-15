@@ -105,9 +105,12 @@ scripts/
 
 The backtester also ships `backtest/gate_a.py` — a pure, deterministic Gate A evaluator
 (sufficient OOS trades + positive OOS net/expectancy-R + profit factor + drawdown limit).
-`scripts/run_gate_a.py` runs it for every strategy over a historical window and persists
-`gate_a_reports` rows; the dashboard shows the latest run read-only at `GET /gate-a`. A
-stored pass is **evidence only** and never enables a strategy for paper/demo/live.
+`scripts/run_gate_a.py` runs it for every strategy over a historical window — candles from
+the DB/download **or** from local OHLCV CSV files (`--csv-file`; `.csv`/`.csv.gz`, header
+sniffed, epoch s/ms/µs or ISO timestamps, multi-file concat + dedupe; `--no-store` for a
+DB-free run) — and persists `gate_a_reports` rows; the dashboard shows the latest run
+read-only at `GET /gate-a`. A stored pass is **evidence only** and never enables a strategy
+for paper/demo/live.
 
 ### Settings (`config/settings.py`)
 
