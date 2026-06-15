@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–15 implemented
+## Status — Phases 0–16 implemented
 
 Implemented so far:
 
@@ -78,11 +78,18 @@ Implemented so far:
   revert to VWAP. **No averaging down / martingale / grid** (constitutional, stateless).
   A **disabled-by-default `backtest_only` challenger**; blocked in all trend / expansion /
   no-trade regimes; backtest only via `--strategy mean_reversion` (Phase 15).
+- **Controlled ML trade-quality filter (offline):** rule-based strategies generate
+  candidates; an **offline-trained** model may only **approve/reject** them — it never
+  generates signals, sizes trades, or bypasses the router/risk engine. Candidate dataset
+  builder, conservative ambiguity-safe labels, chronological 60/20/20 split, pure-Python
+  baseline + logistic-regression models, an evaluation report, and a model registry where
+  **no model is demo/live-approved**. Read-only `GET /models`; offline research via
+  `scripts/train_ml_filter.py` (Phase 16).
 
 **Not yet implemented** (planned — do not assume these exist):
-a controlled ML trade-quality filter (Phase 16), multi-pair (Phase 17), and live mainnet
-trading. See [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase
-roadmap.
+multi-pair architecture (Phase 17), mainnet preparation (Phases 18–19), production
+hardening (Phase 20), and live mainnet trading. See
+[`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
 > Bybit API, no orders, no risk engine, no paper/shadow/demo/live trading. The
@@ -301,9 +308,10 @@ A FastAPI app over the persisted records: status (incl. **current regime**), tra
 history with filters, performance analytics (profit factor, expectancy, RR,
 equity/drawdown curves, and a **by-regime** breakdown), a read-only **`/regime`**
 classification of the latest klines, **`/strategies`** + **`/router`** (registry
-metadata and the current strategy-selection decision), audit, and **authenticated**
-pause / emergency-stop / flatten controls. It places **no exchange orders**, uses **no
-Bybit private API**, and never exposes secrets.
+metadata and the current strategy-selection decision), **`/models`** (ML model registry;
+none demo/live-approved), audit, and **authenticated** pause / emergency-stop / flatten
+controls. It places **no exchange orders**, uses **no Bybit private API**, and never
+exposes secrets.
 
 ```bash
 # Requires DATABASE_URL + migrated schema. Binds to 127.0.0.1 only.
@@ -329,6 +337,7 @@ src/crypto_trading_bot/
   exchange/      # PUBLIC market-data adapters (Bybit kline)
   data/          # market-data storage, quality checks, replay, downloader
   strategies/    # Strategy interface, baseline + 3 candidates, registry + router
+  ml/            # OFFLINE controlled ML trade-quality filter (approve/reject only)
   backtest/      # candle-based engine, conservative costs, candle sources
   analytics/     # deterministic performance metrics, equity/drawdown curves, breakdowns
   features/      # rule-based market regime detector (classifies/explains only)

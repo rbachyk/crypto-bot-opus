@@ -34,6 +34,23 @@ def _seed_trend_klines(session: Session, n: int = 30) -> None:
         )
 
 
+# --- /models (Phase 16) -----------------------------------------------------
+
+
+def test_models_requires_auth(dash: DashboardHarness) -> None:
+    assert dash.client.get("/models").status_code == 401
+
+
+def test_models_lists_registry_with_no_demo_live_approval(dash: DashboardHarness) -> None:
+    body = dash.client.get("/models", auth=dash.auth).json()
+    assert body and any(m["name"] == "baseline_heuristic" for m in body)
+    for m in body:
+        assert m["status"] in {"candidate", "challenger"}
+        assert "bybit_demo" not in m["allowed_trading_modes"]
+        assert "live_mainnet" not in m["allowed_trading_modes"]
+        assert "feature_set_version" in m and "label_def_version" in m
+
+
 # --- /strategies ------------------------------------------------------------
 
 

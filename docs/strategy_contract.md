@@ -306,10 +306,20 @@ keeps them out of paper/shadow/demo/live. The router **selects only** — it nev
 risk, places orders, or contacts an exchange; the deterministic risk engine remains the
 final authority on any selected proposal. See `docs/validation_gates.md`.
 
-## Out of scope (Phases 4 / 10 / 12 / 13 / 14 / 15)
+## ML trade-quality filter (Phase 16)
+
+An optional, **offline-trained** filter may sit between a strategy candidate and the risk
+engine: `router → strategy candidate → ML filter → risk engine → execution`. The filter
+only **approves/rejects** a candidate (it never generates signals, sizes trades, moves
+stops, bypasses the router/risk engine, or contacts an exchange), and even an approved
+candidate must still pass the full deterministic risk gate. No model is approved for
+demo/live by default. See `docs/learning_pipeline.md` for the dataset/labels/splits/model
+registry and safe-fallback rules.
+
+## Out of scope (Phases 4 / 10 / 12 / 13 / 14 / 15 / 16)
 
 No paper/shadow/demo/live enablement of the candidate strategies by default, no Bybit
-private API, no order placement from strategy/router code, no machine learning or ML
-trade filter (Phase 16). The router does not change the existing single-strategy runner;
-router-decision persistence is **planned**. The risk engine remains the final authority;
-mainnet remains disabled.
+private API, no order placement from strategy/router/ML code, no ML-generated signals, no
+online learning, and no model approved for demo/live. The ML filter does not change the
+existing single-strategy runner; router/ML-decision persistence is **planned**. The risk
+engine remains the final authority; mainnet remains disabled.

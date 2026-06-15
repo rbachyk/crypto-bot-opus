@@ -32,6 +32,7 @@ from crypto_trading_bot.db.models import (
 )
 from crypto_trading_bot.db.repositories import AuditEventRepository, BotControlStateRepository
 from crypto_trading_bot.features.regime import RegimeDetector
+from crypto_trading_bot.ml.registry import default_model_registry
 from crypto_trading_bot.serialization import decimal_str
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
 from crypto_trading_bot.strategies.registry import build_default_registry
@@ -65,6 +66,8 @@ class DashboardService:
         # Phase 14: registry + router for read-only strategy/selection visibility.
         self.registry = build_default_registry()
         self.router = StrategyRouter(self.registry, bot_instance_id=self.instance)
+        # Phase 16: ML model registry for read-only model visibility (no training here).
+        self.model_registry = default_model_registry()
 
     # ------------------------------------------------------------- generic
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
@@ -268,6 +271,10 @@ class DashboardService:
     def list_strategies(self) -> list[dict[str, Any]]:
         """Inspectable registry metadata (version/config/validation/enabled/regimes)."""
         return [entry.metadata() for entry in self.registry.all()]
+
+    def list_models(self) -> list[dict[str, Any]]:
+        """Read-only ML model registry metadata (status/version/allowed modes/metrics)."""
+        return [entry.metadata() for entry in self.model_registry.all()]
 
     def router_decision(self) -> dict[str, Any]:
         """The current router decision for this instance's symbol + trading mode.

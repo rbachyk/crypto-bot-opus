@@ -35,7 +35,8 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 13 | RegimeTrendContinuationStrategy v1 (disabled for demo/live by default) | ✅ Done |
 | 14 | Strategy registry + inspectable regime/mode/validation-gated router | ✅ Done |
 | 15 | RangeMeanReversionVWAPStrategy v1 (disabled-by-default range-only challenger) | ✅ Done |
-| 16+ | Controlled ML trade-quality filter, multi-pair, mainnet prep | ⬜ Planned |
+| 16 | Controlled ML trade-quality filter (offline; no model demo/live-approved) | ✅ Done |
+| 17+ | Multi-pair architecture, mainnet prep, production hardening | ⬜ Planned |
 
 ## What Phase 0 delivered
 
@@ -487,10 +488,52 @@ weakening any safety control:
 > live profitability. Rolling-window VWAP (not session-anchored), config-based costs, and
 > no band/order-book inputs are documented limitations (**planned**).
 
+## What Phase 16 delivered
+
+The first **controlled, offline ML trade-quality filter** (`ml/` package) — a *filter*,
+never a strategy. Rule-based strategies generate candidates; an offline-trained model may
+only **approve/reject** them. ML never generates signals, never bypasses the router or the
+deterministic risk engine, never self-modifies during trading, and **no model is approved
+for demo/live**.
+
+- **Dataset** (`ml/dataset.py`): `build_candidates(...)` → one row per candidate trade
+  (not per candle), realized with the **conservative** backtester (next-bar fills,
+  stop-first ambiguity, after-cost R) and paired with the strategy's **decision-time**
+  feature snapshot. Features are decision-time only (test-enforced no leakage); labels are
+  the realized outcome. Binary `label` (target-before-stop; ambiguous → not a win) +
+  regression `future_r`. Versioned `FEATURE_SET_VERSION` / `LABEL_DEF_VERSION` + a
+  `dataset_hash`.
+- **Split** (`ml/split.py`): chronological **60/20/20** — never shuffled; test is the most
+  recent data, never tuned on.
+- **Models** (`ml/model.py`): pure-Python, dependency-free, **offline-trained** —
+  `BaselineHeuristicModel` (untrained default/fallback) and a deterministic
+  `LogisticRegressionModel` (`fit()` offline only; no `partial_fit`/online path).
+- **Evaluation** (`ml/evaluation.py`): per-split precision/recall/accuracy/FPR/FNR/ROC-AUC
+  + confusion matrix, label distribution, avg future R accepted-vs-rejected, expectancy in
+  R for accepted, net expectancy, and test breakdowns by strategy/regime/side.
+- **Registry** (`ml/registry.py`): `ModelStatus` + a conservative status→modes policy
+  (`candidate`/`challenger` = backtest only; demo/live need explicit `approved_*`),
+  `ModelEntry` metadata (versions, dataset version, periods, metrics). `default_model_registry()`
+  registers only the untrained baseline as a `candidate`.
+- **Filter** (`ml/filter.py`): `MLTradeQualityFilter.evaluate(features)` → `FilterDecision`
+  (approved, score, threshold, model name/version, feature-set version, reason codes,
+  feature snapshot, `bot_instance_id`). **Safe fallback:** no model → **reject**
+  (`model_unavailable`) unless an explicit research bypass in a research mode; never a
+  silent approve. Returns a decision, not a trade; imports no exchange/execution/risk module.
+- **Offline research:** `scripts/train_ml_filter.py` builds → splits → trains → reports.
+- **Dashboard:** read-only `GET /models` (registry metadata; no training/promotion controls,
+  none demo/live-approved).
+
+> **Phase 16 is a controlled offline foundation — not edge and not live ML.** No model is
+> demo/live-approved; ML cannot generate trades or bypass risk; the runner is unchanged
+> (the filter is a callable layer + tests + docs). On synthetic fixtures the metrics are
+> artifacts, not edge. Wiring the filter into the runner, persisted ML decisions, and
+> richer models are **(planned)**.
+
 ## Explicitly out of scope right now
 
-A controlled ML trade-quality filter (Phase 16), multi-pair (Phase 17), and live
-mainnet. These are **(planned)** for later phases.
+Multi-pair architecture (Phase 17), mainnet preparation/minimal mainnet (Phases 18–19),
+and production hardening (Phase 20), plus live mainnet. These are **(planned)**.
 
 ## Working protocol (per task)
 
@@ -501,10 +544,8 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 16 — Controlled ML trade-quality filter**: a dataset builder over recorded
-candidate trades + features, documented labels, a chronological train/validation/test
-split with walk-forward, and a simple first model (logistic regression / random forest)
-that may only **approve or reject** rule-based candidate trades after offline validation.
-It must not generate signals, must not bypass the risk engine, must not self-modify
-live, and may only be promoted via champion/challenger gates (with rollback). Start with
-the dataset/labels/versioning foundation; no live model, no online learning, no mainnet.
+**Phase 17 — Multi-pair architecture**: run multiple per-pair agents under a **centralized
+portfolio risk manager** with correlation/exposure limits, a per-symbol kill switch, and
+per-symbol performance — preserving one-agent-per-pair and routing every proposal through
+the portfolio risk engine as final authority. No new strategies, no ML promotion, no
+mainnet. (Then Phases 18–20: mainnet preparation, minimal mainnet, production hardening.)

@@ -80,6 +80,13 @@ src/crypto_trading_bot/
     service.py           # status + filtered listings + control-state ops
     performance.py       # summary/equity/drawdown from ClosedTrade rows
     templates/index.html # minimal dashboard page
+  ml/                    # controlled OFFLINE ml trade-quality filter (Phase 16)
+    dataset.py           # build_candidates (one row/candidate), features, labels, versions
+    split.py             # chronological 60/20/20 split (never shuffled)
+    model.py             # TradeQualityModel ABC + baseline + pure-Python logistic regression
+    evaluation.py        # per-split metrics + test breakdowns (classification + economics)
+    registry.py          # ModelStatus/ModelEntry/ModelRegistry (none demo/live by default)
+    filter.py            # MLTradeQualityFilter — approve/reject only, safe fallback
   db/                    # persistence (Phase 2) incl. market_klines, bot_control_state
 scripts/
   download_history.py    # fetch + store public klines (needs DATABASE_URL)
@@ -88,6 +95,7 @@ scripts/
   run_paper.py           # run the PAPER loop (simulated orders/fills/positions)
   run_shadow.py          # run the SHADOW loop (theoretical intents + decisions)
   run_dashboard.py       # serve the dashboard/API on 127.0.0.1:<DASHBOARD_PORT>
+  train_ml_filter.py     # OFFLINE: build → split → train → evaluate the ML filter
 ```
 
 ### Settings (`config/settings.py`)
@@ -241,6 +249,21 @@ explicit `approved_*` status **and** the strategy's `enabled_for_live` flag, so
 backtest-only candidates are never selected outside backtest. Read-only `GET /strategies`
 and `GET /router` expose this on the dashboard; router-decision DB persistence is
 **planned**.
+
+### Controlled ML trade-quality filter (`ml/`) — Phase 16
+
+ML here is a **filter**, not a strategy. The intended flow is `router → strategy
+candidate → ML filter → risk engine (final authority) → execution`: the filter only
+**approves/rejects** an existing candidate and **cannot** generate trades, size positions,
+move stops, touch risk limits, bypass the router/risk engine, or contact an exchange
+(test-enforced — `ml/filter.py` imports no exchange/execution/risk module). Training is
+**offline only** (deterministic, pure-Python; no `partial_fit`/online path): a candidate
+dataset is built from the conservative backtester (decision-time features paired with
+realized, ambiguity-safe labels), split chronologically 60/20/20, trained, and evaluated
+(classification + trade-economics). A model registry tracks status/versions; the default
+status `candidate` permits **backtest only**, and **no model is approved for demo/live**.
+Read-only `GET /models` exposes registry metadata; ML-decision persistence and runner
+wiring are **planned**. See `docs/learning_pipeline.md`.
 
 ### Paper & shadow trading (`execution/`, `risk/`) — Phases 5–6
 

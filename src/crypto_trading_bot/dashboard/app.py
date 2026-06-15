@@ -155,6 +155,11 @@ def create_app(settings: Settings | None = None, *, database: Database | None = 
         # Read-only router decision (selection only; risk engine remains final authority).
         return svc.router_decision()
 
+    @app.get("/models", dependencies=[Depends(require_auth)])
+    def models(svc: DashboardService = Depends(get_service)) -> list[dict[str, Any]]:
+        # Read-only ML model registry (no training/promotion controls; none demo/live).
+        return svc.list_models()
+
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(
         limit: int = Query(50, ge=1, le=500), svc: DashboardService = Depends(get_service)

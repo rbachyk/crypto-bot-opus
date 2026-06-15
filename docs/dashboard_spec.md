@@ -44,6 +44,7 @@ both the JSON API and a minimal HTML dashboard at `/`.
 | `GET /regime` | ✅ | current `RegimeSnapshot` from latest klines (`null` if no data) |
 | `GET /strategies` | ✅ | strategy registry metadata (Phase 14) |
 | `GET /router` | ✅ | current router decision (selection only; risk stays final authority) |
+| `GET /models` | ✅ | ML model registry metadata (Phase 16; none demo/live-approved) |
 | `GET /logs/recent` `GET /audit` | ✅ | audit log (`?event_type=`) |
 | `POST /bot/pause` `…/resume` | ✅ | toggle new-entries-paused |
 | `POST /bot/emergency-stop` `…/clear-emergency-stop` | ✅ | toggle emergency stop |
@@ -79,6 +80,12 @@ the chosen strategy + version/config/validation, or a `no_trade_reason`. Both ar
 **read-only and authenticated**; the router *selects only* and never places orders — the
 risk engine stays the final authority. Enable/disable and promotion controls are
 **planned** (and will be authenticated + audited); they are not exposed in this phase.
+
+`GET /models` (Phase 16) returns ML model registry metadata: `name`, `version`,
+`feature_set_version`, `label_def_version`, `trained`, `status`, `dataset_version`,
+training/validation/test periods, `metrics`, and `allowed_trading_modes`. Read-only and
+authenticated. **No training or promotion controls are exposed** (training is offline via
+`scripts/train_ml_filter.py`), and no model is approved for demo/live.
 
 ## Performance metrics
 

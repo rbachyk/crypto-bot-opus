@@ -57,6 +57,16 @@
   automatically. The mainnet **hard gates** (environment, acknowledgement, withdrawal-
   disabled keys) remain separate and unchanged — the router enforces the *strategy
   approval* gate, not the mainnet activation gate.
+- **ML trade-quality filter (Phase 16):** models have their own gate, parallel to the
+  strategy gate. A `ModelStatus` (`candidate → challenger → approved_for_shadow →
+  approved_for_demo → approved_for_mainnet`, or `rejected`/`disabled`) maps to the trading
+  modes the filter may be active in; `candidate`/`challenger` permit **backtest only**, and
+  demo/live require an explicit `approved_*` status. No model is approved for demo/live in
+  this phase. Promotion = advancing `ModelStatus` after a manual review of the **offline,
+  out-of-sample** evaluation (chronological test split never tuned on), requiring positive
+  cost-adjusted expectancy for the accepted group. The ML filter only approves/rejects a
+  candidate; an approved candidate still passes the full deterministic risk gate, and ML
+  can never bypass the router, risk engine, or mainnet hard gates.
 
 ## Backtest as a validation gate (Phase 4)
 
