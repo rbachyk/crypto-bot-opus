@@ -174,6 +174,11 @@ def create_app(settings: Settings | None = None, *, database: Database | None = 
     def performance_by_symbol(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
         return svc.performance_by_symbol(starting_equity=starting_equity)
 
+    @app.get("/gate-a", dependencies=[Depends(require_auth)])
+    def gate_a(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        # Read-only latest Gate A results (research evidence; never enables demo/live).
+        return svc.gate_a_latest()
+
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(
         limit: int = Query(50, ge=1, le=500), svc: DashboardService = Depends(get_service)

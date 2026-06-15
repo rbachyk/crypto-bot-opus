@@ -48,6 +48,7 @@ both the JSON API and a minimal HTML dashboard at `/`.
 | `GET /symbols` | ✅ | per-symbol config + status (Phase 17; only ETHUSDT enabled) |
 | `GET /portfolio` | ✅ | portfolio snapshot (counts, enabled symbols, emergency/pause) |
 | `GET /performance/by-symbol` | ✅ | closed-trade metrics grouped by symbol |
+| `GET /gate-a` | ✅ | latest stored Gate A backtest results (evidence only; never enables demo/live) |
 | `GET /logs/recent` `GET /audit` | ✅ | audit log (`?event_type=`) |
 | `POST /bot/pause` `…/resume` | ✅ | toggle new-entries-paused |
 | `POST /bot/emergency-stop` `…/clear-emergency-stop` | ✅ | toggle emergency stop |
@@ -97,6 +98,14 @@ allowed modes, caps, pause/kill, open positions, realized P&L), a portfolio snap
 per-symbol performance. **Only ETHUSDT is enabled by default.** Symbol pause/enable/disable
 and kill-switch **control** routes are **planned** (they will be authenticated + audited);
 they are not exposed in this phase. No mainnet-activation controls are exposed.
+
+`GET /gate-a` returns the **latest stored Gate A run**: per-strategy out-of-sample +
+full-window metrics, pass/fail with failed-check reasons, by-regime/by-side breakdowns,
+and an overall `passed/total`. The dashboard page renders this as a table. It is purely
+**read-only evidence** — a `passed` strategy is **not** thereby enabled for paper/demo/live
+(promotion stays a manual `validation_status` change). Gate A **runs are launched offline**
+via `scripts/run_gate_a.py` (a multi-year backtest is far too heavy to trigger
+synchronously from a web request); a background/scheduled-trigger control is **planned**.
 
 ## Performance metrics
 

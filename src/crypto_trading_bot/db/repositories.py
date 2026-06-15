@@ -22,6 +22,7 @@ from crypto_trading_bot.db.models import (
     ClosedTrade,
     ConfigSnapshot,
     Fill,
+    GateAReport,
     Order,
     PerformanceSnapshot,
     Position,
@@ -201,6 +202,31 @@ class AuditEventRepository(BaseRepository[AuditEvent]):
 
     def by_type(self, event_type: str, *, bot_instance_id: str | None = None) -> list[AuditEvent]:
         return self.list(bot_instance_id=bot_instance_id, event_type=event_type)
+
+
+class GateAReportRepository(BaseRepository[GateAReport]):
+    model = GateAReport
+
+    def latest_run_id(self, *, bot_instance_id: str) -> str | None:
+        """The ``run_id`` of the most recently created Gate A run for this instance."""
+        stmt = (
+            select(GateAReport.run_id)
+            .where(GateAReport.bot_instance_id == bot_instance_id)
+            .order_by(GateAReport.created_at.desc())
+            .limit(1)
+        )
+        return self.session.scalar(stmt)
+
+    def for_run(self, run_id: str, *, bot_instance_id: str) -> list[GateAReport]:
+        stmt = (
+            select(GateAReport)
+            .where(
+                GateAReport.bot_instance_id == bot_instance_id,
+                GateAReport.run_id == run_id,
+            )
+            .order_by(GateAReport.strategy_name.asc())
+        )
+        return list(self.session.scalars(stmt).all())
 
 
 class ConfigSnapshotRepository(BaseRepository[ConfigSnapshot]):

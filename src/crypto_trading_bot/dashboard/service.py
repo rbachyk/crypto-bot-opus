@@ -30,7 +30,11 @@ from crypto_trading_bot.db.models import (
     StrategyDecision,
     StrategySignal,
 )
-from crypto_trading_bot.db.repositories import AuditEventRepository, BotControlStateRepository
+from crypto_trading_bot.db.repositories import (
+    AuditEventRepository,
+    BotControlStateRepository,
+    GateAReportRepository,
+)
 from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.ml.registry import default_model_registry
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry_from_settings
@@ -71,6 +75,8 @@ class DashboardService:
         self.model_registry = default_model_registry()
         # Phase 17: per-symbol config registry for read-only multi-pair visibility.
         self.symbol_registry = build_symbol_registry_from_settings(settings)
+        # Gate A: read-only access to stored backtest→paper validation evidence.
+        self.gate_a = GateAReportRepository(session)
 
     # ------------------------------------------------------------- generic
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
@@ -348,6 +354,59 @@ class DashboardService:
         return {
             symbol: performance.summarize(trades, starting_equity=starting_equity)
             for symbol, trades in sorted(groups.items())
+        }
+
+    # ------------------------------------------------------- Gate A results
+    def gate_a_latest(self) -> dict[str, Any]:
+        """The latest stored Gate A run (per-strategy results + overall).
+
+        Read-only research **evidence** — a `passed` strategy is NOT thereby enabled for
+        paper/demo/live; promotion remains a manual `validation_status` change.
+        """
+        run_id = self.gate_a.latest_run_id(bot_instance_id=self.instance)
+        if run_id is None:
+            return {"run_id": None, "strategies": [], "overall": {"passed": 0, "total": 0}}
+        rows = self.gate_a.for_run(run_id, bot_instance_id=self.instance)
+        first = rows[0] if rows else None
+        strategies = [self._gate_a_row(r) for r in rows]
+        return {
+            "run_id": run_id,
+            "created_at": first.created_at.isoformat() if first else None,
+            "symbol": first.symbol if first else None,
+            "timeframe": first.timeframe if first else None,
+            "window": (
+                [
+                    first.window_start.isoformat() if first and first.window_start else None,
+                    first.window_end.isoformat() if first and first.window_end else None,
+                ]
+                if first
+                else [None, None]
+            ),
+            "overall": {"passed": sum(1 for r in rows if r.passed), "total": len(rows)},
+            "strategies": strategies,
+            "note": "research evidence only — a pass does NOT enable demo/live",
+        }
+
+    @staticmethod
+    def _gate_a_row(r: Any) -> dict[str, Any]:
+        report = r.report or {}
+        return {
+            "strategy_name": r.strategy_name,
+            "strategy_version": r.strategy_version,
+            "config_version": r.config_version,
+            "passed": r.passed,
+            "trade_count": r.trade_count,
+            "net_profit": decimal_str(r.net_profit),
+            "expectancy_r": decimal_str(r.expectancy_r),
+            "profit_factor": decimal_str(r.profit_factor),
+            "max_drawdown_pct": decimal_str(r.max_drawdown_pct),
+            "oos_trade_count": r.oos_trade_count,
+            "oos_net_profit": decimal_str(r.oos_net_profit),
+            "oos_expectancy_r": decimal_str(r.oos_expectancy_r),
+            "oos_profit_factor": decimal_str(r.oos_profit_factor),
+            "oos_max_drawdown_pct": decimal_str(r.oos_max_drawdown_pct),
+            "gate_a": report.get("gate_a"),
+            "breakdowns": report.get("breakdowns"),
         }
 
     def control_state(self) -> dict[str, Any]:

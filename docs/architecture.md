@@ -100,7 +100,14 @@ scripts/
   run_shadow.py          # run the SHADOW loop (theoretical intents + decisions)
   run_dashboard.py       # serve the dashboard/API on 127.0.0.1:<DASHBOARD_PORT>
   train_ml_filter.py     # OFFLINE: build → split → train → evaluate the ML filter
+  run_gate_a.py          # OFFLINE: backtest+OOS every strategy, evaluate+store Gate A
 ```
+
+The backtester also ships `backtest/gate_a.py` — a pure, deterministic Gate A evaluator
+(sufficient OOS trades + positive OOS net/expectancy-R + profit factor + drawdown limit).
+`scripts/run_gate_a.py` runs it for every strategy over a historical window and persists
+`gate_a_reports` rows; the dashboard shows the latest run read-only at `GET /gate-a`. A
+stored pass is **evidence only** and never enables a strategy for paper/demo/live.
 
 ### Settings (`config/settings.py`)
 

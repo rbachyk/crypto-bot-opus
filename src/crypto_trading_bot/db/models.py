@@ -216,6 +216,40 @@ class ConfigSnapshot(RecordBase):
     config: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
 
 
+class GateAReport(RecordBase):
+    """A stored Gate A (backtest→paper) validation result for one strategy.
+
+    Written by the offline ``run_gate_a`` job and read (read-only) by the dashboard. It
+    is **research evidence**, never an authorization: a ``passed`` row does not enable a
+    strategy for paper/demo/live (promotion stays a manual ``validation_status`` change).
+    """
+
+    __tablename__ = "gate_a_reports"
+
+    run_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False)
+    window_start: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    window_end: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    strategy_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    strategy_version: Mapped[str | None] = mapped_column(String(32))
+    config_version: Mapped[str | None] = mapped_column(String(32))
+    # Full-window (in+out) summary.
+    trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    net_profit: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False, default=Decimal("0"))
+    expectancy_r: Mapped[Decimal | None] = mapped_column(DecimalType())
+    profit_factor: Mapped[Decimal | None] = mapped_column(DecimalType())
+    max_drawdown_pct: Mapped[Decimal | None] = mapped_column(DecimalType())
+    # Out-of-sample summary (the Gate A evidence).
+    oos_trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    oos_net_profit: Mapped[Decimal | None] = mapped_column(DecimalType())
+    oos_expectancy_r: Mapped[Decimal | None] = mapped_column(DecimalType())
+    oos_profit_factor: Mapped[Decimal | None] = mapped_column(DecimalType())
+    oos_max_drawdown_pct: Mapped[Decimal | None] = mapped_column(DecimalType())
+    passed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    report: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+
 class MarketKline(RecordBase):
     """A normalized OHLCV candle (Phase 3, public market data).
 

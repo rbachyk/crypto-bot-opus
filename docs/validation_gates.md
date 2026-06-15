@@ -36,6 +36,16 @@
   net/initial-risk, conservative intrabar handling (no target-first), strategy/config
   versioning, a **chronological** out-of-sample/walk-forward foundation, a
   parameter-sensitivity diagnostic, and per-side/strategy/session/**regime** breakdowns.
+- **Automated Gate A runner (`scripts/run_gate_a.py` + `backtest/gate_a.py`):** runs the
+  backtest + chronological out-of-sample split for **every** strategy over a historical
+  window (default ETHUSDT from 2020-01-01), evaluates a deterministic, conservative Gate A
+  (sufficient OOS trades, positive OOS net + expectancy-R, profit factor ≥ threshold,
+  drawdown within limit — **all** must pass), and **stores** one `gate_a_reports` row per
+  strategy. The dashboard surfaces the latest run read-only (`GET /gate-a`). **A stored
+  `passed` row is evidence, not authorization:** it never enables a strategy for
+  paper/demo/live; promotion remains a manual `validation_status` change after human
+  review. On real ETHUSDT data the unvalidated candidates are unlikely to pass — and "no
+  promotion" is the correct, safe outcome.
 - **Strategy candidates (Phases 12–13, 15):** `VolatilityExpansionBreakoutStrategy`,
   `RegimeTrendContinuationStrategy`, and the `RangeMeanReversionVWAPStrategy` challenger
   are the strategies in this gate pipeline. All are **disabled for demo/live by default**

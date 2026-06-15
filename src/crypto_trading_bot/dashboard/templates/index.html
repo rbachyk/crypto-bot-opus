@@ -67,6 +67,13 @@
       </div>
     </section>
     <section class="panel full">
+      <h2>Gate A — backtest validation <span class="note">(evidence only — does NOT enable demo/live)</span></h2>
+      <div id="gatea-meta" class="muted"></div>
+      <table id="gatea"><thead><tr>
+        <th>strategy</th><th>passed</th><th>oos_trades</th><th>oos_net</th>
+        <th>oos_PF</th><th>oos_exp_R</th><th>oos_maxDD%</th><th>failed checks</th></tr></thead><tbody></tbody></table>
+    </section>
+    <section class="panel full">
       <h2>Recent trades</h2>
       <table id="trades"><thead><tr>
         <th>closed_at</th><th>symbol</th><th>side</th><th>mode</th><th>qty</th>
@@ -111,6 +118,18 @@
         spark($('equity'), eq.points.map(x=>parseFloat(x.equity)), false);
         const dd = await get('/performance/drawdown');
         spark($('drawdown'), dd.points.map(x=>parseFloat(x.drawdown)), true);
+        const ga = await get('/gate-a');
+        $('gatea-meta').textContent = ga.run_id
+          ? `run ${ga.run_id} · ${ga.symbol||''} ${ga.timeframe||''} · passed ${ga.overall.passed}/${ga.overall.total} · ${ga.note}`
+          : 'no Gate A run yet — run scripts/run_gate_a.py to populate this';
+        const gb=$('gatea').querySelector('tbody'); gb.innerHTML='';
+        for(const r of (ga.strategies||[])){ const tr=document.createElement('tr');
+          const badge = r.passed ? '<span class="pos">PASS</span>' : '<span class="neg">FAIL</span>';
+          const failed = ((r.gate_a&&r.gate_a.failed_reasons)||[]).join(', ');
+          tr.innerHTML = `<td>${r.strategy_name}</td><td>${badge}</td><td>${r.oos_trade_count}</td>`+
+            `<td>${r.oos_net_profit}</td><td>${r.oos_profit_factor}</td><td>${r.oos_expectancy_r}</td>`+
+            `<td>${r.oos_max_drawdown_pct}</td><td class="muted">${failed}</td>`;
+          gb.append(tr); }
         const t = await get('/trades?limit=25');
         const tb=$('trades').querySelector('tbody'); tb.innerHTML='';
         for(const x of t){ const tr=document.createElement('tr');

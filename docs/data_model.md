@@ -61,6 +61,7 @@ instance tag (enforced by a schema-level test).
 | `audit_events` | operational audit log (+ JSON context) | — |
 | `config_snapshots` | point-in-time **safe** config (JSON) | — |
 | `market_klines` | **Phase 3** public OHLCV klines (+ JSON `source`) | `open`, `high`, `low`, `close`, `volume`, `turnover` |
+| `gate_a_reports` | stored Gate A backtest evidence per strategy (+ JSON `report`) | `net_profit`, `expectancy_r`, `profit_factor`, `max_drawdown_pct`, `oos_*` |
 
 `reject_reason` on `risk_decisions` stores a `domain.enums.RejectReason` value.
 Enum-like fields (`side`, `status`, `trading_mode`, …) are stored as their string
@@ -136,9 +137,10 @@ scoped by `bot_instance_id`) plus per-table repositories with a few helpers
 
 - `migrations/versions/0001_initial.py` creates the full schema using
   `DecimalType` / `json_type()` so DDL is dialect-correct on both backends.
-- `0002_market_klines`, `0003_bot_control_state`, and `0004_regime_columns`
-  (nullable indexed `regime` on signals/decisions/closed trades) extend it; each
-  has a tested `downgrade()`.
+- `0002_market_klines`, `0003_bot_control_state`, `0004_regime_columns`
+  (nullable indexed `regime` on signals/decisions/closed trades), and
+  `0005_gate_a_reports` (the `gate_a_reports` table) extend it; each has a tested
+  `downgrade()`.
 - `alembic check` reports **no drift** between the migrations and the ORM models.
 - The DB URL is supplied at runtime from `Settings` (`DATABASE_URL`) or, in tests,
   via `Config.set_main_option("sqlalchemy.url", …)`; it is never committed to

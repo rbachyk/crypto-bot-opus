@@ -244,7 +244,15 @@ uv run python scripts/run_backtest.py --source fixture --fixture-file candles.js
     --strategy trend_continuation
 uv run python scripts/run_backtest.py --source fixture --fixture-file candles.json \
     --strategy mean_reversion
+
+# Gate A for ALL strategies over real history (downloads from 2020, stores results,
+# shows them on the dashboard at GET /gate-a). Evidence only — never enables demo/live.
+uv run python scripts/run_gate_a.py --symbol ETHUSDT --timeframe 1h --start 2020-01-01T00:00:00Z
 ```
+
+> Gate A is **research evidence, not authorization**: a `passed` strategy is **not**
+> thereby enabled for paper/demo/live — promotion stays a manual `validation_status`
+> change after human review. On real data the unvalidated candidates are unlikely to pass.
 
 Output includes a trade log (with `strategy_version`/`config_version`), metrics
 (net profit, fees/spread/slippage/**funding**, expectancy + expectancy in R, profit
@@ -317,8 +325,9 @@ equity/drawdown curves, and a **by-regime** breakdown), a read-only **`/regime`*
 classification of the latest klines, **`/strategies`** + **`/router`** (registry
 metadata and the current strategy-selection decision), **`/models`** (ML model registry;
 none demo/live-approved), **`/symbols`** + **`/portfolio`** (per-symbol config + portfolio
-snapshot; only ETHUSDT enabled), audit, and **authenticated** pause / emergency-stop /
-flatten controls. It places **no exchange orders**, uses **no Bybit private API**, and
+snapshot; only ETHUSDT enabled), **`/gate-a`** (latest stored backtest-validation
+results — evidence only), audit, and **authenticated** pause / emergency-stop / flatten
+controls. It places **no exchange orders**, uses **no Bybit private API**, and
 never exposes secrets.
 
 ```bash
