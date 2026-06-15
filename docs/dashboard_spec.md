@@ -45,6 +45,9 @@ both the JSON API and a minimal HTML dashboard at `/`.
 | `GET /strategies` | ✅ | strategy registry metadata (Phase 14) |
 | `GET /router` | ✅ | current router decision (selection only; risk stays final authority) |
 | `GET /models` | ✅ | ML model registry metadata (Phase 16; none demo/live-approved) |
+| `GET /symbols` | ✅ | per-symbol config + status (Phase 17; only ETHUSDT enabled) |
+| `GET /portfolio` | ✅ | portfolio snapshot (counts, enabled symbols, emergency/pause) |
+| `GET /performance/by-symbol` | ✅ | closed-trade metrics grouped by symbol |
 | `GET /logs/recent` `GET /audit` | ✅ | audit log (`?event_type=`) |
 | `POST /bot/pause` `…/resume` | ✅ | toggle new-entries-paused |
 | `POST /bot/emergency-stop` `…/clear-emergency-stop` | ✅ | toggle emergency stop |
@@ -86,6 +89,14 @@ risk engine stays the final authority. Enable/disable and promotion controls are
 training/validation/test periods, `metrics`, and `allowed_trading_modes`. Read-only and
 authenticated. **No training or promotion controls are exposed** (training is offline via
 `scripts/train_ml_filter.py`), and no model is approved for demo/live.
+
+`GET /symbols` / `GET /portfolio` / `GET /performance/by-symbol` (Phase 17) expose
+multi-pair state read-only and authenticated: per-symbol config + status (enabled,
+allowed modes, caps, pause/kill, open positions, realized P&L), a portfolio snapshot
+(enabled symbols, total open positions, emergency/pause flags, total open risk), and
+per-symbol performance. **Only ETHUSDT is enabled by default.** Symbol pause/enable/disable
+and kill-switch **control** routes are **planned** (they will be authenticated + audited);
+they are not exposed in this phase. No mainnet-activation controls are exposed.
 
 ## Performance metrics
 

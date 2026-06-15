@@ -87,6 +87,10 @@ src/crypto_trading_bot/
     evaluation.py        # per-split metrics + test breakdowns (classification + economics)
     registry.py          # ModelStatus/ModelEntry/ModelRegistry (none demo/live by default)
     filter.py            # MLTradeQualityFilter — approve/reject only, safe fallback
+  portfolio/             # multi-pair foundation (Phase 17)
+    symbol_config.py     # SymbolConfig/SymbolRegistry (only ETHUSDT enabled by default)
+    agent.py             # PairAgent — one agent per symbol, proposals only (no execution)
+    risk_manager.py      # PortfolioRiskManager — centralized FINAL authority + caps
   db/                    # persistence (Phase 2) incl. market_klines, bot_control_state
 scripts/
   download_history.py    # fetch + store public klines (needs DATABASE_URL)
@@ -264,6 +268,23 @@ realized, ambiguity-safe labels), split chronologically 60/20/20, trained, and e
 status `candidate` permits **backtest only**, and **no model is approved for demo/live**.
 Read-only `GET /models` exposes registry metadata; ML-decision persistence and runner
 wiring are **planned**. See `docs/learning_pipeline.md`.
+
+### Multi-pair architecture (`portfolio/`) — Phase 17
+
+The foundation for safely supporting multiple symbols later. The flow is `market data per
+symbol → PairAgent (regime → router → strategy candidate → optional ML) → centralized
+PortfolioRiskManager → execution`. A **`PairAgent`** owns one symbol's state and produces
+**candidate proposals only** — it has no broker/exchange path and cannot execute. The
+**`PortfolioRiskManager`** is the **final authority**: it wraps the deterministic per-trade
+risk engine (still the sizing authority) and adds the outer portfolio gates — emergency
+stop / global pause, per-symbol disabled/kill/pause/mode, per-symbol & total position caps,
+and per-symbol / total / correlated risk-at-stop caps — so it can veto an engine-approved
+trade and never approves an engine-rejected one. `SymbolConfig`/`SymbolRegistry` carry
+per-symbol policy; **only ETHUSDT is enabled by default**, additional symbols are disabled,
+and no symbol allows `live_mainnet`. Read-only `GET /symbols`, `GET /portfolio`, and
+`GET /performance/by-symbol` expose multi-pair state. Live multi-pair loop wiring,
+persisted portfolio open-risk, and authenticated symbol controls are **planned**. See
+`docs/safety.md`.
 
 ### Paper & shadow trading (`execution/`, `risk/`) — Phases 5–6
 

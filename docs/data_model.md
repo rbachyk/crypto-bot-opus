@@ -38,6 +38,13 @@ Every table inherits three columns from `RecordBase`
 `bot_instance_id` is `NOT NULL`, so a record can never be written without an
 instance tag (enforced by a schema-level test).
 
+> **Multi-pair (Phase 17).** Operational records (`orders`, `fills`, `positions`,
+> `closed_trades`, `strategy_signals`, `strategy_decisions`, `risk_decisions`,
+> `market_klines`) already carry both **`symbol`** and **`bot_instance_id`**, so multi-pair
+> needs **no schema change** — the new `portfolio/` layer (per-symbol config + centralized
+> portfolio risk) is a domain/config layer over these symbol-tagged records. Persisting
+> per-symbol portfolio *open-risk* and router/portfolio decisions is **(planned)**.
+
 ## Tables
 
 | Table | Purpose | Key Decimal columns |

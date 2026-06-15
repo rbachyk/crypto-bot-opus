@@ -160,6 +160,20 @@ def create_app(settings: Settings | None = None, *, database: Database | None = 
         # Read-only ML model registry (no training/promotion controls; none demo/live).
         return svc.list_models()
 
+    @app.get("/symbols", dependencies=[Depends(require_auth)])
+    def symbols(svc: DashboardService = Depends(get_service)) -> list[dict[str, Any]]:
+        # Read-only per-symbol config + status (Phase 17; only ETHUSDT enabled by default).
+        return svc.list_symbols()
+
+    @app.get("/portfolio", dependencies=[Depends(require_auth)])
+    def portfolio(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        # Read-only portfolio-level snapshot (centralized risk remains final authority).
+        return svc.portfolio_state()
+
+    @app.get("/performance/by-symbol", dependencies=[Depends(require_auth)])
+    def performance_by_symbol(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.performance_by_symbol(starting_equity=starting_equity)
+
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(
         limit: int = Query(50, ge=1, le=500), svc: DashboardService = Depends(get_service)

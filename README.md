@@ -11,7 +11,7 @@ An autonomous, risk-controlled crypto **futures** trading platform for Bybit.
 The product name is `crypto-trading-bot` and the Python package is
 `crypto_trading_bot` (the package is **not** renamed to include "opus").
 
-## Status — Phases 0–16 implemented
+## Status — Phases 0–17 implemented
 
 Implemented so far:
 
@@ -85,10 +85,17 @@ Implemented so far:
   baseline + logistic-regression models, an evaluation report, and a model registry where
   **no model is demo/live-approved**. Read-only `GET /models`; offline research via
   `scripts/train_ml_filter.py` (Phase 16).
+- **Multi-pair architecture foundation:** one **pair agent per symbol** (candidates only —
+  no execution) under a **centralized portfolio risk manager** that wraps the deterministic
+  risk engine and adds portfolio caps (per-symbol + total risk-at-stop, per-symbol + total
+  positions, correlated `crypto_major` exposure) and scoped controls (global pause /
+  emergency stop block all; symbol pause/kill blocks one). **Only ETHUSDT is enabled by
+  default**; additional symbols are disabled; no symbol allows mainnet. Read-only
+  `GET /symbols` / `GET /portfolio` / `GET /performance/by-symbol` (Phase 17).
 
 **Not yet implemented** (planned — do not assume these exist):
-multi-pair architecture (Phase 17), mainnet preparation (Phases 18–19), production
-hardening (Phase 20), and live mainnet trading. See
+mainnet preparation (Phase 18), minimal mainnet (Phase 19), production hardening
+(Phase 20), and live mainnet trading. See
 [`docs/implementation_plan.md`](docs/implementation_plan.md) for the phase roadmap.
 
 > Phase 3 is **public data only** and Phase 4 is **backtest only** — no private
@@ -309,9 +316,10 @@ history with filters, performance analytics (profit factor, expectancy, RR,
 equity/drawdown curves, and a **by-regime** breakdown), a read-only **`/regime`**
 classification of the latest klines, **`/strategies`** + **`/router`** (registry
 metadata and the current strategy-selection decision), **`/models`** (ML model registry;
-none demo/live-approved), audit, and **authenticated** pause / emergency-stop / flatten
-controls. It places **no exchange orders**, uses **no Bybit private API**, and never
-exposes secrets.
+none demo/live-approved), **`/symbols`** + **`/portfolio`** (per-symbol config + portfolio
+snapshot; only ETHUSDT enabled), audit, and **authenticated** pause / emergency-stop /
+flatten controls. It places **no exchange orders**, uses **no Bybit private API**, and
+never exposes secrets.
 
 ```bash
 # Requires DATABASE_URL + migrated schema. Binds to 127.0.0.1 only.
@@ -338,6 +346,7 @@ src/crypto_trading_bot/
   data/          # market-data storage, quality checks, replay, downloader
   strategies/    # Strategy interface, baseline + 3 candidates, registry + router
   ml/            # OFFLINE controlled ML trade-quality filter (approve/reject only)
+  portfolio/     # multi-pair: per-symbol config, pair agents, centralized portfolio risk
   backtest/      # candle-based engine, conservative costs, candle sources
   analytics/     # deterministic performance metrics, equity/drawdown curves, breakdowns
   features/      # rule-based market regime detector (classifies/explains only)

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -113,19 +113,20 @@ class LabeledCandidate:
         }
 
 
-def candidate_features(candidate: LabeledCandidate) -> dict[str, float]:
-    """Canonical numeric features for a candidate (only decision-time inputs)."""
-    snap = candidate.features or {}
+def features_from_inputs(
+    *, side: str, planned_rr: float, regime: str | None, snapshot: Mapping[str, float | None]
+) -> dict[str, float]:
+    """Canonical numeric features from decision-time inputs (shared by builder + agent)."""
+    snap = snapshot or {}
 
     def g(key: str) -> float:
         v = snap.get(key)
         return float(v) if isinstance(v, (int, float)) else 0.0
 
     pullback = g("pullback_depth_atr_long") or g("pullback_depth_atr_short")
-    regime = candidate.regime
     return {
-        "side_long": 1.0 if candidate.side == "long" else 0.0,
-        "planned_rr": float(candidate.planned_rr),
+        "side_long": 1.0 if side == "long" else 0.0,
+        "planned_rr": float(planned_rr),
         "atr": g("atr"),
         "realized_vol": g("realized_vol"),
         "trend_strength": g("trend_strength"),
@@ -143,6 +144,16 @@ def candidate_features(candidate: LabeledCandidate) -> dict[str, float]:
         "regime_range": 1.0 if regime == "range" else 0.0,
         "regime_volatility_expansion": 1.0 if regime == "volatility_expansion" else 0.0,
     }
+
+
+def candidate_features(candidate: LabeledCandidate) -> dict[str, float]:
+    """Canonical numeric features for a candidate (only decision-time inputs)."""
+    return features_from_inputs(
+        side=candidate.side,
+        planned_rr=float(candidate.planned_rr),
+        regime=candidate.regime,
+        snapshot=candidate.features or {},
+    )
 
 
 def to_vector(features: dict[str, float]) -> list[float]:

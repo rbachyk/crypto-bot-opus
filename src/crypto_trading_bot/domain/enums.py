@@ -173,4 +173,13 @@ class RejectReason(StrEnum):
     long_disabled = "long_disabled"
     short_disabled = "short_disabled"
     mainnet_safety_check_failed = "mainnet_safety_check_failed"
+    # --- Phase 17: centralized portfolio risk (multi-pair) ----------------
+    global_pause = "global_pause"
+    symbol_paused = "symbol_paused"
+    symbol_kill_switch = "symbol_kill_switch"
+    symbol_mode_not_allowed = "symbol_mode_not_allowed"
+    portfolio_risk_exceeded = "portfolio_risk_exceeded"
+    symbol_risk_exceeded = "symbol_risk_exceeded"
+    max_symbol_positions = "max_symbol_positions"
+    correlated_exposure_exceeded = "correlated_exposure_exceeded"
     unknown_state = "unknown_state"

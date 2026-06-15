@@ -16,6 +16,7 @@ from crypto_trading_bot.ml.dataset import (
     build_candidates,
     candidate_features,
     dataset_hash,
+    features_from_inputs,
     to_vector,
 )
 from crypto_trading_bot.ml.evaluation import (
@@ -64,6 +65,7 @@ __all__ = [
     "default_model_registry",
     "evaluate_model",
     "evaluate_split",
+    "features_from_inputs",
     "modes_for_model_status",
     "to_vector",
 ]

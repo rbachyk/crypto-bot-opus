@@ -36,7 +36,8 @@ Trade count is never a target. Prefer **no trade** over violating risk.
 | 14 | Strategy registry + inspectable regime/mode/validation-gated router | ✅ Done |
 | 15 | RangeMeanReversionVWAPStrategy v1 (disabled-by-default range-only challenger) | ✅ Done |
 | 16 | Controlled ML trade-quality filter (offline; no model demo/live-approved) | ✅ Done |
-| 17+ | Multi-pair architecture, mainnet prep, production hardening | ⬜ Planned |
+| 17 | Multi-pair architecture foundation (per-pair agents + centralized portfolio risk) | ✅ Done |
+| 18+ | Mainnet preparation, minimal mainnet, production hardening | ⬜ Planned |
 
 ## What Phase 0 delivered
 
@@ -530,10 +531,48 @@ for demo/live**.
 > artifacts, not edge. Wiring the filter into the runner, persisted ML decisions, and
 > richer models are **(planned)**.
 
+## What Phase 17 delivered
+
+The **multi-pair architecture foundation** (`portfolio/` package): one **pair agent per
+symbol** producing candidates, under a **centralized portfolio risk manager** that is the
+final authority on portfolio-level exposure. ETHUSDT remains the only enabled symbol; no
+multi-pair demo/live is enabled by default.
+
+- **Symbol config** (`portfolio/symbol_config.py`): `SymbolConfig` (enabled, allowed
+  trading modes, exchange metadata, per-symbol risk caps, max open positions, allowed
+  strategies, correlation group, pause/kill) + `SymbolRegistry`. `build_symbol_registry()`
+  enables **only the default symbol (ETHUSDT)**; additional symbols are registered
+  **disabled**, and **no symbol allows `live_mainnet`** by default.
+- **PairAgent** (`portfolio/agent.py`): owns symbol-specific state (regime detector +
+  symbol-aware router + latest regime/features) and turns market data into a **candidate
+  proposal only** — it has **no broker/exchange/execute** path (test-enforced), routes
+  candidates to portfolio risk, and optionally runs the Phase 16 ML filter (approve/reject
+  only). A disabled symbol's agent produces no candidate.
+- **PortfolioRiskManager** (`portfolio/risk_manager.py`): wraps the deterministic per-trade
+  `RiskEngine` (still the **sizing** authority) and adds the **outermost** portfolio gates:
+  emergency stop / global pause → symbol disabled / kill-switch / paused / mode-not-allowed
+  → per-symbol & total position caps → per-symbol risk-at-stop cap, total risk-at-stop cap,
+  and same-group same-direction **correlated-exposure** cap (`crypto_major`). It can veto an
+  engine-approved trade and never approves an engine-rejected one. New reason codes:
+  `global_pause`, `symbol_paused`, `symbol_kill_switch`, `symbol_mode_not_allowed`,
+  `portfolio_risk_exceeded`, `symbol_risk_exceeded`, `max_symbol_positions`,
+  `correlated_exposure_exceeded`.
+- **Dashboard:** read-only `GET /symbols` (per-symbol config + status), `GET /portfolio`
+  (counts + enabled symbols + emergency/pause), `GET /performance/by-symbol`.
+- **Persistence:** operational records already carry `symbol` + `bot_instance_id` (no
+  schema change); per-symbol performance groups by `symbol`.
+
+> **Phase 17 is the architecture foundation — not multi-pair trading.** ETHUSDT stays the
+> only enabled symbol; additional symbols are disabled; pair agents cannot execute;
+> centralized portfolio risk is the final authority and conservatively caps total
+> positions/risk (defaults: 1 position, tight risk + correlated caps). Wiring agents into a
+> live multi-pair loop, persisted portfolio open-risk, authenticated symbol pause/enable
+> controls, and live exchange metadata (tick/step/min-notional) are **(planned)**.
+
 ## Explicitly out of scope right now
 
-Multi-pair architecture (Phase 17), mainnet preparation/minimal mainnet (Phases 18–19),
-and production hardening (Phase 20), plus live mainnet. These are **(planned)**.
+Mainnet preparation / minimal mainnet (Phases 18–19) and production hardening (Phase 20),
+plus live mainnet. These are **(planned)**.
 
 ## Working protocol (per task)
 
@@ -544,8 +583,9 @@ decisions, tests, failures, limitations, acceptance, and the next task.
 
 ## Recommended next task
 
-**Phase 17 — Multi-pair architecture**: run multiple per-pair agents under a **centralized
-portfolio risk manager** with correlation/exposure limits, a per-symbol kill switch, and
-per-symbol performance — preserving one-agent-per-pair and routing every proposal through
-the portfolio risk engine as final authority. No new strategies, no ML promotion, no
-mainnet. (Then Phases 18–20: mainnet preparation, minimal mainnet, production hardening.)
+**Phase 18 — Mainnet preparation**: a mainnet adapter behind all hard gates, a mainnet
+runbook, dry-run verification, and smallest-size readiness — with **tests proving mainnet
+stays blocked by default**, all gates required, no accidental activation possible, only a
+validated champion strategy usable, a withdrawal-disabled API key documented, and hard
+loss limits. No live orders; mainnet remains disabled. (Then Phases 19–20: minimal mainnet
+and production hardening.)

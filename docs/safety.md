@@ -213,6 +213,34 @@ Docker Compose deployment **must not** weaken any gate.
   (Postgres `pg_isready`, dashboard `/health`) expose no secrets and don't require
   mainnet; the DB persists in the `pgdata` volume across restarts.
 
+## Multi-pair & centralized portfolio risk (Phase 17)
+
+The `portfolio/` layer lets the system grow beyond one symbol **without** increasing risk
+by default. It is conservative by construction:
+
+- **Default symbol policy:** only **ETHUSDT is enabled**; any additional symbol is
+  **disabled by default** (`SymbolConfig.enabled = False`) and must be explicitly enabled.
+  **No symbol allows `live_mainnet`** by default — mainnet stays behind its hard gates.
+- **Pair agents propose, never execute.** A `PairAgent` (one per symbol) emits *candidate*
+  proposals only; it has no broker/exchange/execute path and routes every candidate to the
+  centralized portfolio risk manager.
+- **Centralized portfolio risk is the final authority.** `PortfolioRiskManager` wraps the
+  deterministic per-trade risk engine (the sizing authority) and adds the outer gates, in
+  order: emergency stop / global pause → symbol disabled / kill-switch / paused /
+  mode-not-allowed → per-symbol & total position caps → **per-symbol risk-at-stop cap, total
+  risk-at-stop cap, and same-group same-direction correlated-exposure cap**. It can veto an
+  engine-approved trade and never approves an engine-rejected one. Conservative defaults: 1
+  total position, tight total/correlated risk caps.
+- **Scoped controls:** **emergency stop / global pause block all symbols**; a **symbol
+  pause/kill blocks only that symbol**. Correlated crypto exposure (`crypto_major`) is
+  capped so multiple same-direction positions can't silently multiply risk.
+- **Records stay symbol- and instance-tagged:** operational records carry `symbol` +
+  `bot_instance_id`; the Opus order prefix and foreign-prefix protection are unchanged.
+
+> **Not multi-pair trading yet.** This is the architecture foundation: live multi-pair
+> loop wiring, persisted portfolio open-risk, authenticated symbol pause/enable controls,
+> and live exchange metadata are **(planned)**.
+
 ## Instance isolation
 
 - `BOT_INSTANCE_ID` is required for `paper`, `shadow`, `bybit_demo`,

@@ -33,6 +33,7 @@ from crypto_trading_bot.db.models import (
 from crypto_trading_bot.db.repositories import AuditEventRepository, BotControlStateRepository
 from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.ml.registry import default_model_registry
+from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry_from_settings
 from crypto_trading_bot.serialization import decimal_str
 from crypto_trading_bot.strategies.baseline import MovingAverageTrendPullback
 from crypto_trading_bot.strategies.registry import build_default_registry
@@ -68,6 +69,8 @@ class DashboardService:
         self.router = StrategyRouter(self.registry, bot_instance_id=self.instance)
         # Phase 16: ML model registry for read-only model visibility (no training here).
         self.model_registry = default_model_registry()
+        # Phase 17: per-symbol config registry for read-only multi-pair visibility.
+        self.symbol_registry = build_symbol_registry_from_settings(settings)
 
     # ------------------------------------------------------------- generic
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
@@ -291,6 +294,61 @@ class DashboardService:
             trading_mode=self.settings.trading_mode,
         )
         return decision.to_dict()
+
+    # ----------------------------------------------------- multi-pair (P17)
+    def list_symbols(self) -> list[dict[str, Any]]:
+        """Per-symbol config + live status (open positions, realized P&L per symbol)."""
+        out: list[dict[str, Any]] = []
+        for cfg in self.symbol_registry.all():
+            open_positions = self.session.scalars(
+                select(Position).where(
+                    Position.bot_instance_id == self.instance,
+                    Position.symbol == cfg.symbol,
+                    Position.is_open.is_(True),
+                )
+            ).all()
+            realized = self._sum_decimal(
+                [t.net_pnl for t in self._closed_trades() if t.symbol == cfg.symbol]
+            )
+            meta = cfg.metadata()
+            meta["open_position_count"] = len(open_positions)
+            meta["realized_pnl"] = decimal_str(realized)
+            out.append(meta)
+        return out
+
+    def portfolio_state(self) -> dict[str, Any]:
+        """Read-only portfolio-level snapshot (counts + enabled symbols + caps)."""
+        open_positions = self.session.scalars(
+            select(Position).where(
+                Position.bot_instance_id == self.instance, Position.is_open.is_(True)
+            )
+        ).all()
+        control = self.control.get_or_create(bot_instance_id=self.instance)
+        emergency = bool(self.settings.emergency_stop_active or control.emergency_stop_active)
+        return {
+            "bot_instance_id": self.instance,
+            "trading_mode": self.settings.trading_mode.value,
+            "enabled_symbols": self.symbol_registry.enabled_symbols(),
+            "total_open_positions": len(open_positions),
+            "open_position_symbols": sorted({p.symbol for p in open_positions}),
+            "emergency_stop_active": emergency,
+            "new_entries_paused": bool(control.new_entries_paused),
+            # Portfolio risk-at-stop tracking is computed at decision time by the
+            # PortfolioRiskManager; persisting live open-risk is planned.
+            "total_open_risk": decimal_str(_ZERO),
+        }
+
+    def performance_by_symbol(self, *, starting_equity: Decimal) -> dict[str, Any]:
+        """Closed-trade performance grouped by symbol."""
+        from crypto_trading_bot.dashboard import performance
+
+        groups: dict[str, list[ClosedTrade]] = {}
+        for trade in self._closed_trades():
+            groups.setdefault(trade.symbol, []).append(trade)
+        return {
+            symbol: performance.summarize(trades, starting_equity=starting_equity)
+            for symbol, trades in sorted(groups.items())
+        }
 
     def control_state(self) -> dict[str, Any]:
         return serialize_row(self.control.get_or_create(bot_instance_id=self.instance))
