@@ -170,10 +170,10 @@ then run Alembic migrations. The URL is supplied to Alembic at runtime, so no
 credentials live in `alembic.ini`.
 
 ```bash
-# Example local Postgres for the Opus instance (use its OWN database — do not
-# share with the codex/claude instances)
-createdb crypto_trading_bot_opus
-export DATABASE_URL="postgresql+psycopg://USER:PASSWORD@localhost:5432/crypto_trading_bot_opus"
+# Example local Postgres for the Opus instance (its OWN database `crypto_bot_opus`
+# — do not share with the codex/claude instances)
+createdb crypto_bot_opus
+export DATABASE_URL="postgresql+psycopg://USER:PASSWORD@localhost:5432/crypto_bot_opus"
 
 # Apply migrations
 uv run alembic upgrade head

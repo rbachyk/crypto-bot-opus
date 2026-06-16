@@ -105,7 +105,7 @@ class Settings(BaseSettings):
 
     # --- Database (Phase 2) -------------------------------------------------
     # A full SQLAlchemy URL, e.g.
-    #   postgresql+psycopg://user:pass@localhost:5432/crypto_trading_bot_opus
+    #   postgresql+psycopg://user:pass@localhost:5432/crypto_bot_opus
     # Treated as a secret because it may embed a password; never persisted or
     # returned by safe_public_config().
     database_url: SecretStr | None = None
