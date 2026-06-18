@@ -49,12 +49,28 @@ both the JSON API and a minimal HTML dashboard at `/`.
 | `GET /portfolio` | ✅ | portfolio snapshot (counts, enabled symbols, emergency/pause) |
 | `GET /performance/by-symbol` | ✅ | closed-trade metrics grouped by symbol |
 | `GET /gate-a` | ✅ | latest stored Gate A backtest results (evidence only; never enables demo/live) |
+| `GET /carry` | ✅ | latest funding/basis carry research (evidence only) |
+| `GET /carry/runs` | ✅ | dashboard-triggered paper carry runs (status + performance) |
+| `POST /carry/run` | ✅ | **launch a paper carry backtest as a background job** |
+| `GET /strategies/families` | ✅ | available strategies grouped by family (trend/range/breakout) |
+| `GET /experiments` | ✅ | stored strategy experiments (multi-symbol combined backtests) for comparison |
+| `POST /experiments/run` | ✅ | **launch a multi-symbol combined backtest as a background job** |
 | `GET /logs/recent` `GET /audit` | ✅ | audit log (`?event_type=`) |
 | `POST /bot/pause` `…/resume` | ✅ | toggle new-entries-paused |
 | `POST /bot/emergency-stop` `…/clear-emergency-stop` | ✅ | toggle emergency stop |
 | `POST /bot/flatten` | ✅ | record a flatten request (Phase 8 executes) |
 
 All records are scoped to this instance's `bot_instance_id=opus`.
+
+## Background jobs (carry runs, strategy experiments)
+
+Heavy backtests must not run synchronously in a web request. `POST /carry/run` and
+`POST /experiments/run` therefore **store a `queued` row and execute the job off the request**
+via an injectable scheduler (a daemon thread in production; inline in tests) — the status moves
+`queued → running → completed/failed` and the dashboard polls the `GET` route. The data fetch is
+injectable so tests run deterministically with synthetic data (no network, no threads). See
+[`strategy_experiments.md`](strategy_experiments.md). Both are **research/comparison only** — a
+good result never enables a strategy for demo/live (promotion stays gate-controlled).
 
 ### `/trades` filters
 

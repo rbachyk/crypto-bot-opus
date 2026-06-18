@@ -1,0 +1,86 @@
+# Strategy Experiments — multi-symbol combined backtests & comparison
+
+> Status: **implemented (first slice)**. The canonical backtest base is now **multi-symbol,
+> combined across symbols**, and strategies/configs are compared by running them from the
+> dashboard as **background jobs** whose results are stored and shown read-only.
+
+## Why
+
+A strategy judged on a single symbol over one window tells you almost nothing — it overfits and
+ignores how the strategy behaves as part of a *book*. The new base runs the full
+**signal → portfolio risk → executor** path across a **basket** of symbols and **combines the
+closed trades across symbols** into one performance picture. Comparing strategies and configs on
+that base is how we separate "looks reasonable" from "has a measured edge."
+
+This mirrors the regime-detector lesson: do not *assume* a strategy works — **measure** it.
+
+## The canonical base — `backtest/multi_symbol.py`
+
+`run_multi_symbol_backtest(...)` drives a basket through:
+
+* **signal** — each symbol's `Strategy.evaluate(history)` proposes an entry;
+* **risk** — the centralized `PortfolioRiskManager` (Phase 17) approves/sizes, applying the
+  breakeven-aware open-risk budget (see `docs/open_risk_budget.md`);
+* **executor** — one `SimulatedBroker` per symbol fills (conservative, stop-first intrabar).
+
+It then **combines every closed trade across symbols, interleaved by exit time**, into one
+`PerformanceMetrics` (the same `analytics.metrics.compute_metrics` the whole project trusts) and
+a per-symbol breakdown. Output: `MultiSymbolBacktestResult` (combined + per-symbol + the run).
+Deterministic; paper only. This is "our true base from now on."
+
+The `PortfolioPaperRunner` (`execution/portfolio_runner.py`) emits a full `BacktestTrade` per
+close, so combined metrics are identical in shape to Gate A and the dashboard.
+
+## Strategy factory — `strategies/factory.py`
+
+`build_strategy(name, overrides)` instantiates any registered strategy with config overrides
+coerced to each parameter's declared type (Decimal / int / float / bool), so a config can arrive
+as strings from a form. `STRATEGY_FAMILIES` groups them:
+
+| family | strategies |
+| --- | --- |
+| trend | `ma_trend_pullback`, `regime_trend_continuation` |
+| breakout | `vol_expansion_breakout` |
+| range | `range_mean_reversion_vwap` |
+
+Unknown names / override keys are rejected loudly.
+
+## Experiment store + background execution
+
+* **Model** `StrategyExperiment` (`strategy_experiments`, migration `0008`) — one strategy +
+  config run across a basket; **combined** headline columns (`trade_count`, `net_profit`,
+  `profit_factor`, `expectancy_r`, `win_rate`, `max_drawdown_pct`) for comparison + the full
+  `result` JSON (combined + per-symbol). `StrategyExperimentRepository`.
+* **Executor** `dashboard/experiment_jobs.py::execute_strategy_experiment` — fetches klines for
+  the basket, builds the strategy via the factory, runs `run_multi_symbol_backtest`, stores the
+  combined metrics. The kline fetch is injectable (tests use synthetic data — no network).
+* **Scheduler** `ExperimentScheduler` — runs the job **off the request**: a daemon thread in
+  production, inline in tests. Status moves `queued → running → completed/failed`.
+
+The experiment portfolio caps are deliberately **loosened** (`_manager_for`: one position per
+symbol, risk budget effectively uncapped) so a result reflects the strategy's combined *signal
+quality*, not the risk budget. The per-trade risk engine still sizes each entry conservatively.
+Realistic risk-constrained sizing is a separate, later concern.
+
+## Dashboard (authenticated, background-triggered)
+
+| Method & path | Purpose |
+| --- | --- |
+| `GET /strategies/families` | strategies grouped by family (to pick one) |
+| `GET /experiments` | stored experiments + combined metrics (comparison table) |
+| `POST /experiments/run?strategy=&symbols=&timeframe=&start=` | launch a background experiment |
+
+The dashboard panel has a strategy dropdown + a symbols box + a **Run experiment** button; the
+table auto-refreshes and lets you compare strategies/families/configs side by side by combined
+net / PF / expectancy-R / win% / max-DD. Per the dashboard rule, the heavy backtest runs **off
+the request** and the page only reads stored results. **Research/comparison only — a good result
+does NOT enable a strategy for demo/live** (promotion stays gate-controlled).
+
+## Roadmap (next slices)
+
+1. **Config sweeps** — run a grid of configs for a strategy in one click; compare within a family.
+2. **Strategy combinations across families** — multiple strategies in the basket, the **regime
+   router** selecting which family applies per regime (the detected-regime → strategy → executor
+   path). The regime *onset* signal (see `docs/regime_detection.md`) is a candidate input.
+3. **Validation gates on the combined base** — walk-forward + OOS + cross-symbol on the combined
+   metrics, so promotion criteria use the multi-symbol number, not a single symbol.

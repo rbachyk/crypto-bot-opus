@@ -31,6 +31,7 @@ from crypto_trading_bot.db.models import (
     Position,
     RiskDecision,
     StrategyDecision,
+    StrategyExperiment,
     StrategySignal,
 )
 
@@ -288,6 +289,20 @@ class CarryRunRepository(BaseRepository[CarryRun]):
     def by_run_id(self, run_id: str, *, bot_instance_id: str) -> CarryRun | None:
         stmt = select(CarryRun).where(
             CarryRun.bot_instance_id == bot_instance_id, CarryRun.run_id == run_id
+        )
+        return self.session.scalar(stmt)
+
+
+class StrategyExperimentRepository(BaseRepository[StrategyExperiment]):
+    model = StrategyExperiment
+
+    def recent(self, *, bot_instance_id: str, limit: int = 100) -> list[StrategyExperiment]:
+        return self.list(bot_instance_id=bot_instance_id, limit=limit, newest_first=True)
+
+    def by_run_id(self, run_id: str, *, bot_instance_id: str) -> StrategyExperiment | None:
+        stmt = select(StrategyExperiment).where(
+            StrategyExperiment.bot_instance_id == bot_instance_id,
+            StrategyExperiment.run_id == run_id,
         )
         return self.session.scalar(stmt)
 

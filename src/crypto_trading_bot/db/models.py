@@ -337,6 +337,41 @@ class CarryRun(RecordBase):
     result: Mapped[dict | None] = mapped_column(JSON_TYPE)
 
 
+class StrategyExperiment(RecordBase):
+    """A dashboard-triggered strategy backtest on the **multi-symbol combined** base.
+
+    One experiment = one strategy (a family member) + a config, run across a basket of symbols;
+    the headline columns hold the **combined** (across-symbols) metrics so experiments are
+    directly comparable, and ``result`` carries the full combined + per-symbol breakdown.
+    Research evidence only — a good result does NOT enable the strategy for demo/live.
+    """
+
+    __tablename__ = "strategy_experiments"
+
+    run_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued", index=True)
+    strategy_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    family: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    config_version: Mapped[str | None] = mapped_column(String(32))
+    symbols: Mapped[dict | None] = mapped_column(JSON_TYPE)  # list of symbols (basket)
+    timeframe: Mapped[str] = mapped_column(String(8), nullable=False, default="1h")
+    window_start: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    window_end: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    starting_equity: Mapped[Decimal | None] = mapped_column(DecimalType())
+    # Combined (across-symbols) headline metrics — the comparison columns.
+    trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    net_profit: Mapped[Decimal | None] = mapped_column(DecimalType())
+    profit_factor: Mapped[Decimal | None] = mapped_column(DecimalType())
+    expectancy_r: Mapped[Decimal | None] = mapped_column(DecimalType())
+    win_rate: Mapped[Decimal | None] = mapped_column(DecimalType())
+    max_drawdown_pct: Mapped[Decimal | None] = mapped_column(DecimalType())
+    error: Mapped[str | None] = mapped_column(String(512))
+    config: Mapped[dict | None] = mapped_column(JSON_TYPE)
+    result: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+
 class MarketKline(RecordBase):
     """A normalized OHLCV candle (Phase 3, public market data).
 

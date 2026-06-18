@@ -16,10 +16,13 @@ from crypto_trading_bot.config.settings import Settings, get_settings
 from crypto_trading_bot.dashboard import performance
 from crypto_trading_bot.dashboard.auth import make_auth_dependency
 from crypto_trading_bot.dashboard.carry_jobs import CarryRunParams, CarryRunScheduler
+from crypto_trading_bot.dashboard.experiment_jobs import ExperimentScheduler, ExperimentSpec
 from crypto_trading_bot.dashboard.service import DashboardService
 from crypto_trading_bot.db.base import new_id
-from crypto_trading_bot.db.models import CarryRun
+from crypto_trading_bot.db.models import CarryRun, StrategyExperiment
 from crypto_trading_bot.db.session import Database
+from crypto_trading_bot.domain.market_data import Timeframe
+from crypto_trading_bot.strategies.factory import STRATEGY_FAMILIES, family_of, strategy_names
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -42,12 +45,14 @@ def create_app(
     *,
     database: Database | None = None,
     carry_run_scheduler: CarryRunScheduler | None = None,
+    experiment_scheduler: ExperimentScheduler | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     database = database or Database.from_settings(settings)
     require_auth = make_auth_dependency(settings)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     carry_scheduler = carry_run_scheduler or CarryRunScheduler()
+    exp_scheduler = experiment_scheduler or ExperimentScheduler()
 
     app = FastAPI(title="crypto-trading-bot (opus) dashboard", version="0.1.0")
     app.state.settings = settings
@@ -230,6 +235,56 @@ def create_app(
             )
         carry_scheduler.schedule(database=database, settings=settings, run_id=run_id, params=params)
         return {"run_id": run_id, "status": "queued", "symbol": params.symbol}
+
+    @app.get("/strategies/families", dependencies=[Depends(require_auth)])
+    def strategy_families() -> dict[str, Any]:
+        # Available strategies grouped by family (for picking an experiment to run).
+        return {
+            "strategies": [{"name": n, "family": STRATEGY_FAMILIES[n]} for n in strategy_names()]
+        }
+
+    @app.get("/experiments", dependencies=[Depends(require_auth)])
+    def experiments(
+        limit: int = Query(100, ge=1, le=500), svc: DashboardService = Depends(get_service)
+    ) -> dict[str, Any]:
+        # Read-only strategy experiments (multi-symbol combined backtests) for comparison.
+        return svc.list_experiments(limit=limit)
+
+    @app.post("/experiments/run", dependencies=[Depends(require_auth)])
+    def experiments_run(
+        strategy: str = Query(...),
+        symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
+        timeframe: str = Query("1h"),
+        start: str | None = Query(None),
+    ) -> dict[str, Any]:
+        # Authenticated control: run a strategy across a basket (multi-symbol combined backtest).
+        if strategy not in STRATEGY_FAMILIES:
+            raise HTTPException(status_code=400, detail=f"unknown strategy: {strategy}")
+        basket = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+        if not basket:
+            raise HTTPException(status_code=400, detail="no symbols given")
+        spec = ExperimentSpec(
+            strategy_name=strategy,
+            symbols=basket,
+            timeframe=Timeframe.from_string(timeframe),
+            start=_parse_dt(start),
+        )
+        run_id = new_id()
+        with database.session() as session:  # commit the queued row before the worker reads it
+            session.add(
+                StrategyExperiment(
+                    bot_instance_id=settings.bot_instance_id,
+                    run_id=run_id,
+                    status="queued",
+                    strategy_name=strategy,
+                    family=family_of(strategy),
+                    timeframe=spec.timeframe.value,
+                    symbols=basket,
+                    config={},
+                )
+            )
+        exp_scheduler.schedule(database=database, settings=settings, run_id=run_id, spec=spec)
+        return {"run_id": run_id, "status": "queued", "strategy": strategy, "symbols": basket}
 
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(

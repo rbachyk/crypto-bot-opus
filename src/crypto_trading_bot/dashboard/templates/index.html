@@ -82,6 +82,20 @@
         <th>settlements</th><th>years</th><th>window</th></tr></thead><tbody></tbody></table>
     </section>
     <section class="panel full">
+      <h2>Strategy experiments <span class="note">(multi-symbol combined backtests — compare to find an edge)</span></h2>
+      <div class="controls">
+        <select id="exp-strategy"></select>
+        <input id="exp-symbols" value="BTCUSDT,ETHUSDT,SOLUSDT" size="28" />
+        <button onclick="runExperiment()">Run experiment</button>
+        <span id="exp-status" class="muted"></span>
+      </div>
+      <div id="exp-meta" class="muted"></div>
+      <table id="experiments"><thead><tr>
+        <th>status</th><th>strategy</th><th>family</th><th>symbols</th>
+        <th>trades</th><th>net</th><th>PF</th><th>exp_R</th><th>win%</th><th>maxDD%</th>
+        <th>window</th></tr></thead><tbody></tbody></table>
+    </section>
+    <section class="panel full">
       <h2>Carry runs <span class="note">(paper backtests of the carry strategy — no real orders)</span></h2>
       <div class="controls">
         <button onclick="runCarry()">Run carry backtest (paper)</button>
@@ -122,6 +136,24 @@
         el.textContent='queued run '+(j.run_id||'').slice(0,8)+' (runs in background; refreshing…)';
       } catch(e){ el.textContent='failed to launch: '+e; }
       setTimeout(refresh, 1500);
+    }
+    let _expStrategiesLoaded=false;
+    async function loadStrategies(){
+      if(_expStrategiesLoaded) return; _expStrategiesLoaded=true;
+      try { const j=await get('/strategies/families'); const sel=$('exp-strategy'); sel.innerHTML='';
+        for(const s of j.strategies){ const o=document.createElement('option'); o.value=s.name;
+          o.textContent=`${s.name} (${s.family})`; sel.append(o); }
+      } catch(e){ _expStrategiesLoaded=false; }
+    }
+    async function runExperiment(){
+      const el=$('exp-status'); el.textContent='launching…';
+      const strat=$('exp-strategy').value; const syms=encodeURIComponent($('exp-symbols').value);
+      try { const r=await fetch(`/experiments/run?strategy=${strat}&symbols=${syms}`,{method:'POST'});
+        const j=await r.json();
+        el.textContent = r.ok ? 'queued '+(j.run_id||'').slice(0,8)+' (runs in background; refreshing…)'
+                              : 'error: '+(j.detail||r.status);
+      } catch(e){ el.textContent='failed to launch: '+e; }
+      setTimeout(refresh, 2000);
     }
     async function refresh(){
       try {
@@ -171,6 +203,22 @@
             `<td>${pct(r.net_annualized_stress)}</td><td>${roc}</td><td>${exc}</td><td>${r.n_settlements}</td>`+
             `<td>${r.years? parseFloat(r.years).toFixed(2):''}</td><td class="muted">${win}</td>`;
           cb.append(tr); }
+        loadStrategies();
+        const ex = await get('/experiments?limit=50');
+        $('exp-meta').textContent = ex.experiments.length ? ex.note
+          : 'no experiments yet — pick a strategy + symbols and click Run experiment';
+        const xb=$('experiments').querySelector('tbody'); xb.innerHTML='';
+        for(const r of ex.experiments){ const tr=document.createElement('tr');
+          const sc = r.status==='completed'?'pos':(r.status==='failed'?'neg':'muted');
+          const win = (r.window&&r.window[0]) ? `${r.window[0].slice(0,10)} → ${(r.window[1]||'').slice(0,10)}` : (r.error||'');
+          const ncls = (r.net_profit!==null&&parseFloat(r.net_profit)>=0)?'pos':'neg';
+          const syms = (r.symbols||[]).join(',');
+          tr.innerHTML = `<td class="${sc}">${r.status}</td><td>${r.strategy_name}</td><td>${r.family}</td>`+
+            `<td class="muted">${syms}</td><td>${r.trade_count}</td>`+
+            `<td class="${r.net_profit!==null?ncls:''}">${r.net_profit??'—'}</td><td>${r.profit_factor??'—'}</td>`+
+            `<td>${r.expectancy_r??'—'}</td><td>${r.win_rate??'—'}</td><td>${r.max_drawdown_pct??'—'}</td>`+
+            `<td class="muted">${win}</td>`;
+          xb.append(tr); }
         const runs = await get('/carry/runs?limit=25');
         const rb=$('carry-runs').querySelector('tbody'); rb.innerHTML='';
         for(const r of runs){ const tr=document.createElement('tr');

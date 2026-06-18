@@ -1,0 +1,195 @@
+"""Dashboard-triggered strategy experiments — multi-symbol combined backtests as background jobs.
+
+A `POST /experiments/run` control stores a ``strategy_experiments`` row (``queued``) and hands
+it to an :class:`ExperimentScheduler`, which runs it **off the request** (a daemon thread in
+prod; inline in tests). The job fetches klines for the whole **basket**, builds the chosen
+strategy (a family member) from `strategies.factory`, runs the canonical
+:func:`run_multi_symbol_backtest`, and stores the **combined** (across-symbols) metrics so
+experiments are directly comparable. ``GET /experiments`` reads them back; the status moves
+queued → running → completed/failed.
+
+Research/comparison only — a good result does NOT enable a strategy for demo/live. The kline
+fetch is injectable so tests run deterministically (no network, no threads).
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from crypto_trading_bot.backtest.multi_symbol import run_multi_symbol_backtest
+from crypto_trading_bot.config.settings import Settings
+from crypto_trading_bot.data.carry_fetch import fetch_all_klines
+from crypto_trading_bot.db.base import utcnow
+from crypto_trading_bot.db.repositories import StrategyExperimentRepository
+from crypto_trading_bot.db.session import Database
+from crypto_trading_bot.domain.enums import TradingMode
+from crypto_trading_bot.domain.market_data import Kline, Timeframe
+from crypto_trading_bot.exchange.bybit import BybitPublicMarketData
+from crypto_trading_bot.logging_config import get_logger
+from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
+from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
+from crypto_trading_bot.risk.config import RiskConfig
+from crypto_trading_bot.risk.engine import RiskEngine
+from crypto_trading_bot.strategies.factory import build_strategy
+
+_log = get_logger("dashboard.experiment_jobs")
+
+# (symbols, timeframe, start, end) -> {symbol: klines}
+ExperimentFetch = Callable[
+    [list[str], Timeframe, datetime, "datetime | None"], dict[str, list[Kline]]
+]
+
+
+@dataclass(frozen=True)
+class ExperimentSpec:
+    strategy_name: str
+    symbols: list[str]
+    config: Mapping[str, Any] = field(default_factory=dict)
+    timeframe: Timeframe = Timeframe.h1
+    start: datetime | None = None
+    end: datetime | None = None
+    starting_equity: Decimal = Decimal("100")
+
+
+def default_experiment_fetch(
+    symbols: list[str], timeframe: Timeframe, start: datetime, end: datetime | None
+) -> dict[str, list[Kline]]:
+    """Fetch real public klines for each symbol in the basket."""
+    end = end or datetime.now(UTC)
+    out: dict[str, list[Kline]] = {}
+    for symbol in symbols:
+        client = BybitPublicMarketData(category="linear", allowed_symbols={symbol})
+        try:
+            out[symbol] = fetch_all_klines(
+                client, symbol, timeframe, start=start, end=end, pace_seconds=0.2
+            )
+        finally:
+            client.close()
+    return out
+
+
+def _manager_for(symbols: list[str]) -> PortfolioRiskManager:
+    """A permissive backtest portfolio manager: one position per symbol, edge not risk-capped.
+
+    The portfolio caps are deliberately loosened for a *measurement* experiment so the result
+    reflects the strategy's combined signal quality, not the risk budget (which is a separate,
+    realistic-sizing concern). The per-trade risk engine still sizes each entry conservatively.
+    """
+    reg = build_symbol_registry(symbols=symbols)
+    for symbol in symbols:
+        existing = reg.get(symbol)
+        if existing is None:
+            continue
+        reg.upsert(
+            replace(
+                existing,
+                enabled=True,
+                allowed_trading_modes=frozenset({TradingMode.backtest}),
+            )
+        )
+    n = max(1, len(symbols))
+    return PortfolioRiskManager(
+        reg,
+        engine=RiskEngine(RiskConfig(max_open_positions=n + 1)),
+        config=PortfolioRiskConfig(
+            max_total_positions=n,
+            max_total_open_positions=n,
+            max_total_risk_pct=Decimal("999"),
+            max_correlated_risk_pct=Decimal("999"),
+        ),
+    )
+
+
+def execute_strategy_experiment(
+    database: Database,
+    settings: Settings,
+    *,
+    run_id: str,
+    spec: ExperimentSpec,
+    fetch: ExperimentFetch = default_experiment_fetch,
+) -> None:
+    """Run one multi-symbol combined backtest for ``spec`` and record the comparable result."""
+    instance = settings.bot_instance_id
+    with database.session() as session:
+        exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=instance)
+        if exp is not None:
+            exp.status = "running"
+            exp.started_at = utcnow()
+            session.commit()
+
+    try:
+        start = spec.start or datetime(2023, 1, 1, tzinfo=UTC)
+        candles_by_symbol = fetch(spec.symbols, spec.timeframe, start, spec.end)
+        candles_by_symbol = {s: c for s, c in candles_by_symbol.items() if len(c) > 1}
+        if not candles_by_symbol:
+            raise ValueError("no usable kline data for any requested symbol")
+        strategies = {
+            symbol: build_strategy(spec.strategy_name, spec.config) for symbol in candles_by_symbol
+        }
+        result = run_multi_symbol_backtest(
+            manager=_manager_for(list(candles_by_symbol)),
+            strategies=strategies,
+            candles_by_symbol=candles_by_symbol,
+            trading_mode=TradingMode.backtest,
+            starting_equity=spec.starting_equity,
+        )
+        config_version = next(iter(strategies.values())).config_hash()
+    except Exception as exc:
+        _log.error("experiment_failed", run_id=run_id, error=str(exc))
+        with database.session() as session:
+            exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=instance)
+            if exp is not None:
+                exp.status = "failed"
+                exp.error = str(exc)[:500]
+                exp.finished_at = utcnow()
+                session.commit()
+        return
+
+    m = result.combined
+    windows = [c[0].open_time for c in candles_by_symbol.values()] + [
+        c[-1].open_time for c in candles_by_symbol.values()
+    ]
+    with database.session() as session:
+        exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=instance)
+        if exp is not None:
+            exp.status = "completed"
+            exp.finished_at = utcnow()
+            exp.config_version = config_version
+            exp.window_start = min(windows)
+            exp.window_end = max(windows)
+            exp.trade_count = m.trade_count
+            exp.net_profit = m.net_profit
+            exp.profit_factor = m.profit_factor
+            exp.expectancy_r = m.expectancy_r
+            exp.win_rate = m.win_rate
+            exp.max_drawdown_pct = m.max_drawdown_pct
+            exp.result = result.to_dict()
+            session.commit()
+
+
+class ExperimentScheduler:
+    """Schedules experiments off the request: a daemon thread in prod, inline in tests."""
+
+    def __init__(
+        self, *, fetch: ExperimentFetch = default_experiment_fetch, inline: bool = False
+    ) -> None:
+        self.fetch = fetch
+        self.inline = inline
+
+    def schedule(
+        self, *, database: Database, settings: Settings, run_id: str, spec: ExperimentSpec
+    ) -> None:
+        def _work() -> None:
+            execute_strategy_experiment(
+                database, settings, run_id=run_id, spec=spec, fetch=self.fetch
+            )
+
+        if self.inline:
+            _work()
+        else:
+            threading.Thread(target=_work, name=f"experiment-{run_id}", daemon=True).start()

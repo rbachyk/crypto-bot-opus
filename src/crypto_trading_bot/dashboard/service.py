@@ -36,6 +36,7 @@ from crypto_trading_bot.db.repositories import (
     CarryReportRepository,
     CarryRunRepository,
     GateAReportRepository,
+    StrategyExperimentRepository,
 )
 from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.ml.registry import default_model_registry
@@ -83,6 +84,8 @@ class DashboardService:
         self.carry = CarryReportRepository(session)
         # Carry runs: dashboard-triggered paper carry backtests (status + performance).
         self.carry_runs = CarryRunRepository(session)
+        # Strategy experiments: dashboard-triggered multi-symbol combined backtests (compare).
+        self.experiments = StrategyExperimentRepository(session)
 
     # ------------------------------------------------------------- generic
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
@@ -478,6 +481,42 @@ class DashboardService:
             "realized_net_pnl": decimal_str(r.realized_net_pnl),
             "starting_equity": decimal_str(r.starting_equity),
             "ending_equity": decimal_str(r.ending_equity),
+            "error": r.error,
+        }
+
+    def list_experiments(self, *, limit: int = 100) -> dict[str, Any]:
+        """Strategy experiments (multi-symbol combined backtests) for side-by-side comparison."""
+        rows = [
+            self._experiment_row(r)
+            for r in self.experiments.recent(bot_instance_id=self.instance, limit=limit)
+        ]
+        return {
+            "experiments": rows,
+            "note": "research/comparison only — a good result does NOT enable demo/live",
+        }
+
+    @staticmethod
+    def _experiment_row(r: Any) -> dict[str, Any]:
+        return {
+            "run_id": r.run_id,
+            "status": r.status,
+            "strategy_name": r.strategy_name,
+            "family": r.family,
+            "config_version": r.config_version,
+            "config": r.config,
+            "symbols": r.symbols,
+            "timeframe": r.timeframe,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+            "window": [
+                r.window_start.isoformat() if r.window_start else None,
+                r.window_end.isoformat() if r.window_end else None,
+            ],
+            "trade_count": r.trade_count,
+            "net_profit": decimal_str(r.net_profit),
+            "profit_factor": decimal_str(r.profit_factor),
+            "expectancy_r": decimal_str(r.expectancy_r),
+            "win_rate": decimal_str(r.win_rate),
+            "max_drawdown_pct": decimal_str(r.max_drawdown_pct),
             "error": r.error,
         }
 
