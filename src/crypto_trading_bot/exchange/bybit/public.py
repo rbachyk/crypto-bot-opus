@@ -18,6 +18,7 @@ import httpx
 
 from crypto_trading_bot.domain.market_data import (
     Exchange,
+    FundingRate,
     Kline,
     MarketDataError,
     Timeframe,
@@ -31,6 +32,7 @@ DEFAULT_BASE_URL = "https://api.bybit.com"
 # Phase 3 scope: ETHUSDT on the USDT-perpetual (linear) market.
 DEFAULT_ALLOWED_SYMBOLS = frozenset({"ETHUSDT"})
 BYBIT_MAX_LIMIT = 1000
+BYBIT_FUNDING_MAX_LIMIT = 200  # /v5/market/funding/history caps at 200 rows/page
 
 
 def map_bybit_kline_row(
@@ -144,3 +146,56 @@ class BybitPublicMarketData(PublicMarketDataClient):
         # Bybit returns newest-first; normalize to deterministic ascending order.
         klines.sort(key=lambda k: k.open_time)
         return klines
+
+    def fetch_funding_history(
+        self,
+        symbol: str,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int = BYBIT_FUNDING_MAX_LIMIT,
+        interval_hours: int = 8,
+    ) -> list[FundingRate]:
+        """Public funding-rate history (``/v5/market/funding/history``). No API key.
+
+        Returns settlements oldest→newest (Bybit returns newest-first). One page caps at
+        200 rows; the caller paginates by narrowing ``end`` across calls.
+        """
+        sym = validate_symbol(symbol, allowed=self.allowed_symbols)
+        params: dict[str, Any] = {
+            "category": self.category,
+            "symbol": sym,
+            "limit": max(1, min(int(limit), BYBIT_FUNDING_MAX_LIMIT)),
+        }
+        if start is not None:
+            params["startTime"] = int(ensure_utc(start).timestamp() * 1000)
+        if end is not None:
+            params["endTime"] = int(ensure_utc(end).timestamp() * 1000)
+
+        try:
+            response = self._http.get(f"{self.base_url}/v5/market/funding/history", params=params)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise MarketDataError(f"Bybit request failed: {exc}") from exc
+
+        body = response.json()
+        ret_code = body.get("retCode")
+        if ret_code not in (0, None):
+            raise MarketDataError(
+                f"Bybit API error retCode={ret_code} retMsg={body.get('retMsg')!r}"
+            )
+
+        rows = (body.get("result") or {}).get("list") or []
+        rates = [
+            FundingRate(
+                exchange=self.exchange,
+                symbol=sym,
+                funding_time=utc_from_millis(int(row["fundingRateTimestamp"])),
+                rate=Decimal(str(row["fundingRate"])),
+                interval_hours=interval_hours,
+                source={"provider": "bybit", "category": self.category},
+            )
+            for row in rows
+        ]
+        rates.sort(key=lambda r: r.funding_time)
+        return rates

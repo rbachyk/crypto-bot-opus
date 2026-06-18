@@ -179,6 +179,11 @@ def create_app(settings: Settings | None = None, *, database: Database | None = 
         # Read-only latest Gate A results (research evidence; never enables demo/live).
         return svc.gate_a_latest()
 
+    @app.get("/carry", dependencies=[Depends(require_auth)])
+    def carry(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        # Read-only latest funding/basis carry research (evidence; never enables demo/live).
+        return svc.carry_latest()
+
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(
         limit: int = Query(50, ge=1, le=500), svc: DashboardService = Depends(get_service)

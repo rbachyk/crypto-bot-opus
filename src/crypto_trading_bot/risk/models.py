@@ -68,6 +68,24 @@ class TradeProposal:
 
 
 @dataclass(frozen=True)
+class CarryRiskProposal:
+    """A request to open a delta-neutral funding carry. The risk engine sizes the notional.
+
+    A carry has no price stop (the spot leg cancels direction), so it is **not** sized by
+    risk-at-stop. ``leg_side`` is the *perp* leg's side (short for a positive-funding carry);
+    ``reference_price`` is the perp price used to convert notional to units.
+    """
+
+    symbol: str
+    leg_side: PositionSide
+    reference_price: Decimal
+    strategy_name: str | None = None
+    # Optional desired perp notional as % of equity. None -> engine default.
+    requested_capital_pct: Decimal | None = None
+    leverage: Decimal | None = None
+
+
+@dataclass(frozen=True)
 class AccountState:
     """Current account financials feeding loss/drawdown/exposure checks."""
 

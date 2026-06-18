@@ -33,6 +33,7 @@ from crypto_trading_bot.db.models import (
 from crypto_trading_bot.db.repositories import (
     AuditEventRepository,
     BotControlStateRepository,
+    CarryReportRepository,
     GateAReportRepository,
 )
 from crypto_trading_bot.features.regime import RegimeDetector
@@ -77,6 +78,8 @@ class DashboardService:
         self.symbol_registry = build_symbol_registry_from_settings(settings)
         # Gate A: read-only access to stored backtest→paper validation evidence.
         self.gate_a = GateAReportRepository(session)
+        # Carry research: read-only access to stored funding/basis carry evidence.
+        self.carry = CarryReportRepository(session)
 
     # ------------------------------------------------------------- generic
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
@@ -407,6 +410,43 @@ class DashboardService:
             "oos_max_drawdown_pct": decimal_str(r.oos_max_drawdown_pct),
             "gate_a": report.get("gate_a"),
             "breakdowns": report.get("breakdowns"),
+        }
+
+    def carry_latest(self) -> dict[str, Any]:
+        """The latest stored funding- and basis-carry research results.
+
+        Read-only research **evidence** for the funding/basis carry direction — a positive
+        edge is NOT an authorization to trade; promotion stays a gate-controlled change.
+        """
+        funding = self.carry.latest(bot_instance_id=self.instance, report_type="funding")
+        basis = self.carry.latest(bot_instance_id=self.instance, report_type="basis")
+        return {
+            "funding": self._carry_row(funding),
+            "basis": self._carry_row(basis),
+            "note": "research evidence only — a positive carry edge does NOT enable demo/live",
+        }
+
+    @staticmethod
+    def _carry_row(r: Any) -> dict[str, Any] | None:
+        if r is None:
+            return None
+        return {
+            "run_id": r.run_id,
+            "report_type": r.report_type,
+            "symbol": r.symbol,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+            "window": [
+                r.window_start.isoformat() if r.window_start else None,
+                r.window_end.isoformat() if r.window_end else None,
+            ],
+            "n_settlements": r.n_settlements,
+            "interval_hours": r.interval_hours,
+            "years": decimal_str(r.years),
+            "net_annualized": decimal_str(r.net_annualized),
+            "net_annualized_stress": decimal_str(r.net_annualized_stress),
+            "edge_positive": r.edge_positive,
+            "edge_positive_stress": r.edge_positive_stress,
+            "report": r.report,
         }
 
     def control_state(self) -> dict[str, Any]:

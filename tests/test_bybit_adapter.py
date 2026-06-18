@@ -10,6 +10,7 @@ import pytest
 from crypto_trading_bot.domain.market_data import (
     InvalidSymbolError,
     InvalidTimeframeError,
+    MarketDataError,
     Timeframe,
 )
 from crypto_trading_bot.exchange.bybit import BybitPublicMarketData, map_bybit_kline_row
@@ -101,3 +102,51 @@ def test_invalid_timeframe_rejected_before_request() -> None:
     adapter = BybitPublicMarketData(http=_mock_client(handler))
     with pytest.raises(InvalidTimeframeError):
         adapter.fetch_klines("ETHUSDT", "2m")
+
+
+# Bybit funding history rows (newest-first): {fundingRate, fundingRateTimestamp}
+_SAMPLE_FUNDING = [
+    {"symbol": "ETHUSDT", "fundingRate": "0.0001", "fundingRateTimestamp": "1717228800000"},
+    {"symbol": "ETHUSDT", "fundingRate": "-0.00005", "fundingRateTimestamp": "1717200000000"},
+]
+
+
+def test_fetch_funding_history_maps_and_sorts_ascending() -> None:
+    captured: dict[str, httpx.Request] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(200, json={"retCode": 0, "result": {"list": _SAMPLE_FUNDING}})
+
+    adapter = BybitPublicMarketData(http=_mock_client(handler))
+    rates = adapter.fetch_funding_history("ETHUSDT")
+
+    assert len(rates) == 2
+    # Ascending by funding_time despite Bybit's newest-first ordering.
+    assert rates[0].funding_time < rates[1].funding_time
+    assert rates[0].rate == Decimal("-0.00005")
+    assert rates[1].rate == Decimal("0.0001")
+    assert all(r.interval_hours == 8 for r in rates)
+    assert all(r.symbol == "ETHUSDT" for r in rates)
+    # Public funding endpoint hit; no auth headers required.
+    req = captured["request"]
+    assert "/v5/market/funding/history" in str(req.url)
+    assert "authorization" not in {k.lower() for k in req.headers}
+
+
+def test_fetch_funding_history_error_payload_raises() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"retCode": 10001, "retMsg": "bad", "result": {}})
+
+    adapter = BybitPublicMarketData(http=_mock_client(handler))
+    with pytest.raises(MarketDataError):
+        adapter.fetch_funding_history("ETHUSDT")
+
+
+def test_fetch_funding_history_invalid_symbol_rejected_before_request() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover - must not run
+        raise AssertionError("HTTP must not be called for an invalid symbol")
+
+    adapter = BybitPublicMarketData(http=_mock_client(handler))
+    with pytest.raises(InvalidSymbolError):
+        adapter.fetch_funding_history("BTCUSDT")

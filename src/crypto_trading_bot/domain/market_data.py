@@ -174,3 +174,32 @@ class Kline:
     def natural_key(self) -> tuple[str, str, str, datetime]:
         """Deterministic identity used for de-duplication and upserts."""
         return (str(self.exchange), self.symbol, str(self.timeframe), self.open_time)
+
+
+@dataclass(frozen=True)
+class FundingRate:
+    """A perpetual-futures funding rate settlement for one symbol/exchange.
+
+    ``rate`` is the fraction paid at ``funding_time`` between longs and shorts: when
+    positive, longs pay shorts (so a delta-neutral **short perp** collects it); when
+    negative, shorts pay longs. ``interval_hours`` is the settlement interval (Bybit
+    USDT perps are 8h). Immutable and self-validating for deterministic replay.
+    """
+
+    exchange: Exchange
+    symbol: str
+    funding_time: datetime
+    rate: Decimal
+    interval_hours: int = 8
+    source: dict[str, Any] | None = field(default=None)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "funding_time", ensure_utc(self.funding_time))
+        if not isinstance(self.rate, Decimal):
+            raise TypeError(f"rate must be Decimal, got {type(self.rate).__name__}")
+        if self.interval_hours <= 0:
+            raise ValueError("interval_hours must be positive")
+
+    @property
+    def natural_key(self) -> tuple[str, str, datetime]:
+        return (str(self.exchange), self.symbol, self.funding_time)

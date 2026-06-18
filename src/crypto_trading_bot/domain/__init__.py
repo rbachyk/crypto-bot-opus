@@ -13,6 +13,7 @@ from crypto_trading_bot.domain.enums import (
 )
 from crypto_trading_bot.domain.market_data import (
     Exchange,
+    FundingRate,
     InvalidSymbolError,
     InvalidTimeframeError,
     Kline,
@@ -28,6 +29,7 @@ __all__ = [
     "Environment",
     "Exchange",
     "ExecState",
+    "FundingRate",
     "GateContext",
     "GateResult",
     "InvalidSymbolError",

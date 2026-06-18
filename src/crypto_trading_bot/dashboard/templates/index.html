@@ -74,6 +74,14 @@
         <th>oos_PF</th><th>oos_exp_R</th><th>oos_maxDD%</th><th>failed checks</th></tr></thead><tbody></tbody></table>
     </section>
     <section class="panel full">
+      <h2>Funding / basis carry <span class="note">(research evidence — does NOT enable demo/live)</span></h2>
+      <div id="carry-meta" class="muted"></div>
+      <table id="carry"><thead><tr>
+        <th>type</th><th>edge</th><th>net %/yr</th><th>stress %/yr</th>
+        <th>on capital %/yr</th><th>excess vs RF %/yr</th>
+        <th>settlements</th><th>years</th><th>window</th></tr></thead><tbody></tbody></table>
+    </section>
+    <section class="panel full">
       <h2>Recent trades</h2>
       <table id="trades"><thead><tr>
         <th>closed_at</th><th>symbol</th><th>side</th><th>mode</th><th>qty</th>
@@ -130,6 +138,21 @@
             `<td>${r.oos_net_profit}</td><td>${r.oos_profit_factor}</td><td>${r.oos_expectancy_r}</td>`+
             `<td>${r.oos_max_drawdown_pct}</td><td class="muted">${failed}</td>`;
           gb.append(tr); }
+        const cy = await get('/carry');
+        $('carry-meta').textContent = (cy.funding||cy.basis) ? cy.note
+          : 'no carry run yet — run scripts/run_funding_carry.py or scripts/run_basis_carry.py';
+        const cb=$('carry').querySelector('tbody'); cb.innerHTML='';
+        const pct = (v)=> v===null||v===undefined ? '—' : (parseFloat(v)*100).toFixed(2);
+        for(const r of [cy.funding, cy.basis]){ if(!r) continue; const tr=document.createElement('tr');
+          const edge = r.edge_positive ? '<span class="pos">YES</span>' : '<span class="neg">NO</span>';
+          const win = (r.window&&r.window[0]) ? `${r.window[0].slice(0,10)} → ${(r.window[1]||'').slice(0,10)}` : '';
+          const ai = (r.report&&r.report.all_in) || null;
+          const roc = ai ? pct(ai.return_on_capital) : '—';
+          const exc = ai ? `<span class="${parseFloat(ai.excess_over_risk_free)>=0?'pos':'neg'}">${pct(ai.excess_over_risk_free)}</span>` : '—';
+          tr.innerHTML = `<td>${r.report_type}</td><td>${edge}</td><td>${pct(r.net_annualized)}</td>`+
+            `<td>${pct(r.net_annualized_stress)}</td><td>${roc}</td><td>${exc}</td><td>${r.n_settlements}</td>`+
+            `<td>${r.years? parseFloat(r.years).toFixed(2):''}</td><td class="muted">${win}</td>`;
+          cb.append(tr); }
         const t = await get('/trades?limit=25');
         const tb=$('trades').querySelector('tbody'); tb.innerHTML='';
         for(const x of t){ const tr=document.createElement('tr');

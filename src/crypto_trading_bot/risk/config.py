@@ -51,6 +51,15 @@ class RiskConfig:
     # Disabled, documented placeholder. The engine never escalates risk.
     allow_compounding: bool = False
 
+    # --- funding/basis carry sizing (delta-neutral, no risk-at-stop) ------
+    # A carry is delta-neutral, so it is NOT sized by risk-at-stop. Instead the engine
+    # deploys a conservative fraction of equity as perp notional, and requires the tied-up
+    # capital (spot leg + perp margin buffer = notional * carry_capital_multiple) to fit
+    # within available balance. Defaults are conservative for a ~$100 account.
+    carry_capital_pct: Decimal = Decimal("25")  # perp notional as % of equity
+    max_carry_capital_pct: Decimal = Decimal("50")  # hard ceiling on requested carry notional
+    carry_capital_multiple: Decimal = Decimal("1.5")  # capital tied per unit notional
+
     def __post_init__(self) -> None:
         if self.risk_per_trade_pct <= 0:
             raise ValueError("risk_per_trade_pct must be positive")

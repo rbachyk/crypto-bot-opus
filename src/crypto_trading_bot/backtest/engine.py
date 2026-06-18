@@ -116,6 +116,13 @@ class BacktestEngine:
         trades: list[BacktestTrade] = []
         skipped = 0
 
+        # The strategy (and regime detector) only ever read their trailing window, so we
+        # pass exactly the last ``eval_window`` candles instead of the whole prefix. This
+        # makes the loop O(n * window) instead of O(n^2) — identical signals, far faster.
+        eval_window = self.strategy.warmup
+        if self.regime_detector is not None:
+            eval_window = max(eval_window, self.regime_detector.config.min_bars)
+
         for i, candle in enumerate(candles):
             # 1) Execute a pending entry at this bar's open (next-bar fill).
             if pending is not None and position is None:
@@ -139,14 +146,13 @@ class BacktestEngine:
 
             # 3) Flat: evaluate the strategy for a possible next-bar entry.
             if pending is None and (i + 1) >= self.strategy.warmup:
-                signal = self.strategy.evaluate(candles[: i + 1])
+                history = candles[max(0, i + 1 - eval_window) : i + 1]
+                signal = self.strategy.evaluate(history)
                 if signal.is_entry:
                     pending = signal
                     # Classify the regime at the decision bar (no lookahead).
                     if self.regime_detector is not None:
-                        pending_regime = self.regime_detector.classify(
-                            candles[: i + 1]
-                        ).regime.value
+                        pending_regime = self.regime_detector.classify(history).regime.value
 
         # Close any position still open at the end of the data, conservatively.
         if position is not None:

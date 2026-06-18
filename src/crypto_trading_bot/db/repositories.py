@@ -19,9 +19,11 @@ from crypto_trading_bot.db.models import (
     AccountSnapshot,
     AuditEvent,
     BotControlState,
+    CarryReport,
     ClosedTrade,
     ConfigSnapshot,
     Fill,
+    FundingRateRecord,
     GateAReport,
     Order,
     PerformanceSnapshot,
@@ -227,6 +229,67 @@ class GateAReportRepository(BaseRepository[GateAReport]):
             .order_by(GateAReport.strategy_name.asc())
         )
         return list(self.session.scalars(stmt).all())
+
+
+class FundingRateRepository(BaseRepository[FundingRateRecord]):
+    """Upsert/read public funding settlements by natural key (exchange, symbol, time)."""
+
+    model = FundingRateRecord
+
+    def upsert(
+        self,
+        *,
+        bot_instance_id: str,
+        exchange: str,
+        symbol: str,
+        funding_time: Any,
+        rate: Any,
+        interval_hours: int = 8,
+        source: dict[str, Any] | None = None,
+    ) -> tuple[FundingRateRecord, bool]:
+        """Insert the settlement or update the row with the same natural key.
+
+        Returns ``(row, created)`` where ``created`` is True on insert.
+        """
+        existing = self.session.scalar(
+            select(FundingRateRecord).where(
+                FundingRateRecord.exchange == exchange,
+                FundingRateRecord.symbol == symbol,
+                FundingRateRecord.funding_time == funding_time,
+            )
+        )
+        if existing is None:
+            row = FundingRateRecord(
+                bot_instance_id=bot_instance_id,
+                exchange=exchange,
+                symbol=symbol,
+                funding_time=funding_time,
+                rate=rate,
+                interval_hours=interval_hours,
+                source=source,
+            )
+            self.session.add(row)
+            self.session.flush()
+            return row, True
+        existing.rate = rate
+        existing.interval_hours = interval_hours
+        existing.source = source
+        self.session.flush()
+        return existing, False
+
+
+class CarryReportRepository(BaseRepository[CarryReport]):
+    model = CarryReport
+
+    def latest(
+        self, *, bot_instance_id: str, report_type: str | None = None
+    ) -> CarryReport | None:
+        """The most recently created carry report for this instance (optionally typed)."""
+        stmt = select(CarryReport).where(CarryReport.bot_instance_id == bot_instance_id)
+        if report_type is not None:
+            stmt = stmt.where(CarryReport.report_type == report_type)
+        stmt = stmt.order_by(CarryReport.created_at.desc()).limit(1)
+        return self.session.scalar(stmt)
 
 
 class ConfigSnapshotRepository(BaseRepository[ConfigSnapshot]):

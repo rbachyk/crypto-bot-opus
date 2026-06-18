@@ -250,6 +250,62 @@ class GateAReport(RecordBase):
     report: Mapped[dict | None] = mapped_column(JSON_TYPE)
 
 
+class FundingRateRecord(RecordBase):
+    """A perpetual-futures funding settlement (public reference data).
+
+    Mirrors :class:`MarketKline`: public, no order/decision; ``bot_instance_id`` records
+    provenance while the natural key ``(exchange, symbol, funding_time)`` is unique so the
+    carry research jobs can re-ingest idempotently via upsert.
+    """
+
+    __tablename__ = "funding_rates"
+
+    exchange: Mapped[str] = mapped_column(String(16), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    funding_time: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    rate: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    interval_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
+    source: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "exchange", "symbol", "funding_time", name="uq_funding_rates_natural_key"
+        ),
+        Index("ix_funding_rates_series", "exchange", "symbol", "funding_time"),
+    )
+
+
+class CarryReport(RecordBase):
+    """A stored funding/basis **carry** research result (slice 1/3 of the carry direction).
+
+    Written by the offline ``run_funding_carry`` / ``run_basis_carry`` jobs and read
+    read-only by the dashboard. Like :class:`GateAReport` it is **research evidence**, never
+    an authorization: a positive ``edge_positive`` row does not enable carry for
+    paper/demo/live (promotion stays a manual gate-controlled change). ``report_type`` is
+    ``"funding"`` (perp-leg only) or ``"basis"`` (two-leg delta-neutral). The full analyzer
+    output is preserved in ``report``; the columns are the headline figures for listing.
+    """
+
+    __tablename__ = "carry_reports"
+
+    run_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    report_type: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    window_start: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    window_end: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    n_settlements: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    interval_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
+    years: Mapped[Decimal | None] = mapped_column(DecimalType())
+    # Headline annualized net yield (slice1 static_net / slice3 total_net).
+    net_annualized: Mapped[Decimal | None] = mapped_column(DecimalType())
+    # Adverse-exit stress net yield (basis report only; null for funding-only).
+    net_annualized_stress: Mapped[Decimal | None] = mapped_column(DecimalType())
+    edge_positive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Whether the edge survives the stress case (basis report only).
+    edge_positive_stress: Mapped[bool | None] = mapped_column(Boolean)
+    report: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+
 class MarketKline(RecordBase):
     """A normalized OHLCV candle (Phase 3, public market data).
 
