@@ -268,9 +268,7 @@ class FundingRateRecord(RecordBase):
     source: Mapped[dict | None] = mapped_column(JSON_TYPE)
 
     __table_args__ = (
-        UniqueConstraint(
-            "exchange", "symbol", "funding_time", name="uq_funding_rates_natural_key"
-        ),
+        UniqueConstraint("exchange", "symbol", "funding_time", name="uq_funding_rates_natural_key"),
         Index("ix_funding_rates_series", "exchange", "symbol", "funding_time"),
     )
 
@@ -304,6 +302,39 @@ class CarryReport(RecordBase):
     # Whether the edge survives the stress case (basis report only).
     edge_positive_stress: Mapped[bool | None] = mapped_column(Boolean)
     report: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+
+class CarryRun(RecordBase):
+    """A dashboard-triggered carry **run** (a paper backtest of the carry strategy).
+
+    Distinct from :class:`CarryReport` (closed-form research): this is a strategy → risk →
+    paper-broker run over real funding/price history, launched from the dashboard as a
+    background job. ``status`` moves queued → running → completed/failed; the headline
+    performance columns + the full ``result`` JSON are read back by the dashboard. Paper
+    only — no real orders, nothing auto-enabled.
+    """
+
+    __tablename__ = "carry_runs"
+
+    run_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued", index=True)
+    mode: Mapped[str] = mapped_column(String(16), nullable=False, default="paper")
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    window_start: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    window_end: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    events: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    opened: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    unwound: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    funding_collected: Mapped[Decimal | None] = mapped_column(DecimalType())
+    fees_paid: Mapped[Decimal | None] = mapped_column(DecimalType())
+    realized_net_pnl: Mapped[Decimal | None] = mapped_column(DecimalType())
+    starting_equity: Mapped[Decimal | None] = mapped_column(DecimalType())
+    ending_equity: Mapped[Decimal | None] = mapped_column(DecimalType())
+    error: Mapped[str | None] = mapped_column(String(512))
+    params: Mapped[dict | None] = mapped_column(JSON_TYPE)
+    result: Mapped[dict | None] = mapped_column(JSON_TYPE)
 
 
 class MarketKline(RecordBase):

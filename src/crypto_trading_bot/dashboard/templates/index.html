@@ -82,6 +82,17 @@
         <th>settlements</th><th>years</th><th>window</th></tr></thead><tbody></tbody></table>
     </section>
     <section class="panel full">
+      <h2>Carry runs <span class="note">(paper backtests of the carry strategy — no real orders)</span></h2>
+      <div class="controls">
+        <button onclick="runCarry()">Run carry backtest (paper)</button>
+        <span id="carry-run-status" class="muted"></span>
+      </div>
+      <table id="carry-runs"><thead><tr>
+        <th>status</th><th>symbol</th><th>opened</th><th>unwound</th>
+        <th>funding</th><th>fees</th><th>realized net</th><th>equity</th>
+        <th>window</th><th>created</th></tr></thead><tbody></tbody></table>
+    </section>
+    <section class="panel full">
       <h2>Recent trades</h2>
       <table id="trades"><thead><tr>
         <th>closed_at</th><th>symbol</th><th>side</th><th>mode</th><th>qty</th>
@@ -105,6 +116,13 @@
       p.setAttribute('stroke', invert?'#f85149':'#3fb950'); p.setAttribute('stroke-width','1.5'); el.append(p);
     }
     async function ctl(action){ await fetch('/bot/'+action,{method:'POST'}); refresh(); }
+    async function runCarry(){
+      const el=$('carry-run-status'); el.textContent='launching…';
+      try { const r=await fetch('/carry/run?symbol=ETHUSDT',{method:'POST'}); const j=await r.json();
+        el.textContent='queued run '+(j.run_id||'').slice(0,8)+' (runs in background; refreshing…)';
+      } catch(e){ el.textContent='failed to launch: '+e; }
+      setTimeout(refresh, 1500);
+    }
     async function refresh(){
       try {
         const s = await get('/status');
@@ -153,6 +171,17 @@
             `<td>${pct(r.net_annualized_stress)}</td><td>${roc}</td><td>${exc}</td><td>${r.n_settlements}</td>`+
             `<td>${r.years? parseFloat(r.years).toFixed(2):''}</td><td class="muted">${win}</td>`;
           cb.append(tr); }
+        const runs = await get('/carry/runs?limit=25');
+        const rb=$('carry-runs').querySelector('tbody'); rb.innerHTML='';
+        for(const r of runs){ const tr=document.createElement('tr');
+          const sc = r.status==='completed'?'pos':(r.status==='failed'?'neg':'muted');
+          const win = (r.window&&r.window[0]) ? `${r.window[0].slice(0,10)} → ${(r.window[1]||'').slice(0,10)}` : (r.error||'');
+          const net = r.realized_net_pnl; const ncls = (net!==null&&parseFloat(net)>=0)?'pos':'neg';
+          tr.innerHTML = `<td class="${sc}">${r.status}</td><td>${r.symbol}</td><td>${r.opened}</td>`+
+            `<td>${r.unwound}</td><td>${r.funding_collected??'—'}</td><td>${r.fees_paid??'—'}</td>`+
+            `<td class="${net!==null?ncls:''}">${net??'—'}</td><td>${r.ending_equity??'—'}</td>`+
+            `<td class="muted">${win}</td><td class="muted">${(r.created_at||'').slice(0,19)}</td>`;
+          rb.append(tr); }
         const t = await get('/trades?limit=25');
         const tb=$('trades').querySelector('tbody'); tb.innerHTML='';
         for(const x of t){ const tr=document.createElement('tr');

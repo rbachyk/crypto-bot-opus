@@ -34,6 +34,7 @@ from crypto_trading_bot.db.repositories import (
     AuditEventRepository,
     BotControlStateRepository,
     CarryReportRepository,
+    CarryRunRepository,
     GateAReportRepository,
 )
 from crypto_trading_bot.features.regime import RegimeDetector
@@ -80,6 +81,8 @@ class DashboardService:
         self.gate_a = GateAReportRepository(session)
         # Carry research: read-only access to stored funding/basis carry evidence.
         self.carry = CarryReportRepository(session)
+        # Carry runs: dashboard-triggered paper carry backtests (status + performance).
+        self.carry_runs = CarryRunRepository(session)
 
     # ------------------------------------------------------------- generic
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
@@ -447,6 +450,35 @@ class DashboardService:
             "edge_positive": r.edge_positive,
             "edge_positive_stress": r.edge_positive_stress,
             "report": r.report,
+        }
+
+    def list_carry_runs(self, *, limit: int = 25) -> list[dict[str, Any]]:
+        """Dashboard-triggered paper carry runs (status + performance). Read-only."""
+        rows = self.carry_runs.recent(bot_instance_id=self.instance, limit=limit)
+        return [self._carry_run_row(r) for r in rows]
+
+    @staticmethod
+    def _carry_run_row(r: Any) -> dict[str, Any]:
+        return {
+            "run_id": r.run_id,
+            "status": r.status,
+            "mode": r.mode,
+            "symbol": r.symbol,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+            "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+            "window": [
+                r.window_start.isoformat() if r.window_start else None,
+                r.window_end.isoformat() if r.window_end else None,
+            ],
+            "events": r.events,
+            "opened": r.opened,
+            "unwound": r.unwound,
+            "funding_collected": decimal_str(r.funding_collected),
+            "fees_paid": decimal_str(r.fees_paid),
+            "realized_net_pnl": decimal_str(r.realized_net_pnl),
+            "starting_equity": decimal_str(r.starting_equity),
+            "ending_equity": decimal_str(r.ending_equity),
+            "error": r.error,
         }
 
     def control_state(self) -> dict[str, Any]:

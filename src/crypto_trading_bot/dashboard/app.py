@@ -15,7 +15,10 @@ from sqlalchemy.orm import Session
 from crypto_trading_bot.config.settings import Settings, get_settings
 from crypto_trading_bot.dashboard import performance
 from crypto_trading_bot.dashboard.auth import make_auth_dependency
+from crypto_trading_bot.dashboard.carry_jobs import CarryRunParams, CarryRunScheduler
 from crypto_trading_bot.dashboard.service import DashboardService
+from crypto_trading_bot.db.base import new_id
+from crypto_trading_bot.db.models import CarryRun
 from crypto_trading_bot.db.session import Database
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -34,11 +37,17 @@ def _parse_dt(value: str | None) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def create_app(settings: Settings | None = None, *, database: Database | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    database: Database | None = None,
+    carry_run_scheduler: CarryRunScheduler | None = None,
+) -> FastAPI:
     settings = settings or get_settings()
     database = database or Database.from_settings(settings)
     require_auth = make_auth_dependency(settings)
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+    carry_scheduler = carry_run_scheduler or CarryRunScheduler()
 
     app = FastAPI(title="crypto-trading-bot (opus) dashboard", version="0.1.0")
     app.state.settings = settings
@@ -183,6 +192,44 @@ def create_app(settings: Settings | None = None, *, database: Database | None = 
     def carry(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
         # Read-only latest funding/basis carry research (evidence; never enables demo/live).
         return svc.carry_latest()
+
+    @app.get("/carry/runs", dependencies=[Depends(require_auth)])
+    def carry_runs(
+        limit: int = Query(25, ge=1, le=200), svc: DashboardService = Depends(get_service)
+    ) -> list[dict[str, Any]]:
+        # Read-only list of dashboard-triggered paper carry runs (status + performance).
+        return svc.list_carry_runs(limit=limit)
+
+    @app.post("/carry/run", dependencies=[Depends(require_auth)])
+    def carry_run(
+        symbol: str = Query("ETHUSDT"),
+        start: str | None = Query(None),
+        open_hurdle: str = Query("0.05"),
+        close_hurdle: str = Query("0.02"),
+    ) -> dict[str, Any]:
+        # Authenticated control: launch a PAPER carry backtest as a background job.
+        from decimal import Decimal
+
+        params = CarryRunParams(
+            symbol=symbol,
+            start=_parse_dt(start),
+            open_hurdle=Decimal(open_hurdle),
+            close_hurdle=Decimal(close_hurdle),
+        )
+        run_id = new_id()
+        with database.session() as session:  # commit the queued row before the worker reads it
+            session.add(
+                CarryRun(
+                    bot_instance_id=settings.bot_instance_id,
+                    run_id=run_id,
+                    status="queued",
+                    mode="paper",
+                    symbol=params.symbol,
+                    params=params.to_dict(),
+                )
+            )
+        carry_scheduler.schedule(database=database, settings=settings, run_id=run_id, params=params)
+        return {"run_id": run_id, "status": "queued", "symbol": params.symbol}
 
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(

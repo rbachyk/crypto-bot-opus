@@ -20,6 +20,7 @@ from crypto_trading_bot.db.models import (
     AuditEvent,
     BotControlState,
     CarryReport,
+    CarryRun,
     ClosedTrade,
     ConfigSnapshot,
     Fill,
@@ -278,12 +279,23 @@ class FundingRateRepository(BaseRepository[FundingRateRecord]):
         return existing, False
 
 
+class CarryRunRepository(BaseRepository[CarryRun]):
+    model = CarryRun
+
+    def recent(self, *, bot_instance_id: str, limit: int = 25) -> list[CarryRun]:
+        return self.list(bot_instance_id=bot_instance_id, limit=limit, newest_first=True)
+
+    def by_run_id(self, run_id: str, *, bot_instance_id: str) -> CarryRun | None:
+        stmt = select(CarryRun).where(
+            CarryRun.bot_instance_id == bot_instance_id, CarryRun.run_id == run_id
+        )
+        return self.session.scalar(stmt)
+
+
 class CarryReportRepository(BaseRepository[CarryReport]):
     model = CarryReport
 
-    def latest(
-        self, *, bot_instance_id: str, report_type: str | None = None
-    ) -> CarryReport | None:
+    def latest(self, *, bot_instance_id: str, report_type: str | None = None) -> CarryReport | None:
         """The most recently created carry report for this instance (optionally typed)."""
         stmt = select(CarryReport).where(CarryReport.bot_instance_id == bot_instance_id)
         if report_type is not None:
