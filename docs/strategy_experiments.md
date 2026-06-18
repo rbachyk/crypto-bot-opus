@@ -78,7 +78,10 @@ does NOT enable a strategy for demo/live** (promotion stays gate-controlled).
 
 ## Roadmap (next slices)
 
-1. **Config sweeps** — run a grid of configs for a strategy in one click; compare within a family.
+1. **Config sweeps (done)** — `POST /experiments/run?config=<json>` runs one config; `POST
+   /experiments/sweep?param=&values=` fans out one background run per value (≤20). The dashboard
+   has a config box + a sweep box; the comparison table shows each run's `config` + metrics, so
+   you compare configs within a family side by side.
 2. **Strategy combinations across families** — multiple strategies in the basket, the **regime
    router** selecting which family applies per regime (the detected-regime → strategy → executor
    path). The regime *onset* signal (see `docs/regime_detection.md`) is a candidate input.

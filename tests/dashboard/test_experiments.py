@@ -181,3 +181,60 @@ def test_strategy_families_route(fresh_db: Database) -> None:
     body = _client(fresh_db).get("/strategies/families", auth=AUTH).json()
     names = {s["name"] for s in body["strategies"]}
     assert {"ma_trend_pullback", "vol_expansion_breakout", "range_mean_reversion_vwap"} <= names
+
+
+# --- config + sweep ----------------------------------------------------------
+
+
+def test_experiment_run_with_config_override(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    resp = client.post(
+        '/experiments/run?strategy=regime_trend_continuation&symbols=BTCUSDT&config={"target_rr":"2.5"}',
+        auth=AUTH,
+    )
+    assert resp.status_code == 200
+    run_id = resp.json()["run_id"]
+    body = client.get("/experiments", auth=AUTH).json()
+    row = next(r for r in body["experiments"] if r["run_id"] == run_id)
+    assert row["config"] == {"target_rr": "2.5"}
+    assert row["status"] == "completed"
+
+
+def test_experiment_run_rejects_bad_config(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    bad_key = client.post(
+        '/experiments/run?strategy=regime_trend_continuation&config={"not_a_param":"1"}', auth=AUTH
+    )
+    assert bad_key.status_code == 400
+    bad_json = client.post("/experiments/run?strategy=ma_trend_pullback&config=notjson", auth=AUTH)
+    assert bad_json.status_code == 400
+
+
+def test_experiment_sweep_fans_out(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    resp = client.post(
+        "/experiments/sweep?strategy=ma_trend_pullback&symbols=BTCUSDT&param=reward_rr&values=1.5,2,3",
+        auth=AUTH,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert len(body["run_ids"]) == 3
+    runs = client.get("/experiments", auth=AUTH).json()["experiments"]
+    swept = [r for r in runs if r["run_id"] in body["run_ids"]]
+    assert len(swept) == 3
+    # Each ran with its own config value → distinct config_versions.
+    configs = sorted(r["config"]["reward_rr"] for r in swept)
+    assert configs == ["1.5", "2", "3"]
+    assert len({r["config_version"] for r in swept}) == 3
+
+
+def test_sweep_requires_auth_and_validates(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    assert (
+        client.post("/experiments/sweep?strategy=ma_trend_pullback&param=x&values=1").status_code
+        == 401
+    )
+    assert (
+        client.post("/experiments/sweep?strategy=nope&param=x&values=1", auth=AUTH).status_code
+        == 400
+    )

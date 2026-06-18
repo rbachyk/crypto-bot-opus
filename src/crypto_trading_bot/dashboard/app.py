@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +23,12 @@ from crypto_trading_bot.db.base import new_id
 from crypto_trading_bot.db.models import CarryRun, StrategyExperiment
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.market_data import Timeframe
-from crypto_trading_bot.strategies.factory import STRATEGY_FAMILIES, family_of, strategy_names
+from crypto_trading_bot.strategies.factory import (
+    STRATEGY_FAMILIES,
+    build_strategy,
+    family_of,
+    strategy_names,
+)
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -260,22 +266,18 @@ def create_app(
         # Read-only strategy experiments (multi-symbol combined backtests) for comparison.
         return svc.list_experiments(limit=limit)
 
-    @app.post("/experiments/run", dependencies=[Depends(require_auth)])
-    def experiments_run(
-        strategy: str = Query(...),
-        symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
-        timeframe: str = Query("1h"),
-        start: str | None = Query(None),
-    ) -> dict[str, Any]:
-        # Authenticated control: run a strategy across a basket (multi-symbol combined backtest).
-        if strategy not in STRATEGY_FAMILIES:
-            raise HTTPException(status_code=400, detail=f"unknown strategy: {strategy}")
-        basket = [s.strip().upper() for s in symbols.split(",") if s.strip()]
-        if not basket:
-            raise HTTPException(status_code=400, detail="no symbols given")
+    def _launch_experiment(
+        strategy: str, basket: list[str], timeframe: str, start: str | None, config: dict[str, Any]
+    ) -> str:
+        """Validate, store a queued row (committed), and schedule one experiment → run_id."""
+        try:
+            build_strategy(strategy, config)  # validate strategy + config overrides up front
+        except (KeyError, ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         spec = ExperimentSpec(
             strategy_name=strategy,
             symbols=basket,
+            config=config,
             timeframe=Timeframe.from_string(timeframe),
             start=_parse_dt(start),
         )
@@ -290,11 +292,56 @@ def create_app(
                     family=family_of(strategy),
                     timeframe=spec.timeframe.value,
                     symbols=basket,
-                    config={},
+                    config=config,
                 )
             )
         exp_scheduler.schedule(database=database, settings=settings, run_id=run_id, spec=spec)
-        return {"run_id": run_id, "status": "queued", "strategy": strategy, "symbols": basket}
+        return run_id
+
+    def _basket(symbols: str) -> list[str]:
+        basket = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+        if not basket:
+            raise HTTPException(status_code=400, detail="no symbols given")
+        return basket
+
+    @app.post("/experiments/run", dependencies=[Depends(require_auth)])
+    def experiments_run(
+        strategy: str = Query(...),
+        symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
+        timeframe: str = Query("1h"),
+        start: str | None = Query(None),
+        config: str = Query("{}", description="JSON config overrides for the strategy"),
+    ) -> dict[str, Any]:
+        # Authenticated control: run a strategy (optionally with config overrides) across a basket.
+        if strategy not in STRATEGY_FAMILIES:
+            raise HTTPException(status_code=400, detail=f"unknown strategy: {strategy}")
+        try:
+            overrides = json.loads(config) if config else {}
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail=f"invalid config JSON: {exc}") from exc
+        run_id = _launch_experiment(strategy, _basket(symbols), timeframe, start, overrides)
+        return {"run_id": run_id, "status": "queued", "strategy": strategy, "config": overrides}
+
+    @app.post("/experiments/sweep", dependencies=[Depends(require_auth)])
+    def experiments_sweep(
+        strategy: str = Query(...),
+        param: str = Query(..., description="config parameter to vary"),
+        values: str = Query(..., description="comma-separated values to sweep"),
+        symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
+        timeframe: str = Query("1h"),
+        start: str | None = Query(None),
+    ) -> dict[str, Any]:
+        # Authenticated control: fan out one background experiment per value of ``param``.
+        if strategy not in STRATEGY_FAMILIES:
+            raise HTTPException(status_code=400, detail=f"unknown strategy: {strategy}")
+        vals = [v.strip() for v in values.split(",") if v.strip()]
+        if not vals:
+            raise HTTPException(status_code=400, detail="no values given")
+        if len(vals) > 20:
+            raise HTTPException(status_code=400, detail="sweep limited to 20 values")
+        basket = _basket(symbols)
+        run_ids = [_launch_experiment(strategy, basket, timeframe, start, {param: v}) for v in vals]
+        return {"strategy": strategy, "param": param, "values": vals, "run_ids": run_ids}
 
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(
