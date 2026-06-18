@@ -114,7 +114,8 @@ def test_experiment_completes_with_combined_metrics(fresh_db: Database) -> None:
         assert exp is not None
         assert exp.status == "completed"
         assert exp.config_version  # recorded
-        assert exp.result is not None and "combined" in exp.result and "per_symbol" in exp.result
+        assert exp.result is not None and "full" in exp.result and "out_of_sample" in exp.result
+        assert "combined" in exp.result["full"] and "per_symbol" in exp.result["full"]
         assert exp.trade_count >= 0  # combined trade count across the basket
 
 
@@ -255,3 +256,26 @@ def test_combination_runs_as_experiment(fresh_db: Database) -> None:
     )
     assert row["status"] == "completed"
     assert row["family"] == "combination"
+
+
+def test_experiment_stores_oos_gate(fresh_db: Database) -> None:
+    settings = make_settings()
+    symbols = ["BTCUSDT", "ETHUSDT"]
+    run_id = _queue(
+        fresh_db, settings.bot_instance_id, strategy="ma_trend_pullback", symbols=symbols
+    )
+    execute_strategy_experiment(
+        fresh_db,
+        settings,
+        run_id=run_id,
+        spec=ExperimentSpec(strategy_name="ma_trend_pullback", symbols=symbols),
+        fetch=_fetch(),
+    )
+    with fresh_db.session() as session:
+        exp = StrategyExperimentRepository(session).by_run_id(
+            run_id, bot_instance_id=settings.bot_instance_id
+        )
+        assert exp is not None and exp.status == "completed"
+        assert exp.oos_passed in (True, False)  # gate evaluated on combined OOS
+        assert exp.oos_trade_count is not None
+        assert exp.result is not None and "gate" in exp.result and "out_of_sample" in exp.result

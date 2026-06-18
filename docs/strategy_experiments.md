@@ -89,5 +89,19 @@ does NOT enable a strategy for demo/live** (promotion stays gate-controlled).
    registered in the factory as `regime_router_default`, so it runs as a normal experiment across
    the basket and compares against single strategies. Uses the memoryless base detector (the
    backtest runner only evaluates flat bars, so a stateful detector would go stale).
-3. **Validation gates on the combined base** — walk-forward + OOS + cross-symbol on the combined
-   metrics, so promotion criteria use the multi-symbol number, not a single symbol.
+3. **Validation gates on the combined base (done)** — `backtest/multi_symbol.py::
+   run_multi_symbol_oos` splits each symbol chronologically (default 30% out-of-sample), runs
+   full / in-sample / out-of-sample combined backtests, and applies the conservative **Gate A**
+   criteria (`backtest/gate_a.py`) to the **combined out-of-sample** metrics. Every experiment now
+   stores the OOS verdict (`oos_passed` + OOS net/PF/expectancy-R/maxDD/trades, migration `0009`),
+   and the dashboard shows an **OOS gate** PASS/FAIL column. A pass is research evidence for a
+   human review of promotion — never an automatic enablement.
+
+## Validation gate (out-of-sample on the combined base)
+
+The promotion question is asked on the **multi-symbol combined** number, not a single symbol.
+`run_multi_symbol_oos` re-runs the deterministic combined backtest on the in-sample and
+out-of-sample chronological segments and evaluates Gate A (≥30 OOS trades, positive OOS net +
+expectancy-R, profit factor ≥ 1.1, drawdown ≤ 35%) against the combined OOS metrics. The
+experiment row carries the OOS headline metrics + `oos_passed`; the full / in-sample / OOS
+breakdown + the per-check gate reasons live in the `result` JSON.

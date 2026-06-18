@@ -554,6 +554,12 @@ class DashboardService:
             "expectancy_r": decimal_str(r.expectancy_r),
             "win_rate": decimal_str(r.win_rate),
             "max_drawdown_pct": decimal_str(r.max_drawdown_pct),
+            "oos_passed": r.oos_passed,
+            "oos_trade_count": r.oos_trade_count,
+            "oos_net_profit": decimal_str(r.oos_net_profit),
+            "oos_expectancy_r": decimal_str(r.oos_expectancy_r),
+            "oos_profit_factor": decimal_str(r.oos_profit_factor),
+            "oos_max_drawdown_pct": decimal_str(r.oos_max_drawdown_pct),
             "error": r.error,
         }
 

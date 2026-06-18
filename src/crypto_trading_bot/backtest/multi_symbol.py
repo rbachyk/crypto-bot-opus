@@ -18,6 +18,7 @@ from decimal import Decimal
 from typing import Any
 
 from crypto_trading_bot.analytics.metrics import PerformanceMetrics, compute_metrics
+from crypto_trading_bot.backtest.gate_a import GateACriteria, GateAEvaluation, evaluate_gate_a
 from crypto_trading_bot.backtest.models import BacktestTrade
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
@@ -89,4 +90,79 @@ def run_multi_symbol_backtest(
         combined=combined,
         per_symbol=per_symbol,
         run=run,
+    )
+
+
+@dataclass(frozen=True)
+class MultiSymbolOOSResult:
+    """In-sample / out-of-sample split of the combined base, with the Gate A verdict on OOS.
+
+    The validation gate is applied to the **combined out-of-sample** metrics — the multi-symbol
+    number — not a single symbol. ``gate.passed`` is research evidence, never an auto-promotion.
+    """
+
+    oos_fraction: Decimal
+    full: MultiSymbolBacktestResult
+    in_sample: MultiSymbolBacktestResult
+    out_of_sample: MultiSymbolBacktestResult
+    gate: GateAEvaluation
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "oos_fraction": str(self.oos_fraction),
+            "full": self.full.to_dict(),
+            "in_sample": self.in_sample.to_dict(),
+            "out_of_sample": self.out_of_sample.to_dict(),
+            "gate": self.gate.to_dict(),
+        }
+
+
+def run_multi_symbol_oos(
+    *,
+    manager: PortfolioRiskManager,
+    strategies: dict[str, Strategy],
+    candles_by_symbol: dict[str, list[Kline]],
+    trading_mode: TradingMode,
+    starting_equity: Decimal = Decimal("100"),
+    oos_fraction: Decimal = Decimal("0.3"),
+    criteria: GateACriteria | None = None,
+    be_trigger_r: Decimal = Decimal("1.0"),
+    max_holding_bars: int | None = None,
+) -> MultiSymbolOOSResult:
+    """Run full / in-sample / out-of-sample combined backtests and apply Gate A to combined OOS.
+
+    Each symbol's candles are split chronologically at ``1 - oos_fraction``; the strategies are
+    deterministic/stateless so re-running on each segment is sound. Gate A is conservative and
+    pure (``backtest/gate_a.py``); a pass is evidence for a human review of promotion, not an
+    automatic enablement.
+    """
+    frac = float(oos_fraction)
+    is_candles: dict[str, list[Kline]] = {}
+    oos_candles: dict[str, list[Kline]] = {}
+    for symbol, candles in candles_by_symbol.items():
+        split = int(len(candles) * (1.0 - frac))
+        is_candles[symbol] = candles[:split]
+        oos_candles[symbol] = candles[split:]
+
+    def _run(data: dict[str, list[Kline]]) -> MultiSymbolBacktestResult:
+        return run_multi_symbol_backtest(
+            manager=manager,
+            strategies=strategies,
+            candles_by_symbol=data,
+            trading_mode=trading_mode,
+            starting_equity=starting_equity,
+            be_trigger_r=be_trigger_r,
+            max_holding_bars=max_holding_bars,
+        )
+
+    full = _run(candles_by_symbol)
+    in_sample = _run(is_candles)
+    out_of_sample = _run(oos_candles)
+    gate = evaluate_gate_a(out_of_sample.combined, criteria=criteria)
+    return MultiSymbolOOSResult(
+        oos_fraction=oos_fraction,
+        full=full,
+        in_sample=in_sample,
+        out_of_sample=out_of_sample,
+        gate=gate,
     )

@@ -166,8 +166,9 @@
         </div>
         <div id="exp-meta" class="muted"></div>
         <table id="experiments"><thead><tr>
-          <th>status</th><th>strategy</th><th>family</th><th>config</th><th>symbols</th><th>trades</th>
-          <th>net</th><th>PF</th><th>exp_R</th><th>win%</th><th>maxDD%</th><th>window</th>
+          <th>status</th><th>OOS gate</th><th>strategy</th><th>family</th><th>config</th><th>symbols</th>
+          <th>trades</th><th>net</th><th>PF</th><th>exp_R</th><th>maxDD%</th>
+          <th>OOS net</th><th>OOS PF</th><th>window</th>
         </tr></thead><tbody></tbody></table>
       </div>
     </section>
@@ -380,13 +381,17 @@ async function loadExperiments(){
   const ex=await get('/experiments?limit=100');
   $('exp-meta').textContent = ex.experiments.length?ex.note:'no experiments yet — pick a strategy + symbols and Run.';
   table($('experiments'),
-    ['status','strategy','family','config','symbols','trades','net','PF','exp_R','win%','maxDD%','window'], ex.experiments, (c,r)=>{
+    ['status','OOS gate','strategy','family','config','symbols','trades','net','PF','exp_R','maxDD%','OOS net','OOS PF','window'], ex.experiments, (c,r)=>{
     if(c==='strategy')return r.strategy_name;
+    if(c==='OOS gate'){ if(r.oos_passed===null||r.oos_passed===undefined)return '—';
+      return r.oos_passed?'<span class="pos">PASS</span>':'<span class="neg">FAIL</span>'; }
     if(c==='config')return `<span class="muted">${r.config&&Object.keys(r.config).length?JSON.stringify(r.config):'default'}</span>`;
     if(c==='symbols')return `<span class="muted">${(r.symbols||[]).join(',')}</span>`;
     if(c==='trades')return r.trade_count; if(c==='net')return `<span class="${cls(r.net_profit)}">${money(r.net_profit)}</span>`;
     if(c==='PF')return money(r.profit_factor); if(c==='exp_R')return money(r.expectancy_r);
-    if(c==='win%')return pct(r.win_rate); if(c==='maxDD%')return money(r.max_drawdown_pct);
+    if(c==='maxDD%')return money(r.max_drawdown_pct);
+    if(c==='OOS net')return `<span class="${cls(r.oos_net_profit)}">${money(r.oos_net_profit)}</span>`;
+    if(c==='OOS PF')return money(r.oos_profit_factor);
     if(c==='window'){const w=r.window; return `<span class="muted">${w&&w[0]?w[0].slice(0,10)+' → '+(w[1]||'').slice(0,10):(r.error||'')}</span>`;}
     if(c==='status')return `<span class="${r.status==='completed'?'pos':(r.status==='failed'?'neg':'muted')}">${r.status}</span>`;
     return r[c];

@@ -367,6 +367,13 @@ class StrategyExperiment(RecordBase):
     expectancy_r: Mapped[Decimal | None] = mapped_column(DecimalType())
     win_rate: Mapped[Decimal | None] = mapped_column(DecimalType())
     max_drawdown_pct: Mapped[Decimal | None] = mapped_column(DecimalType())
+    # Out-of-sample (validation gate) on the COMBINED multi-symbol metrics.
+    oos_passed: Mapped[bool | None] = mapped_column(Boolean)
+    oos_trade_count: Mapped[int | None] = mapped_column(Integer)
+    oos_net_profit: Mapped[Decimal | None] = mapped_column(DecimalType())
+    oos_expectancy_r: Mapped[Decimal | None] = mapped_column(DecimalType())
+    oos_profit_factor: Mapped[Decimal | None] = mapped_column(DecimalType())
+    oos_max_drawdown_pct: Mapped[Decimal | None] = mapped_column(DecimalType())
     error: Mapped[str | None] = mapped_column(String(512))
     config: Mapped[dict | None] = mapped_column(JSON_TYPE)
     result: Mapped[dict | None] = mapped_column(JSON_TYPE)

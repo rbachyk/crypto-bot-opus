@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 
-from crypto_trading_bot.backtest.multi_symbol import run_multi_symbol_backtest
+from crypto_trading_bot.backtest.multi_symbol import run_multi_symbol_oos
 from crypto_trading_bot.config.settings import Settings
 from crypto_trading_bot.data.carry_fetch import fetch_all_klines
 from crypto_trading_bot.db.base import utcnow
@@ -131,13 +131,14 @@ def execute_strategy_experiment(
         strategies = {
             symbol: build_strategy(spec.strategy_name, spec.config) for symbol in candles_by_symbol
         }
-        result = run_multi_symbol_backtest(
+        oos = run_multi_symbol_oos(
             manager=_manager_for(list(candles_by_symbol)),
             strategies=strategies,
             candles_by_symbol=candles_by_symbol,
             trading_mode=TradingMode.backtest,
             starting_equity=spec.starting_equity,
         )
+        result = oos.full
         config_version = next(iter(strategies.values())).config_hash()
     except Exception as exc:
         _log.error("experiment_failed", run_id=run_id, error=str(exc))
@@ -168,7 +169,15 @@ def execute_strategy_experiment(
             exp.expectancy_r = m.expectancy_r
             exp.win_rate = m.win_rate
             exp.max_drawdown_pct = m.max_drawdown_pct
-            exp.result = result.to_dict()
+            # Out-of-sample validation on the COMBINED multi-symbol metrics.
+            oos_m = oos.out_of_sample.combined
+            exp.oos_passed = oos.gate.passed
+            exp.oos_trade_count = oos_m.trade_count
+            exp.oos_net_profit = oos_m.net_profit
+            exp.oos_expectancy_r = oos_m.expectancy_r
+            exp.oos_profit_factor = oos_m.profit_factor
+            exp.oos_max_drawdown_pct = oos_m.max_drawdown_pct
+            exp.result = oos.to_dict()
             session.commit()
 
 
