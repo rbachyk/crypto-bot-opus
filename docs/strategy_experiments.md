@@ -97,6 +97,31 @@ does NOT enable a strategy for demo/live** (promotion stays gate-controlled).
    and the dashboard shows an **OOS gate** PASS/FAIL column. A pass is research evidence for a
    human review of promotion — never an automatic enablement.
 
+## Strategy variants & suites (`strategies/suites.py`)
+
+To *investigate* strategies systematically, each family has a curated list of **variants** —
+named parameter sets (a proposal to test), grounded in the measured finding that OHLCV direction
+for a taker dies on the ~17 bps cost wall and on overtrading: beyond a baseline, each family gets
+a **higher reward/risk** and/or **more selective** variant.
+
+| family | variants |
+| --- | --- |
+| trend | `trend_base`, `trend_high_rr` (target_rr 2.5), `trend_selective` (higher expected-move + cost buffer) |
+| range | `range_base`, `range_high_rr` (min_rr 1.5) |
+| breakout | `breakout_base`, `breakout_high_rr` (target_rr 3.0) |
+
+A **suite** is one variant from each family wired into a `RegimeRoutedStrategy` (the regime
+detector routes to the eligible member per bar). `enumerate_suites()` is the **cartesian
+product** — every combination — so each can be backtested on the combined, OOS-gated base and
+compared. Dashboard: `GET /experiments/suites` (catalog), **POST /experiments/suites/run** ("Run
+all suites" button → one background experiment per suite). The experiment executor builds a suite
+via `build_experiment_strategy` when `strategy_name == "suite"` and stores it under `family =
+"suite"`, so suites compare alongside single strategies (with the OOS gate column).
+
+Adding a variant is a one-line entry in `FAMILY_VARIANTS`; the suite product expands
+automatically. None of this enables anything for demo/live — a suite is promoted only after a
+human reviews a passing combined out-of-sample gate.
+
 ## Validation gate (out-of-sample on the combined base)
 
 The promotion question is asked on the **multi-symbol combined** number, not a single symbol.

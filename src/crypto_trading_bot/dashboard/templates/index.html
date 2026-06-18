@@ -164,6 +164,12 @@
           <button onclick="runSweep()">Run sweep</button>
           <span class="note">fans out one background run per value — compare within a family</span>
         </div>
+        <div class="controls">
+          <span class="muted">Suites:</span>
+          <button onclick="runSuites()">Run all suites</button>
+          <span id="suite-status" class="muted"></span>
+          <span class="note">one cross-family combination (trend×range×breakout) per background run</span>
+        </div>
         <div id="exp-meta" class="muted"></div>
         <table id="experiments"><thead><tr>
           <th>status</th><th>OOS gate</th><th>strategy</th><th>family</th><th>config</th><th>symbols</th>
@@ -411,6 +417,12 @@ async function runSweep(){
   if(!param||!values){ el.textContent='enter a param and values'; return; }
   try{ const r=await fetch(`/experiments/sweep?strategy=${strat}&symbols=${syms}&param=${param}&values=${values}`,{method:'POST'}); const j=await r.json();
     el.textContent=r.ok?('queued '+(j.run_ids||[]).length+' runs (background; refreshing…)'):('error: '+(j.detail||r.status));
+  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
+}
+async function runSuites(){
+  const el=$('suite-status'); el.textContent='launching all suites…'; const syms=encodeURIComponent($('exp-symbols').value);
+  try{ const r=await fetch(`/experiments/suites/run?symbols=${syms}`,{method:'POST'}); const j=await r.json();
+    el.textContent=r.ok?('queued '+(j.suites||0)+' suite backtests (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
 }
 

@@ -279,3 +279,63 @@ def test_experiment_stores_oos_gate(fresh_db: Database) -> None:
         assert exp.oos_passed in (True, False)  # gate evaluated on combined OOS
         assert exp.oos_trade_count is not None
         assert exp.result is not None and "gate" in exp.result and "out_of_sample" in exp.result
+
+
+# --- suites ------------------------------------------------------------------
+
+
+def test_suites_catalog_route(fresh_db: Database) -> None:
+    body = _client(fresh_db).get("/experiments/suites", auth=AUTH).json()
+    assert body["suites"] and body["variants"]
+    assert all({"name", "variants"} <= set(s) for s in body["suites"])
+
+
+def test_suite_experiment_runs_via_executor(fresh_db: Database) -> None:
+    settings = make_settings()
+    run_id = new_id()
+    with fresh_db.session() as session:
+        session.add(
+            StrategyExperiment(
+                bot_instance_id=settings.bot_instance_id,
+                run_id=run_id,
+                status="queued",
+                strategy_name="suite",
+                family="suite",
+                timeframe="1h",
+                symbols=["BTCUSDT"],
+                config={"trend": "trend_base", "range": "range_base", "breakout": "breakout_base"},
+            )
+        )
+    execute_strategy_experiment(
+        fresh_db,
+        settings,
+        run_id=run_id,
+        spec=ExperimentSpec(
+            strategy_name="suite",
+            symbols=["BTCUSDT"],
+            config={"trend": "trend_base", "range": "range_base", "breakout": "breakout_base"},
+        ),
+        fetch=_fetch(),
+    )
+    with fresh_db.session() as session:
+        exp = StrategyExperimentRepository(session).by_run_id(
+            run_id, bot_instance_id=settings.bot_instance_id
+        )
+        assert exp is not None and exp.status == "completed"
+        assert exp.oos_passed in (True, False)
+
+
+def test_suites_run_route_fans_out(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    resp = client.post("/experiments/suites/run?symbols=BTCUSDT", auth=AUTH)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["suites"] == len(body["run_ids"]) >= 1
+    rows = client.get("/experiments", auth=AUTH).json()["experiments"]
+    suite_rows = [r for r in rows if r["run_id"] in body["run_ids"]]
+    assert all(r["family"] == "suite" for r in suite_rows)
+    assert all(r["status"] == "completed" for r in suite_rows)
+
+
+def test_suites_run_requires_auth(fresh_db: Database) -> None:
+    assert _client(fresh_db).post("/experiments/suites/run").status_code == 401

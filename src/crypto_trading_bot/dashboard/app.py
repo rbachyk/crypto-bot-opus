@@ -17,7 +17,11 @@ from crypto_trading_bot.config.settings import Settings, get_settings
 from crypto_trading_bot.dashboard import performance
 from crypto_trading_bot.dashboard.auth import make_auth_dependency
 from crypto_trading_bot.dashboard.carry_jobs import CarryRunParams, CarryRunScheduler
-from crypto_trading_bot.dashboard.experiment_jobs import ExperimentScheduler, ExperimentSpec
+from crypto_trading_bot.dashboard.experiment_jobs import (
+    ExperimentScheduler,
+    ExperimentSpec,
+    build_experiment_strategy,
+)
 from crypto_trading_bot.dashboard.service import DashboardService
 from crypto_trading_bot.db.base import new_id
 from crypto_trading_bot.db.models import CarryRun, StrategyExperiment
@@ -25,10 +29,10 @@ from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.market_data import Timeframe
 from crypto_trading_bot.strategies.factory import (
     STRATEGY_FAMILIES,
-    build_strategy,
     family_of,
     strategy_names,
 )
+from crypto_trading_bot.strategies.suites import all_variants, enumerate_suites
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -271,9 +275,10 @@ def create_app(
     ) -> str:
         """Validate, store a queued row (committed), and schedule one experiment → run_id."""
         try:
-            build_strategy(strategy, config)  # validate strategy + config overrides up front
+            build_experiment_strategy(strategy, config)  # validate strategy/suite + config
         except (KeyError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        family = "suite" if strategy == "suite" else family_of(strategy)
         spec = ExperimentSpec(
             strategy_name=strategy,
             symbols=basket,
@@ -289,7 +294,7 @@ def create_app(
                     run_id=run_id,
                     status="queued",
                     strategy_name=strategy,
-                    family=family_of(strategy),
+                    family=family,
                     timeframe=spec.timeframe.value,
                     symbols=basket,
                     config=config,
@@ -342,6 +347,29 @@ def create_app(
         basket = _basket(symbols)
         run_ids = [_launch_experiment(strategy, basket, timeframe, start, {param: v}) for v in vals]
         return {"strategy": strategy, "param": param, "values": vals, "run_ids": run_ids}
+
+    @app.get("/experiments/suites", dependencies=[Depends(require_auth)])
+    def experiments_suites() -> dict[str, Any]:
+        # The variant catalog + every cross-family suite (one combination per row).
+        return {
+            "variants": [v.to_dict() for v in all_variants()],
+            "suites": [s.to_dict() for s in enumerate_suites()],
+        }
+
+    @app.post("/experiments/suites/run", dependencies=[Depends(require_auth)])
+    def experiments_suites_run(
+        symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
+        timeframe: str = Query("1h"),
+        start: str | None = Query(None),
+    ) -> dict[str, Any]:
+        # Authenticated control: fan out one background backtest per cross-family suite.
+        basket = _basket(symbols)
+        suites = enumerate_suites()
+        run_ids = [
+            _launch_experiment("suite", basket, timeframe, start, dict(s.variant_by_family))
+            for s in suites
+        ]
+        return {"suites": len(suites), "run_ids": run_ids}
 
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(

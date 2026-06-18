@@ -35,7 +35,17 @@ from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, Portf
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
+from crypto_trading_bot.strategies.base import Strategy
 from crypto_trading_bot.strategies.factory import build_strategy
+from crypto_trading_bot.strategies.suites import build_suite_from_config
+
+
+def build_experiment_strategy(strategy_name: str, config: Mapping[str, Any]) -> Strategy:
+    """Build the strategy for an experiment: a single strategy, or a cross-family ``suite``."""
+    if strategy_name == "suite":
+        return build_suite_from_config(config)
+    return build_strategy(strategy_name, config)
+
 
 _log = get_logger("dashboard.experiment_jobs")
 
@@ -129,7 +139,8 @@ def execute_strategy_experiment(
         if not candles_by_symbol:
             raise ValueError("no usable kline data for any requested symbol")
         strategies = {
-            symbol: build_strategy(spec.strategy_name, spec.config) for symbol in candles_by_symbol
+            symbol: build_experiment_strategy(spec.strategy_name, spec.config)
+            for symbol in candles_by_symbol
         }
         oos = run_multi_symbol_oos(
             manager=_manager_for(list(candles_by_symbol)),
