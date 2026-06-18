@@ -82,8 +82,12 @@ does NOT enable a strategy for demo/live** (promotion stays gate-controlled).
    /experiments/sweep?param=&values=` fans out one background run per value (≤20). The dashboard
    has a config box + a sweep box; the comparison table shows each run's `config` + metrics, so
    you compare configs within a family side by side.
-2. **Strategy combinations across families** — multiple strategies in the basket, the **regime
-   router** selecting which family applies per regime (the detected-regime → strategy → executor
-   path). The regime *onset* signal (see `docs/regime_detection.md`) is a candidate input.
+2. **Strategy combinations across families (done)** — `strategies/combination.py::
+   RegimeRoutedStrategy` holds one member per family and the **regime detector picks which member
+   applies** per bar (detected-regime → strategy → executor); no-trade regimes stay flat.
+   `build_default_combination` (trend/range/breakout, gated to each member's contract regimes) is
+   registered in the factory as `regime_router_default`, so it runs as a normal experiment across
+   the basket and compares against single strategies. Uses the memoryless base detector (the
+   backtest runner only evaluates flat bars, so a stateful detector would go stale).
 3. **Validation gates on the combined base** — walk-forward + OOS + cross-symbol on the combined
    metrics, so promotion criteria use the multi-symbol number, not a single symbol.

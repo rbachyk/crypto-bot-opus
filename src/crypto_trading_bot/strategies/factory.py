@@ -37,6 +37,8 @@ STRATEGY_FAMILIES: dict[str, str] = {
     "regime_trend_continuation": "trend",
     "vol_expansion_breakout": "breakout",
     "range_mean_reversion_vwap": "range",
+    # A cross-family combination: the regime router picks a member per regime.
+    "regime_router_default": "combination",
 }
 
 # Config-dataclass strategies: name -> (strategy class, config class). The strategy class is
@@ -83,6 +85,12 @@ def _coerce(default_value: Any, raw: Any) -> Any:
 def build_strategy(name: str, overrides: Mapping[str, Any] | None = None) -> Strategy:
     """Instantiate a registered strategy with ``overrides`` coerced to each param's type."""
     overrides = overrides or {}
+    if name == "regime_router_default":
+        if overrides:
+            raise KeyError("regime_router_default takes no config overrides (composite strategy)")
+        from crypto_trading_bot.strategies.combination import build_default_combination
+
+        return build_default_combination()
     if name == "ma_trend_pullback":
         for key in overrides:
             if key not in _MA_DEFAULTS:

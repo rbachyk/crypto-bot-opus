@@ -22,9 +22,21 @@ def test_all_registered_strategies_build_with_defaults() -> None:
 
 
 def test_families_cover_trend_range_breakout() -> None:
-    assert set(STRATEGY_FAMILIES.values()) == {"trend", "range", "breakout"}
+    assert {"trend", "range", "breakout"} <= set(STRATEGY_FAMILIES.values())
     assert family_of("vol_expansion_breakout") == "breakout"
     assert family_of("range_mean_reversion_vwap") == "range"
+    assert family_of("regime_router_default") == "combination"
+
+
+def test_regime_router_combination_builds() -> None:
+    strat = build_strategy("regime_router_default")
+    assert strat.name == "regime_router_default"
+    assert strat.config_hash()
+
+
+def test_regime_router_takes_no_overrides() -> None:
+    with pytest.raises(KeyError, match="no config overrides"):
+        build_strategy("regime_router_default", {"x": "1"})
 
 
 def test_config_override_on_baseline_kwargs() -> None:

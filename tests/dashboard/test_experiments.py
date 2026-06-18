@@ -238,3 +238,20 @@ def test_sweep_requires_auth_and_validates(fresh_db: Database) -> None:
         client.post("/experiments/sweep?strategy=nope&param=x&values=1", auth=AUTH).status_code
         == 400
     )
+
+
+def test_combination_runs_as_experiment(fresh_db: Database) -> None:
+    # The regime-routed cross-family combination runs through the same multi-symbol path.
+    client = _client(fresh_db)
+    resp = client.post(
+        "/experiments/run?strategy=regime_router_default&symbols=BTCUSDT,ETHUSDT", auth=AUTH
+    )
+    assert resp.status_code == 200
+    run_id = resp.json()["run_id"]
+    row = next(
+        r
+        for r in client.get("/experiments", auth=AUTH).json()["experiments"]
+        if r["run_id"] == run_id
+    )
+    assert row["status"] == "completed"
+    assert row["family"] == "combination"
