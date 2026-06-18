@@ -275,15 +275,52 @@ class DashboardService:
 
     def performance_by_regime(self, *, starting_equity: Decimal) -> dict[str, Any]:
         """Closed-trade performance grouped by the regime recorded at entry."""
+        return self._grouped(lambda t: t.regime or "unknown", starting_equity=starting_equity)
+
+    def _grouped(self, key: Any, *, starting_equity: Decimal) -> dict[str, Any]:
         from crypto_trading_bot.dashboard import performance
 
         groups: dict[str, list[ClosedTrade]] = {}
         for trade in self._closed_trades():
-            groups.setdefault(trade.regime or "unknown", []).append(trade)
+            groups.setdefault(str(key(trade)), []).append(trade)
         return {
-            regime: performance.summarize(trades, starting_equity=starting_equity)
-            for regime, trades in sorted(groups.items())
+            k: performance.summarize(trades, starting_equity=starting_equity)
+            for k, trades in sorted(groups.items())
         }
+
+    def performance_breakdowns(self, *, starting_equity: Decimal) -> dict[str, Any]:
+        """Closed-trade performance grouped by side / strategy / regime / mode / session.
+
+        The TradeZella-style analytics view: the same metrics sliced every way CLAUDE.md asks
+        for (by symbol/side/strategy/regime/mode/time-of-day), each via ``performance.summarize``.
+        """
+        return {
+            "by_side": self._grouped(lambda t: t.side, starting_equity=starting_equity),
+            "by_strategy": self._grouped(
+                lambda t: t.strategy_name or "unknown", starting_equity=starting_equity
+            ),
+            "by_regime": self._grouped(
+                lambda t: t.regime or "unknown", starting_equity=starting_equity
+            ),
+            "by_mode": self._grouped(lambda t: t.trading_mode, starting_equity=starting_equity),
+            "by_session": self._grouped(
+                lambda t: f"{t.closed_at.hour:02d}h" if t.closed_at else "unknown",
+                starting_equity=starting_equity,
+            ),
+        }
+
+    def daily_pnl(self) -> list[dict[str, Any]]:
+        """Per-day realized net P&L + trade count (for a calendar heatmap)."""
+        days: dict[str, dict[str, Any]] = {}
+        for trade in self._closed_trades():
+            day = trade.closed_at.date().isoformat() if trade.closed_at else "unknown"
+            bucket = days.setdefault(day, {"date": day, "net_pnl": _ZERO, "trades": 0})
+            bucket["net_pnl"] += trade.net_pnl
+            bucket["trades"] += 1
+        return [
+            {"date": d["date"], "net_pnl": decimal_str(d["net_pnl"]), "trades": d["trades"]}
+            for d in sorted(days.values(), key=lambda x: x["date"])
+        ]
 
     # -------------------------------------------------------- strategies
     def list_strategies(self) -> list[dict[str, Any]]:

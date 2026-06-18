@@ -154,6 +154,16 @@ def create_app(
     def performance_by_regime(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
         return svc.performance_by_regime(starting_equity=starting_equity)
 
+    @app.get("/performance/breakdowns", dependencies=[Depends(require_auth)])
+    def performance_breakdowns(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        # Closed-trade metrics sliced by side / strategy / regime / mode / time-of-day.
+        return svc.performance_breakdowns(starting_equity=starting_equity)
+
+    @app.get("/performance/daily", dependencies=[Depends(require_auth)])
+    def performance_daily(svc: DashboardService = Depends(get_service)) -> list[dict[str, Any]]:
+        # Per-day realized net P&L + trade count (calendar heatmap).
+        return svc.daily_pnl()
+
     @app.get("/regime", dependencies=[Depends(require_auth)])
     def regime(svc: DashboardService = Depends(get_service)) -> dict[str, Any] | None:
         # Read-only current market-regime classification (labels/explains only).

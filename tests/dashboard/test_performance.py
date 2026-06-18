@@ -73,3 +73,48 @@ def test_trade_symbol_and_mode_filters(dash: DashboardHarness) -> None:
     assert len(dash.client.get("/trades?symbol=ETHUSDT", auth=dash.auth).json()) == 1
     assert len(dash.client.get("/trades?mode=shadow", auth=dash.auth).json()) == 1
     assert len(dash.client.get("/trades", auth=dash.auth).json()) == 2
+
+
+def _seed_breakdown(session: Session) -> None:
+    make_closed_trade(
+        session,
+        side="long",
+        symbol="ETHUSDT",
+        net_pnl="20",
+        r_multiple="2",
+        strategy_name="trend",
+        trading_mode="paper",
+        regime="trend_up",
+        closed_at=utc_from_millis(1 * MIN),
+    )
+    make_closed_trade(
+        session,
+        side="short",
+        symbol="BTCUSDT",
+        net_pnl="-10",
+        r_multiple="-1",
+        strategy_name="range",
+        trading_mode="paper",
+        regime="range",
+        closed_at=utc_from_millis(2 * MIN),
+    )
+
+
+def test_performance_breakdowns(dash: DashboardHarness) -> None:
+    dash.seed(_seed_breakdown)
+    b = dash.client.get("/performance/breakdowns", auth=dash.auth).json()
+    assert set(b) == {"by_side", "by_strategy", "by_regime", "by_mode", "by_session"}
+    assert "long" in b["by_side"] and "short" in b["by_side"]
+    assert "trend" in b["by_strategy"] and "range" in b["by_strategy"]
+
+
+def test_performance_daily(dash: DashboardHarness) -> None:
+    dash.seed(_seed_breakdown)
+    days = dash.client.get("/performance/daily", auth=dash.auth).json()
+    assert len(days) >= 1
+    assert all({"date", "net_pnl", "trades"} <= set(d) for d in days)
+
+
+def test_performance_breakdowns_requires_auth(dash: DashboardHarness) -> None:
+    assert dash.client.get("/performance/breakdowns").status_code == 401
+    assert dash.client.get("/performance/daily").status_code == 401

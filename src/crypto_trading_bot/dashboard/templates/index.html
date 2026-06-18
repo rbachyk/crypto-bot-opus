@@ -3,244 +3,439 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>crypto-trading-bot (opus) — dashboard</title>
+  <title>crypto-trading-bot (opus)</title>
   <style>
-    :root { --bg:#0f1419; --panel:#1b232d; --fg:#e6edf3; --muted:#8b98a5; --accent:#3fb950; --bad:#f85149; }
-    * { box-sizing: border-box; }
-    body { margin:0; font:14px/1.5 -apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); }
-    header { padding:12px 20px; border-bottom:1px solid #283039; display:flex; gap:16px; align-items:baseline; }
-    header h1 { font-size:16px; margin:0; }
-    header .muted { color:var(--muted); font-size:12px; }
-    main { padding:16px 20px; display:grid; grid-template-columns:1fr 1fr; gap:16px; max-width:1100px; }
-    .panel { background:var(--panel); border:1px solid #283039; border-radius:8px; padding:14px; }
-    .panel h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 10px; }
-    .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; font-variant-numeric:tabular-nums; }
-    .kv div:nth-child(odd){ color:var(--muted); }
-    .full { grid-column:1 / -1; }
-    table { width:100%; border-collapse:collapse; font-variant-numeric:tabular-nums; }
-    th,td { text-align:right; padding:4px 8px; border-bottom:1px solid #283039; white-space:nowrap; }
-    th:first-child, td:first-child { text-align:left; }
-    .pos { color:var(--accent); } .neg { color:var(--bad); }
-    button { background:#21262d; color:var(--fg); border:1px solid #30363d; border-radius:6px; padding:6px 10px; cursor:pointer; }
-    button:hover { border-color:#8b98a5; }
-    .controls { display:flex; gap:8px; flex-wrap:wrap; }
-    .badge { padding:2px 8px; border-radius:999px; font-size:12px; }
-    .badge.active { background:#16331f; color:var(--accent); }
-    .badge.paused { background:#3a2e12; color:#d29922; }
-    .badge.emergency_stop { background:#3a1518; color:var(--bad); }
-    svg { width:100%; height:80px; }
-    .note { color:var(--muted); font-size:12px; }
+    :root{
+      --bg:#0d1117; --bg2:#0f1620; --panel:#161b22; --panel2:#1b232d; --line:#283039;
+      --fg:#e6edf3; --muted:#8b98a5; --accent:#3fb950; --bad:#f85149; --amber:#d29922;
+      --blue:#58a6ff;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,Segoe UI,Roboto,sans-serif}
+    a{color:var(--blue);text-decoration:none}
+    .app{display:grid;grid-template-columns:210px 1fr;min-height:100vh}
+    /* sidebar */
+    .side{background:var(--bg2);border-right:1px solid var(--line);padding:14px 10px;position:sticky;top:0;height:100vh;overflow:auto}
+    .brand{font-weight:700;font-size:15px;padding:6px 8px 14px;letter-spacing:.02em}
+    .brand small{display:block;color:var(--muted);font-weight:400;font-size:11px;margin-top:3px}
+    .nav a{display:block;padding:8px 10px;border-radius:7px;color:var(--muted);cursor:pointer;margin-bottom:2px}
+    .nav a:hover{background:var(--panel)}
+    .nav a.active{background:var(--panel2);color:var(--fg)}
+    .nav .sec{color:#5b6672;font-size:10px;text-transform:uppercase;letter-spacing:.08em;padding:12px 10px 4px}
+    /* main */
+    .main{padding:0 22px 40px}
+    .topbar{display:flex;align-items:center;gap:14px;padding:14px 0;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+    .topbar h1{font-size:16px;margin:0;flex:0 0 auto}
+    .topbar .mode{color:var(--muted);font-size:12px}
+    .topbar .right{margin-left:auto;display:flex;gap:14px;align-items:center}
+    .badge{padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;text-transform:uppercase;background:var(--panel2);color:var(--muted)}
+    .badge.running,.badge.active{background:rgba(63,185,80,.15);color:var(--accent)}
+    .badge.paused{background:rgba(210,153,34,.15);color:var(--amber)}
+    .badge.stopped,.badge.emergency{background:rgba(248,81,73,.15);color:var(--bad)}
+    .page{display:none;padding-top:18px}
+    .page.show{display:block}
+    h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:22px 0 10px}
+    .row{display:flex;gap:14px;flex-wrap:wrap}
+    /* cards */
+    .kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(165px,1fr));gap:12px}
+    .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+    .kpi .l{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+    .kpi .v{font-size:20px;font-weight:600;margin-top:6px}
+    .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px}
+    .panel.flex1{flex:1;min-width:320px}
+    .pos{color:var(--accent)} .neg{color:var(--bad)} .muted{color:var(--muted)}
+    table{width:100%;border-collapse:collapse;font-size:12.5px}
+    th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
+    th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.03em}
+    tbody tr:hover{background:var(--panel2)}
+    .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px}
+    button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:7px 12px;cursor:pointer;font-size:13px}
+    button:hover{border-color:var(--blue)}
+    button.danger:hover{border-color:var(--bad)}
+    input,select{background:var(--bg2);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 9px;font-size:13px}
+    svg{display:block;width:100%;height:90px}
+    .cal{display:grid;grid-template-columns:repeat(14,1fr);gap:4px}
+    .cal .d{aspect-ratio:1;border-radius:4px;background:var(--panel2);font-size:9px;color:var(--muted);display:flex;align-items:flex-end;justify-content:center;padding:2px}
+    .note{color:var(--muted);font-weight:400;font-size:11px;text-transform:none}
   </style>
 </head>
 <body>
-  <header>
-    <h1>crypto-trading-bot <span class="muted">opus</span></h1>
-    <span class="muted" id="hdr-mode"></span>
-    <span class="muted">{{ public_url }}</span>
-    <span id="hdr-status"></span>
-  </header>
-  <main>
-    <section class="panel">
-      <h2>Status</h2>
-      <div class="kv" id="status"></div>
-    </section>
-    <section class="panel">
-      <h2>Performance (net, after costs)</h2>
-      <div class="kv" id="perf"></div>
-    </section>
-    <section class="panel">
-      <h2>Equity curve</h2>
-      <svg id="equity" viewBox="0 0 300 80" preserveAspectRatio="none"></svg>
-    </section>
-    <section class="panel">
-      <h2>Drawdown</h2>
-      <svg id="drawdown" viewBox="0 0 300 80" preserveAspectRatio="none"></svg>
-    </section>
-    <section class="panel full">
-      <h2>Controls <span class="note">(authenticated — paper/shadow flags)</span></h2>
-      <div class="controls">
-        <button onclick="ctl('pause')">Pause</button>
-        <button onclick="ctl('resume')">Resume</button>
-        <button onclick="ctl('emergency-stop')">Emergency stop</button>
-        <button onclick="ctl('clear-emergency-stop')">Clear emergency</button>
-        <button onclick="ctl('flatten')">Flatten</button>
-      </div>
-    </section>
-    <section class="panel full">
-      <h2>Gate A — backtest validation <span class="note">(evidence only — does NOT enable demo/live)</span></h2>
-      <div id="gatea-meta" class="muted"></div>
-      <table id="gatea"><thead><tr>
-        <th>strategy</th><th>passed</th><th>oos_trades</th><th>oos_net</th>
-        <th>oos_PF</th><th>oos_exp_R</th><th>oos_maxDD%</th><th>failed checks</th></tr></thead><tbody></tbody></table>
-    </section>
-    <section class="panel full">
-      <h2>Funding / basis carry <span class="note">(research evidence — does NOT enable demo/live)</span></h2>
-      <div id="carry-meta" class="muted"></div>
-      <table id="carry"><thead><tr>
-        <th>type</th><th>edge</th><th>net %/yr</th><th>stress %/yr</th>
-        <th>on capital %/yr</th><th>excess vs RF %/yr</th>
-        <th>settlements</th><th>years</th><th>window</th></tr></thead><tbody></tbody></table>
-    </section>
-    <section class="panel full">
-      <h2>Strategy experiments <span class="note">(multi-symbol combined backtests — compare to find an edge)</span></h2>
-      <div class="controls">
-        <select id="exp-strategy"></select>
-        <input id="exp-symbols" value="BTCUSDT,ETHUSDT,SOLUSDT" size="28" />
-        <button onclick="runExperiment()">Run experiment</button>
-        <span id="exp-status" class="muted"></span>
-      </div>
-      <div id="exp-meta" class="muted"></div>
-      <table id="experiments"><thead><tr>
-        <th>status</th><th>strategy</th><th>family</th><th>symbols</th>
-        <th>trades</th><th>net</th><th>PF</th><th>exp_R</th><th>win%</th><th>maxDD%</th>
-        <th>window</th></tr></thead><tbody></tbody></table>
-    </section>
-    <section class="panel full">
-      <h2>Carry runs <span class="note">(paper backtests of the carry strategy — no real orders)</span></h2>
-      <div class="controls">
-        <button onclick="runCarry()">Run carry backtest (paper)</button>
-        <span id="carry-run-status" class="muted"></span>
-      </div>
-      <table id="carry-runs"><thead><tr>
-        <th>status</th><th>symbol</th><th>opened</th><th>unwound</th>
-        <th>funding</th><th>fees</th><th>realized net</th><th>equity</th>
-        <th>window</th><th>created</th></tr></thead><tbody></tbody></table>
-    </section>
-    <section class="panel full">
-      <h2>Recent trades</h2>
-      <table id="trades"><thead><tr>
-        <th>closed_at</th><th>symbol</th><th>side</th><th>mode</th><th>qty</th>
-        <th>net_pnl</th><th>R</th></tr></thead><tbody></tbody></table>
-    </section>
-  </main>
+<div class="app">
+  <aside class="side">
+    <div class="brand">crypto-trading-bot<small id="brand-sub">opus</small></div>
+    <nav class="nav" id="nav">
+      <a data-page="overview" class="active">Overview</a>
+      <a data-page="trades">Trades</a>
+      <a data-page="analytics">Analytics</a>
+      <a data-page="calendar">Calendar</a>
+      <div class="sec">Execution</div>
+      <a data-page="positions">Positions</a>
+      <a data-page="orders">Orders</a>
+      <a data-page="fills">Fills</a>
+      <a data-page="signals">Signals</a>
+      <a data-page="decisions">Decisions</a>
+      <div class="sec">Research</div>
+      <a data-page="experiments">Experiments</a>
+      <a data-page="carry">Carry</a>
+      <a data-page="gatea">Gate A</a>
+      <a data-page="strategies">Strategies</a>
+      <div class="sec">Ops</div>
+      <a data-page="logs">Logs</a>
+      <a data-page="audit">Audit</a>
+      <a data-page="controls">Controls</a>
+      <a data-page="config">Config</a>
+    </nav>
+  </aside>
 
-  <script>
-    const $ = (id) => document.getElementById(id);
-    async function get(path){ const r = await fetch(path); if(!r.ok) throw new Error(path+': '+r.status); return r.json(); }
-    function kv(el, obj){ el.innerHTML=''; for(const [k,v] of Object.entries(obj)){
-      const a=document.createElement('div'); a.textContent=k; const b=document.createElement('div');
-      b.textContent = (v===null||v===undefined)? '—' : (typeof v==='object'? JSON.stringify(v): v);
-      el.append(a,b); } }
-    function spark(el, values, invert){
-      el.innerHTML=''; if(!values.length) return;
-      const n=values.length, min=Math.min(...values), max=Math.max(...values), span=(max-min)||1;
-      const pts=values.map((v,i)=>{ const x=(i/(Math.max(1,n-1)))*300; let y=80-((v-min)/span)*76-2; return x.toFixed(1)+','+y.toFixed(1); }).join(' ');
-      const p=document.createElementNS('http://www.w3.org/2000/svg','polyline');
-      p.setAttribute('points',pts); p.setAttribute('fill','none');
-      p.setAttribute('stroke', invert?'#f85149':'#3fb950'); p.setAttribute('stroke-width','1.5'); el.append(p);
+  <main class="main">
+    <div class="topbar">
+      <h1 id="hdr-title">Overview</h1>
+      <span class="mode" id="hdr-mode"></span>
+      <div class="right">
+        <span class="mode" id="hdr-equity"></span>
+        <span id="hdr-status"></span>
+        {% if public_url %}<a href="{{ public_url }}" target="_blank">public ↗</a>{% endif %}
+      </div>
+    </div>
+
+    <!-- OVERVIEW -->
+    <section class="page show" id="p-overview">
+      <h2>Account & status</h2>
+      <div class="kpis" id="status-kpis"></div>
+      <h2>Performance <span class="note">(closed trades)</span></h2>
+      <div class="kpis" id="perf-kpis"></div>
+      <div class="row">
+        <div class="panel flex1"><h2>Equity curve</h2><svg id="equity"></svg></div>
+        <div class="panel flex1"><h2>Drawdown</h2><svg id="drawdown"></svg></div>
+      </div>
+    </section>
+
+    <!-- TRADES -->
+    <section class="page" id="p-trades">
+      <div class="controls">
+        <input id="f-start" placeholder="start (YYYY-MM-DD)" size="16"/>
+        <input id="f-end" placeholder="end (YYYY-MM-DD)" size="16"/>
+        <input id="f-symbol" placeholder="symbol" size="10"/>
+        <input id="f-side" placeholder="side" size="8"/>
+        <input id="f-mode" placeholder="mode" size="10"/>
+        <button onclick="loadTrades()">Apply filters</button>
+      </div>
+      <div class="panel"><table id="trades"><thead><tr>
+        <th>closed_at</th><th>symbol</th><th>side</th><th>strategy</th><th>mode</th>
+        <th>qty</th><th>entry</th><th>exit</th><th>net_pnl</th><th>R</th><th>regime</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+
+    <!-- ANALYTICS -->
+    <section class="page" id="p-analytics">
+      <div class="row" id="analytics-cards"></div>
+    </section>
+
+    <!-- CALENDAR -->
+    <section class="page" id="p-calendar">
+      <div class="panel"><h2>Daily realized P&L</h2><div class="cal" id="calendar"></div></div>
+    </section>
+
+    <!-- generic table pages -->
+    <section class="page" id="p-positions"><div class="panel"><table id="t-positions"></table></div></section>
+    <section class="page" id="p-orders"><div class="panel"><table id="t-orders"></table></div></section>
+    <section class="page" id="p-fills"><div class="panel"><table id="t-fills"></table></div></section>
+    <section class="page" id="p-signals"><div class="panel"><table id="t-signals"></table></div></section>
+    <section class="page" id="p-decisions"><div class="panel"><table id="t-decisions"></table></div></section>
+    <section class="page" id="p-logs"><div class="panel"><table id="t-logs"></table></div></section>
+    <section class="page" id="p-audit"><div class="panel"><table id="t-audit"></table></div></section>
+    <section class="page" id="p-strategies"><div class="panel"><table id="t-strategies"></table></div></section>
+
+    <!-- EXPERIMENTS -->
+    <section class="page" id="p-experiments">
+      <div class="panel">
+        <h2>Run a strategy across a basket <span class="note">(multi-symbol combined backtest — background job)</span></h2>
+        <div class="controls">
+          <select id="exp-strategy"></select>
+          <input id="exp-symbols" value="BTCUSDT,ETHUSDT,SOLUSDT" size="28"/>
+          <button onclick="runExperiment()">Run experiment</button>
+          <span id="exp-status" class="muted"></span>
+        </div>
+        <div id="exp-meta" class="muted"></div>
+        <table id="experiments"><thead><tr>
+          <th>status</th><th>strategy</th><th>family</th><th>symbols</th><th>trades</th>
+          <th>net</th><th>PF</th><th>exp_R</th><th>win%</th><th>maxDD%</th><th>window</th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+    </section>
+
+    <!-- CARRY -->
+    <section class="page" id="p-carry">
+      <div class="panel">
+        <h2>Funding / basis carry research <span class="note">(evidence only)</span></h2>
+        <div id="carry-meta" class="muted"></div>
+        <table id="carry"><thead><tr>
+          <th>type</th><th>edge</th><th>net %/yr</th><th>stress %/yr</th><th>on capital %/yr</th>
+          <th>excess vs RF %/yr</th><th>settlements</th><th>years</th><th>window</th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+      <div class="panel">
+        <h2>Carry runs <span class="note">(paper backtests — background job)</span></h2>
+        <div class="controls">
+          <button onclick="runCarry()">Run carry backtest (paper)</button>
+          <span id="carry-run-status" class="muted"></span>
+        </div>
+        <table id="carry-runs"><thead><tr>
+          <th>status</th><th>symbol</th><th>opened</th><th>unwound</th><th>funding</th>
+          <th>fees</th><th>realized net</th><th>equity</th><th>window</th><th>created</th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+    </section>
+
+    <!-- GATE A -->
+    <section class="page" id="p-gatea">
+      <div class="panel">
+        <h2>Gate A — backtest validation <span class="note">(evidence only — does NOT enable demo/live)</span></h2>
+        <div id="gatea-meta" class="muted"></div>
+        <table id="gatea"><thead><tr>
+          <th>strategy</th><th>passed</th><th>oos_trades</th><th>oos_net</th><th>oos_PF</th>
+          <th>oos_exp_R</th><th>oos_maxDD%</th><th>failed checks</th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+    </section>
+
+    <!-- CONTROLS -->
+    <section class="page" id="p-controls">
+      <div class="panel">
+        <h2>Controls <span class="note">(authenticated — paper/shadow flags)</span></h2>
+        <div class="controls">
+          <button onclick="ctl('pause')">Pause</button>
+          <button onclick="ctl('resume')">Resume</button>
+          <button class="danger" onclick="ctl('emergency-stop')">Emergency stop</button>
+          <button onclick="ctl('clear-emergency-stop')">Clear emergency</button>
+          <button class="danger" onclick="ctl('flatten')">Flatten</button>
+          <span id="ctl-status" class="muted"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONFIG -->
+    <section class="page" id="p-config"><div class="panel"><table id="t-config"></table></div></section>
+  </main>
+</div>
+
+<script>
+const $ = (id)=>document.getElementById(id);
+async function get(p){ const r=await fetch(p); if(!r.ok) throw new Error(p+': '+r.status); return r.json(); }
+const money=(v)=> v===null||v===undefined?'—':v;
+const pct=(v)=> v===null||v===undefined?'—':(parseFloat(v)*100).toFixed(2);
+function cls(v){ return (v!==null&&v!==undefined&&parseFloat(v)>=0)?'pos':'neg'; }
+
+function kpis(el, items){ // items: [{l,v,cls?}]
+  el.innerHTML='';
+  for(const it of items){ const d=document.createElement('div'); d.className='kpi';
+    d.innerHTML=`<div class="l">${it.l}</div><div class="v ${it.cls||''}">${it.v}</div>`; el.append(d); }
+}
+function table(el, columns, rows, fmt){
+  const head='<thead><tr>'+columns.map(c=>`<th>${c}</th>`).join('')+'</tr></thead>';
+  const body=rows.map(r=>'<tr>'+columns.map(c=>{const cell=fmt?fmt(c,r):r[c]; return `<td>${cell??''}</td>`}).join('')+'</tr>').join('');
+  el.innerHTML=head+'<tbody>'+(body||`<tr><td class="muted">no rows</td></tr>`)+'</tbody>';
+}
+function spark(el, values, invert){
+  el.innerHTML=''; if(!values.length) return;
+  const n=values.length,min=Math.min(...values),max=Math.max(...values),span=(max-min)||1;
+  const W=600,H=90; const pts=values.map((v,i)=>{const x=(i/Math.max(1,n-1))*W; const y=H-4-((v-min)/span)*(H-10); return x.toFixed(1)+','+y.toFixed(1);}).join(' ');
+  el.setAttribute('viewBox',`0 0 ${W} ${H}`); el.setAttribute('preserveAspectRatio','none');
+  const area=document.createElementNS('http://www.w3.org/2000/svg','polygon');
+  area.setAttribute('points',`0,${H} ${pts} ${W},${H}`); area.setAttribute('fill', invert?'rgba(248,81,73,.12)':'rgba(63,185,80,.12)');
+  const line=document.createElementNS('http://www.w3.org/2000/svg','polyline');
+  line.setAttribute('points',pts); line.setAttribute('fill','none'); line.setAttribute('stroke',invert?'#f85149':'#3fb950'); line.setAttribute('stroke-width','1.5');
+  el.append(area,line);
+}
+
+// ------- routing -------
+let CURRENT='overview';
+const TITLES={overview:'Overview',trades:'Trades',analytics:'Analytics',calendar:'Calendar',positions:'Positions',orders:'Orders',fills:'Fills',signals:'Signals',decisions:'Decisions',experiments:'Experiments',carry:'Carry',gatea:'Gate A',strategies:'Strategies',logs:'Logs',audit:'Audit',controls:'Controls',config:'Config'};
+document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>show(a.dataset.page));
+function show(page){
+  CURRENT=page;
+  document.querySelectorAll('#nav a').forEach(a=>a.classList.toggle('active',a.dataset.page===page));
+  document.querySelectorAll('.page').forEach(s=>s.classList.toggle('show',s.id==='p-'+page));
+  $('hdr-title').textContent=TITLES[page]||page;
+  loadPage(page);
+}
+
+async function loadTopbar(){
+  try{ const s=await get('/status');
+    $('hdr-mode').textContent=`${s.environment} / ${s.trading_mode} / ${s.exchange}`;
+    $('hdr-equity').textContent='equity '+money(s.current_equity);
+    const b=document.createElement('span'); const st=s.emergency_stop_active?'emergency':(s.bot_status||'');
+    b.className='badge '+st; b.textContent=s.emergency_stop_active?'emergency':(s.bot_status||'');
+    $('hdr-status').innerHTML=''; $('hdr-status').append(b);
+    $('brand-sub').textContent=s.bot_instance_id||'opus';
+  }catch(e){}
+}
+
+async function loadPage(page){
+  try{ await LOADERS[page]?.(); }catch(e){ console.error(page,e); }
+}
+
+const LOADERS={
+  overview: async()=>{
+    const s=await get('/status');
+    kpis($('status-kpis'),[
+      {l:'Equity',v:money(s.current_equity)},
+      {l:'Realized P&L',v:money(s.realized_pnl),cls:cls(s.realized_pnl)},
+      {l:'Unrealized P&L',v:money(s.unrealized_pnl),cls:cls(s.unrealized_pnl)},
+      {l:'Daily P&L',v:money(s.daily_pnl),cls:cls(s.daily_pnl)},
+      {l:'Weekly P&L',v:money(s.weekly_pnl),cls:cls(s.weekly_pnl)},
+      {l:'Open risk',v:money(s.open_risk)},
+      {l:'Open positions',v:s.open_position_count??'—'},
+      {l:'Active strategy',v:(s.active_strategy||'—')+(s.strategy_version?(' v'+s.strategy_version):'')},
+      {l:'Regime',v:s.current_regime||'—'},
+      {l:'Symbols',v:(s.active_symbols||[]).join(', ')||'—'},
+      {l:'Last data',v:(s.last_data_timestamp||'—')},
+      {l:'Emergency stop',v:s.emergency_stop_active?'ACTIVE':'off',cls:s.emergency_stop_active?'neg':'pos'},
+    ]);
+    const p=await get('/performance/summary');
+    kpis($('perf-kpis'),[
+      {l:'Net profit',v:money(p.net_profit),cls:cls(p.net_profit)},
+      {l:'Trades',v:p.trade_count},
+      {l:'Win rate',v:pct(p.win_rate)+'%'},
+      {l:'Profit factor',v:money(p.profit_factor)},
+      {l:'Expectancy',v:money(p.expectancy)},
+      {l:'Expectancy R',v:money(p.expectancy_r)},
+      {l:'Avg win',v:money(p.average_win),cls:'pos'},
+      {l:'Avg loss',v:money(p.average_loss),cls:'neg'},
+      {l:'Planned RR',v:money(p.average_planned_rr)},
+      {l:'Realized RR',v:money(p.average_realized_rr)},
+      {l:'Max drawdown',v:money(p.max_drawdown)+' ('+pct(p.max_drawdown_pct)+'%)'},
+      {l:'Total fees',v:money(p.total_fees)},
+    ]);
+    const eq=await get('/performance/equity-curve'); spark($('equity'),eq.points.map(x=>parseFloat(x.equity)),false);
+    const dd=await get('/performance/drawdown'); spark($('drawdown'),dd.points.map(x=>parseFloat(x.drawdown)),true);
+  },
+  trades: loadTrades,
+  analytics: async()=>{
+    const b=await get('/performance/breakdowns'); const el=$('analytics-cards'); el.innerHTML='';
+    const order=[['by_symbol','By symbol'],['by_side','By side'],['by_strategy','By strategy'],['by_regime','By regime'],['by_mode','By mode'],['by_session','By time-of-day']];
+    const bySym=await get('/performance/by-symbol'); b.by_symbol=bySym;
+    for(const [k,label] of order){ const g=b[k]||{}; const card=document.createElement('div'); card.className='panel flex1';
+      let rows=Object.entries(g).map(([name,m])=>({name, net:m.net_profit, pf:m.profit_factor, exp:m.expectancy_r, n:m.trade_count, win:m.win_rate}));
+      card.innerHTML=`<h2>${label}</h2>`; const t=document.createElement('table');
+      table(t,['group','trades','net','PF','exp_R','win%'],rows,(c,r)=>{
+        if(c==='group')return r.name; if(c==='trades')return r.n; if(c==='net')return `<span class="${cls(r.net)}">${money(r.net)}</span>`;
+        if(c==='PF')return money(r.pf); if(c==='exp_R')return money(r.exp); if(c==='win%')return pct(r.win); });
+      card.append(t); el.append(card);
     }
-    async function ctl(action){ await fetch('/bot/'+action,{method:'POST'}); refresh(); }
-    async function runCarry(){
-      const el=$('carry-run-status'); el.textContent='launching…';
-      try { const r=await fetch('/carry/run?symbol=ETHUSDT',{method:'POST'}); const j=await r.json();
-        el.textContent='queued run '+(j.run_id||'').slice(0,8)+' (runs in background; refreshing…)';
-      } catch(e){ el.textContent='failed to launch: '+e; }
-      setTimeout(refresh, 1500);
+  },
+  calendar: async()=>{
+    const days=await get('/performance/daily'); const el=$('calendar'); el.innerHTML='';
+    const vals=days.map(d=>parseFloat(d.net_pnl)); const max=Math.max(1,...vals.map(Math.abs));
+    for(const d of days){ const v=parseFloat(d.net_pnl); const o=Math.min(.85,Math.abs(v)/max*.85+.12);
+      const bg=v>=0?`rgba(63,185,80,${o})`:`rgba(248,81,73,${o})`;
+      const cell=document.createElement('div'); cell.className='d'; cell.style.background=bg;
+      cell.title=`${d.date}: ${d.net_pnl} (${d.trades} trades)`; cell.textContent=d.date.slice(5);
+      el.append(cell);
     }
-    let _expStrategiesLoaded=false;
-    async function loadStrategies(){
-      if(_expStrategiesLoaded) return; _expStrategiesLoaded=true;
-      try { const j=await get('/strategies/families'); const sel=$('exp-strategy'); sel.innerHTML='';
-        for(const s of j.strategies){ const o=document.createElement('option'); o.value=s.name;
-          o.textContent=`${s.name} (${s.family})`; sel.append(o); }
-      } catch(e){ _expStrategiesLoaded=false; }
-    }
-    async function runExperiment(){
-      const el=$('exp-status'); el.textContent='launching…';
-      const strat=$('exp-strategy').value; const syms=encodeURIComponent($('exp-symbols').value);
-      try { const r=await fetch(`/experiments/run?strategy=${strat}&symbols=${syms}`,{method:'POST'});
-        const j=await r.json();
-        el.textContent = r.ok ? 'queued '+(j.run_id||'').slice(0,8)+' (runs in background; refreshing…)'
-                              : 'error: '+(j.detail||r.status);
-      } catch(e){ el.textContent='failed to launch: '+e; }
-      setTimeout(refresh, 2000);
-    }
-    async function refresh(){
-      try {
-        const s = await get('/status');
-        $('hdr-mode').textContent = s.environment+' / '+s.trading_mode+' / '+s.exchange;
-        const badge=document.createElement('span'); badge.className='badge '+s.bot_status; badge.textContent=s.bot_status;
-        $('hdr-status').innerHTML=''; $('hdr-status').append(badge);
-        kv($('status'), {
-          instance:s.bot_instance_id, symbols:(s.active_symbols||[]).join(','),
-          equity:s.current_equity, realized_pnl:s.realized_pnl, unrealized_pnl:s.unrealized_pnl,
-          daily_pnl:s.daily_pnl, weekly_pnl:s.weekly_pnl, open_positions:s.open_position_count,
-          strategy:s.active_strategy+' v'+s.strategy_version, regime:s.current_regime,
-          last_data:s.last_data_timestamp, emergency_stop:s.emergency_stop_active });
-        const p = await get('/performance/summary');
-        kv($('perf'), { trades:p.trade_count, win_rate:p.win_rate, net_profit:p.net_profit,
-          profit_factor:p.profit_factor, expectancy:p.expectancy, expectancy_R:p.expectancy_r,
-          avg_planned_RR:p.average_planned_rr, avg_realized_RR:p.average_realized_rr,
-          max_drawdown:p.max_drawdown, total_fees:p.total_fees });
-        const eq = await get('/performance/equity-curve');
-        spark($('equity'), eq.points.map(x=>parseFloat(x.equity)), false);
-        const dd = await get('/performance/drawdown');
-        spark($('drawdown'), dd.points.map(x=>parseFloat(x.drawdown)), true);
-        const ga = await get('/gate-a');
-        $('gatea-meta').textContent = ga.run_id
-          ? `run ${ga.run_id} · ${ga.symbol||''} ${ga.timeframe||''} · passed ${ga.overall.passed}/${ga.overall.total} · ${ga.note}`
-          : 'no Gate A run yet — run scripts/run_gate_a.py to populate this';
-        const gb=$('gatea').querySelector('tbody'); gb.innerHTML='';
-        for(const r of (ga.strategies||[])){ const tr=document.createElement('tr');
-          const badge = r.passed ? '<span class="pos">PASS</span>' : '<span class="neg">FAIL</span>';
-          const failed = ((r.gate_a&&r.gate_a.failed_reasons)||[]).join(', ');
-          tr.innerHTML = `<td>${r.strategy_name}</td><td>${badge}</td><td>${r.oos_trade_count}</td>`+
-            `<td>${r.oos_net_profit}</td><td>${r.oos_profit_factor}</td><td>${r.oos_expectancy_r}</td>`+
-            `<td>${r.oos_max_drawdown_pct}</td><td class="muted">${failed}</td>`;
-          gb.append(tr); }
-        const cy = await get('/carry');
-        $('carry-meta').textContent = (cy.funding||cy.basis) ? cy.note
-          : 'no carry run yet — run scripts/run_funding_carry.py or scripts/run_basis_carry.py';
-        const cb=$('carry').querySelector('tbody'); cb.innerHTML='';
-        const pct = (v)=> v===null||v===undefined ? '—' : (parseFloat(v)*100).toFixed(2);
-        for(const r of [cy.funding, cy.basis]){ if(!r) continue; const tr=document.createElement('tr');
-          const edge = r.edge_positive ? '<span class="pos">YES</span>' : '<span class="neg">NO</span>';
-          const win = (r.window&&r.window[0]) ? `${r.window[0].slice(0,10)} → ${(r.window[1]||'').slice(0,10)}` : '';
-          const ai = (r.report&&r.report.all_in) || null;
-          const roc = ai ? pct(ai.return_on_capital) : '—';
-          const exc = ai ? `<span class="${parseFloat(ai.excess_over_risk_free)>=0?'pos':'neg'}">${pct(ai.excess_over_risk_free)}</span>` : '—';
-          tr.innerHTML = `<td>${r.report_type}</td><td>${edge}</td><td>${pct(r.net_annualized)}</td>`+
-            `<td>${pct(r.net_annualized_stress)}</td><td>${roc}</td><td>${exc}</td><td>${r.n_settlements}</td>`+
-            `<td>${r.years? parseFloat(r.years).toFixed(2):''}</td><td class="muted">${win}</td>`;
-          cb.append(tr); }
-        loadStrategies();
-        const ex = await get('/experiments?limit=50');
-        $('exp-meta').textContent = ex.experiments.length ? ex.note
-          : 'no experiments yet — pick a strategy + symbols and click Run experiment';
-        const xb=$('experiments').querySelector('tbody'); xb.innerHTML='';
-        for(const r of ex.experiments){ const tr=document.createElement('tr');
-          const sc = r.status==='completed'?'pos':(r.status==='failed'?'neg':'muted');
-          const win = (r.window&&r.window[0]) ? `${r.window[0].slice(0,10)} → ${(r.window[1]||'').slice(0,10)}` : (r.error||'');
-          const ncls = (r.net_profit!==null&&parseFloat(r.net_profit)>=0)?'pos':'neg';
-          const syms = (r.symbols||[]).join(',');
-          tr.innerHTML = `<td class="${sc}">${r.status}</td><td>${r.strategy_name}</td><td>${r.family}</td>`+
-            `<td class="muted">${syms}</td><td>${r.trade_count}</td>`+
-            `<td class="${r.net_profit!==null?ncls:''}">${r.net_profit??'—'}</td><td>${r.profit_factor??'—'}</td>`+
-            `<td>${r.expectancy_r??'—'}</td><td>${r.win_rate??'—'}</td><td>${r.max_drawdown_pct??'—'}</td>`+
-            `<td class="muted">${win}</td>`;
-          xb.append(tr); }
-        const runs = await get('/carry/runs?limit=25');
-        const rb=$('carry-runs').querySelector('tbody'); rb.innerHTML='';
-        for(const r of runs){ const tr=document.createElement('tr');
-          const sc = r.status==='completed'?'pos':(r.status==='failed'?'neg':'muted');
-          const win = (r.window&&r.window[0]) ? `${r.window[0].slice(0,10)} → ${(r.window[1]||'').slice(0,10)}` : (r.error||'');
-          const net = r.realized_net_pnl; const ncls = (net!==null&&parseFloat(net)>=0)?'pos':'neg';
-          tr.innerHTML = `<td class="${sc}">${r.status}</td><td>${r.symbol}</td><td>${r.opened}</td>`+
-            `<td>${r.unwound}</td><td>${r.funding_collected??'—'}</td><td>${r.fees_paid??'—'}</td>`+
-            `<td class="${net!==null?ncls:''}">${net??'—'}</td><td>${r.ending_equity??'—'}</td>`+
-            `<td class="muted">${win}</td><td class="muted">${(r.created_at||'').slice(0,19)}</td>`;
-          rb.append(tr); }
-        const t = await get('/trades?limit=25');
-        const tb=$('trades').querySelector('tbody'); tb.innerHTML='';
-        for(const x of t){ const tr=document.createElement('tr');
-          const cls = parseFloat(x.net_pnl)>=0?'pos':'neg';
-          tr.innerHTML = `<td>${x.closed_at||''}</td><td>${x.symbol}</td><td>${x.side}</td>`+
-            `<td>${x.trading_mode}</td><td>${x.quantity}</td>`+
-            `<td class="${cls}">${x.net_pnl}</td><td>${x.r_multiple||''}</td>`;
-          tb.append(tr); }
-      } catch(e){ console.error(e); }
-    }
-    refresh(); setInterval(refresh, 5000);
-  </script>
+    if(!days.length) el.innerHTML='<div class="muted">no closed trades yet</div>';
+  },
+  positions: async()=> table($('t-positions'),['symbol','side','quantity','entry_price','unrealized_pnl','realized_pnl','is_open','trading_mode'], await get('/positions')),
+  orders: async()=> table($('t-orders'),['created_at','symbol','side','order_type','status','quantity','price','trading_mode','client_order_id'], await get('/orders')),
+  fills: async()=> table($('t-fills'),['created_at','symbol','side','price','quantity','fee','trading_mode'], await get('/fills')),
+  signals: async()=> table($('t-signals'),['created_at','symbol','strategy_name','signal_type','regime','trading_mode'], await get('/signals')),
+  decisions: async()=> table($('t-decisions'),['created_at','symbol','strategy_name','action','side','regime','rationale'], await get('/decisions')),
+  logs: async()=> table($('t-logs'),['created_at','event_type','severity','message'], await get('/logs/recent?limit=80')),
+  audit: async()=> table($('t-audit'),['created_at','event_type','severity','message'], await get('/audit?limit=80')),
+  strategies: async()=>{ const rows=await get('/strategies');
+    table($('t-strategies'),['name','version','config_version','enabled','validation_status','allowed_trading_modes','symbols'],rows,
+      (c,r)=> c==='allowed_trading_modes'||c==='symbols' ? (r[c]||[]).join(',') : r[c]); },
+  config: async()=>{ const c=await get('/config'); const rows=Object.entries(c).map(([k,v])=>({k, v:typeof v==='object'?JSON.stringify(v):String(v)}));
+    table($('t-config'),['k','v'],rows,(col,r)=> col==='k'?r.k:r.v); },
+  experiments: loadExperiments,
+  carry: loadCarry,
+  gatea: loadGateA,
+  controls: async()=>{},
+};
+
+async function loadTrades(){
+  const q=new URLSearchParams(); const g=(id)=>$(id).value.trim();
+  if(g('f-start'))q.set('start',g('f-start')); if(g('f-end'))q.set('end',g('f-end'));
+  if(g('f-symbol'))q.set('symbol',g('f-symbol')); if(g('f-side'))q.set('side',g('f-side')); if(g('f-mode'))q.set('mode',g('f-mode'));
+  q.set('limit','200');
+  const rows=await get('/trades?'+q.toString());
+  table($('trades'),['closed_at','symbol','side','strategy','mode','qty','entry','exit','net_pnl','R','regime'],rows,(c,r)=>{
+    const m={closed_at:r.closed_at,symbol:r.symbol,side:r.side,strategy:r.strategy_name,mode:r.trading_mode,qty:r.quantity,entry:r.entry_price,exit:r.exit_price,R:r.r_multiple,regime:r.regime};
+    if(c==='net_pnl')return `<span class="${cls(r.net_pnl)}">${r.net_pnl}</span>`; return m[c];
+  });
+}
+
+let _stratLoaded=false;
+async function loadExperiments(){
+  if(!_stratLoaded){ try{ const j=await get('/strategies/families'); const sel=$('exp-strategy'); sel.innerHTML='';
+    for(const s of j.strategies){ const o=document.createElement('option'); o.value=s.name; o.textContent=`${s.name} (${s.family})`; sel.append(o);} _stratLoaded=true;}catch(e){} }
+  const ex=await get('/experiments?limit=100');
+  $('exp-meta').textContent = ex.experiments.length?ex.note:'no experiments yet — pick a strategy + symbols and Run.';
+  table($('experiments').querySelector('tbody')?$('experiments'):$('experiments'),
+    ['status','strategy','family','symbols','trades','net','PF','exp_R','win%','maxDD%','window'], ex.experiments, (c,r)=>{
+    if(c==='strategy')return r.strategy_name; if(c==='symbols')return `<span class="muted">${(r.symbols||[]).join(',')}</span>`;
+    if(c==='trades')return r.trade_count; if(c==='net')return `<span class="${cls(r.net_profit)}">${money(r.net_profit)}</span>`;
+    if(c==='PF')return money(r.profit_factor); if(c==='exp_R')return money(r.expectancy_r);
+    if(c==='win%')return pct(r.win_rate); if(c==='maxDD%')return money(r.max_drawdown_pct);
+    if(c==='window'){const w=r.window; return `<span class="muted">${w&&w[0]?w[0].slice(0,10)+' → '+(w[1]||'').slice(0,10):(r.error||'')}</span>`;}
+    if(c==='status')return `<span class="${r.status==='completed'?'pos':(r.status==='failed'?'neg':'muted')}">${r.status}</span>`;
+    return r[c];
+  });
+}
+async function runExperiment(){
+  const el=$('exp-status'); el.textContent='launching…'; const strat=$('exp-strategy').value; const syms=encodeURIComponent($('exp-symbols').value);
+  try{ const r=await fetch(`/experiments/run?strategy=${strat}&symbols=${syms}`,{method:'POST'}); const j=await r.json();
+    el.textContent=r.ok?('queued '+(j.run_id||'').slice(0,8)+' (background; refreshing…)'):('error: '+(j.detail||r.status));
+  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2000);
+}
+
+async function loadCarry(){
+  const cy=await get('/carry');
+  $('carry-meta').textContent=(cy.funding||cy.basis)?cy.note:'no carry research yet — run scripts or the carry-runs button';
+  const cb=$('carry').querySelector('tbody'); cb.innerHTML='';
+  for(const r of [cy.funding,cy.basis]){ if(!r)continue; const ai=(r.report&&r.report.all_in)||null;
+    const win=(r.window&&r.window[0])?`${r.window[0].slice(0,10)} → ${(r.window[1]||'').slice(0,10)}`:'';
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td>${r.report_type}</td><td class="${r.edge_positive?'pos':'neg'}">${r.edge_positive?'YES':'NO'}</td>`+
+      `<td>${pct(r.net_annualized)}</td><td>${pct(r.net_annualized_stress)}</td>`+
+      `<td>${ai?pct(ai.return_on_capital):'—'}</td><td class="${ai?cls(ai.excess_over_risk_free):''}">${ai?pct(ai.excess_over_risk_free):'—'}</td>`+
+      `<td>${r.n_settlements}</td><td>${r.years?parseFloat(r.years).toFixed(2):''}</td><td class="muted">${win}</td>`;
+    cb.append(tr);
+  }
+  const runs=await get('/carry/runs?limit=25'); const rb=$('carry-runs').querySelector('tbody'); rb.innerHTML='';
+  for(const r of runs){ const win=(r.window&&r.window[0])?`${r.window[0].slice(0,10)} → ${(r.window[1]||'').slice(0,10)}`:(r.error||'');
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td class="${r.status==='completed'?'pos':(r.status==='failed'?'neg':'muted')}">${r.status}</td><td>${r.symbol}</td>`+
+      `<td>${r.opened}</td><td>${r.unwound}</td><td>${r.funding_collected??'—'}</td><td>${r.fees_paid??'—'}</td>`+
+      `<td class="${r.realized_net_pnl!==null?cls(r.realized_net_pnl):''}">${r.realized_net_pnl??'—'}</td><td>${r.ending_equity??'—'}</td>`+
+      `<td class="muted">${win}</td><td class="muted">${(r.created_at||'').slice(0,19)}</td>`;
+    rb.append(tr);
+  }
+}
+async function runCarry(){ const el=$('carry-run-status'); el.textContent='launching…';
+  try{ const r=await fetch('/carry/run?symbol=ETHUSDT',{method:'POST'}); const j=await r.json();
+    el.textContent='queued '+(j.run_id||'').slice(0,8)+' (background; refreshing…)'; }catch(e){ el.textContent='failed: '+e; } setTimeout(loadCarry,1500);
+}
+
+async function loadGateA(){
+  const ga=await get('/gate-a');
+  $('gatea-meta').textContent=ga.run_id?`run ${ga.run_id} · ${ga.symbol||''} ${ga.timeframe||''} · passed ${ga.overall.passed}/${ga.overall.total} · ${ga.note}`:'no Gate A run yet';
+  const gb=$('gatea').querySelector('tbody'); gb.innerHTML='';
+  for(const r of (ga.strategies||[])){ const failed=((r.gate_a&&r.gate_a.failed_reasons)||[]).join(', ');
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td>${r.strategy_name}</td><td class="${r.passed?'pos':'neg'}">${r.passed?'PASS':'FAIL'}</td>`+
+      `<td>${r.oos_trade_count}</td><td class="${cls(r.oos_net_profit)}">${r.oos_net_profit}</td><td>${r.oos_profit_factor}</td>`+
+      `<td>${r.oos_expectancy_r}</td><td>${r.oos_max_drawdown_pct}</td><td class="muted">${failed}</td>`;
+    gb.append(tr);
+  }
+}
+async function ctl(a){ $('ctl-status').textContent='…'; await fetch('/bot/'+a,{method:'POST'}); $('ctl-status').textContent=a+' done'; loadTopbar(); }
+
+// init
+(async()=>{
+  await loadTopbar(); show('overview');
+  setInterval(()=>{ loadTopbar(); if(['overview','experiments','carry'].includes(CURRENT)) loadPage(CURRENT); }, 6000);
+})();
+</script>
 </body>
 </html>
