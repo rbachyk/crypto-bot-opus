@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import pairwise
 
 from crypto_trading_bot.domain.market_data import Kline, Timeframe, ensure_utc
 
@@ -57,7 +58,7 @@ def find_gaps(klines: Iterable[Kline], timeframe: Timeframe) -> list[Gap]:
     ordered = dedupe_klines(klines)
     step_ms = timeframe.milliseconds
     gaps: list[Gap] = []
-    for current, nxt in zip(ordered, ordered[1:], strict=False):
+    for current, nxt in pairwise(ordered):
         delta_ms = int((nxt.open_time - current.open_time).total_seconds() * 1000)
         if delta_ms > step_ms:
             missing = delta_ms // step_ms - 1

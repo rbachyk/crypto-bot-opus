@@ -53,7 +53,9 @@ class HistoricalKlineDownloader:
         page_limit: int = 1000,
         max_pages: int = 1000,
     ) -> DownloadResult:
-        tf = timeframe if isinstance(timeframe, Timeframe) else Timeframe.from_string(str(timeframe))
+        tf = (
+            timeframe if isinstance(timeframe, Timeframe) else Timeframe.from_string(str(timeframe))
+        )
         step_ms = tf.milliseconds
 
         cursor = start
@@ -62,9 +64,7 @@ class HistoricalKlineDownloader:
         last_open_time: datetime | None = None
 
         for _ in range(max_pages):
-            batch = self.client.fetch_klines(
-                symbol, tf, start=cursor, end=end, limit=page_limit
-            )
+            batch = self.client.fetch_klines(symbol, tf, start=cursor, end=end, limit=page_limit)
             # Drop anything we have already advanced past to avoid loops on a
             # provider that returns an inclusive boundary candle.
             if last_open_time is not None:

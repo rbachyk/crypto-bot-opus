@@ -11,8 +11,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from datetime import datetime
 
-from crypto_trading_bot.data.repository import MarketKlineRepository, kline_to_domain
 from crypto_trading_bot.data.quality import dedupe_klines
+from crypto_trading_bot.data.repository import MarketKlineRepository, kline_to_domain
 from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
 
 

@@ -173,7 +173,5 @@ class MarketKlineRepository:
         )
         return self.session.scalars(stmt).first()
 
-    def count(
-        self, exchange: Exchange | str, symbol: str, timeframe: Timeframe | str
-    ) -> int:
+    def count(self, exchange: Exchange | str, symbol: str, timeframe: Timeframe | str) -> int:
         return len(self.get_range(exchange, symbol, timeframe))
