@@ -18,6 +18,7 @@ from crypto_trading_bot.portfolio.risk_manager import (
     PortfolioRiskConfig,
     PortfolioRiskManager,
     PortfolioState,
+    remaining_risk_at_stop,
 )
 from crypto_trading_bot.portfolio.symbol_config import (
     SymbolConfig,
@@ -39,4 +40,5 @@ __all__ = [
     "build_symbol_registry",
     "build_symbol_registry_from_settings",
     "planned_risk_amount",
+    "remaining_risk_at_stop",
 ]

@@ -38,29 +38,82 @@ _ZERO = Decimal("0")
 _HUNDRED = Decimal("100")
 
 
+def remaining_risk_at_stop(
+    side: PositionSide, *, entry: Decimal, stop: Decimal, quantity: Decimal
+) -> Decimal:
+    """Remaining risk-at-stop ($) for an open position given its *current* stop.
+
+    A position whose stop has been trailed to breakeven or better is **out of risk**: a long
+    with ``stop >= entry`` (or a short with ``stop <= entry``) returns ``0``. This is what lets
+    a risk-free position stop consuming the portfolio risk budget (and the at-risk position
+    cap), so new entries can open while total *at-risk* exposure stays within the limit. It can
+    only ever lower a position's risk to zero — never raise it (no escalation).
+    """
+    if quantity <= 0:
+        return _ZERO
+    if side == PositionSide.long:
+        return quantity * max(_ZERO, entry - stop)
+    return quantity * max(_ZERO, stop - entry)
+
+
 @dataclass(frozen=True)
 class PortfolioRiskConfig:
     """Conservative portfolio-level caps (percent of equity / counts)."""
 
     max_total_risk_pct: Decimal = Decimal("1.5")  # total open risk-at-stop across symbols
-    max_total_positions: int = 1  # conservative default preserves single-position behavior
+    # Cap on **at-risk** open positions. Positions trailed to breakeven+ are out of risk and do
+    # NOT count, so more can be opened while total at-risk exposure stays within the caps.
+    max_total_positions: int = 1
+    # Hard ceiling on ALL open positions (at-risk or risk-free) — an operational/margin cap so
+    # risk-free positions cannot stack without bound.
+    max_total_open_positions: int = 5
     max_correlated_risk_pct: Decimal = Decimal("1.0")  # same group + same direction cap
 
     def __post_init__(self) -> None:
         if self.max_total_positions < 1:
             raise ValueError("max_total_positions must be >= 1")
+        if self.max_total_open_positions < self.max_total_positions:
+            raise ValueError("max_total_open_positions must be >= max_total_positions")
         if self.max_total_risk_pct <= 0:
             raise ValueError("max_total_risk_pct must be positive")
 
 
 @dataclass(frozen=True)
 class OpenPositionRisk:
-    """A currently-open position's contribution to portfolio exposure."""
+    """A currently-open position's contribution to portfolio exposure.
+
+    ``risk_amount`` is the position's *remaining* risk-at-stop in dollars — ``0`` once the stop
+    is at breakeven or better. Build it from a live stop with :meth:`from_stop` so a trailed /
+    scaled-out position correctly reports zero risk.
+    """
 
     symbol: str
     side: PositionSide
-    risk_amount: Decimal  # risk-at-stop ($)
+    risk_amount: Decimal  # remaining risk-at-stop ($); 0 == out of risk (BE+)
     correlation_group: str = "crypto_major"
+
+    @property
+    def is_at_risk(self) -> bool:
+        return self.risk_amount > _ZERO
+
+    @classmethod
+    def from_stop(
+        cls,
+        symbol: str,
+        side: PositionSide,
+        *,
+        entry: Decimal,
+        stop: Decimal,
+        quantity: Decimal,
+        correlation_group: str = "crypto_major",
+    ) -> OpenPositionRisk:
+        """Build from the position's current stop; BE+ → ``risk_amount == 0``."""
+        return cls(
+            symbol=symbol,
+            side=side,
+            risk_amount=remaining_risk_at_stop(side, entry=entry, stop=stop, quantity=quantity),
+            correlation_group=correlation_group,
+        )
 
 
 @dataclass(frozen=True)
@@ -73,6 +126,10 @@ class PortfolioState:
 
     def positions_for(self, symbol: str) -> int:
         return sum(1 for p in self.open_positions if p.symbol == symbol)
+
+    def at_risk_count(self) -> int:
+        """Number of open positions that still carry risk (BE+ positions excluded)."""
+        return sum(1 for p in self.open_positions if p.is_at_risk)
 
     def total_risk(self) -> Decimal:
         return sum((p.risk_amount for p in self.open_positions), _ZERO)
@@ -201,9 +258,19 @@ class PortfolioRiskManager:
             return wrap(
                 self._reject(proposal, RejectReason.max_symbol_positions, "symbol position cap")
             )
-        if len(portfolio.open_positions) >= cfg.max_total_positions:
+        # At-risk cap: breakeven+ positions are out of risk and do not consume a slot.
+        if portfolio.at_risk_count() >= cfg.max_total_positions:
             return wrap(
-                self._reject(proposal, RejectReason.too_many_positions, "portfolio position cap")
+                self._reject(
+                    proposal, RejectReason.too_many_positions, "portfolio at-risk position cap"
+                )
+            )
+        # Operational ceiling on ALL open positions (risk-free included).
+        if len(portfolio.open_positions) >= cfg.max_total_open_positions:
+            return wrap(
+                self._reject(
+                    proposal, RejectReason.too_many_positions, "portfolio total position cap"
+                )
             )
 
         # --- 4. Deterministic per-trade sizing (final sizing authority) ---
