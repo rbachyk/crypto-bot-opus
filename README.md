@@ -399,6 +399,28 @@ docker compose --env-file .env.opus down            # stop (keeps the pgdata vol
 withdrawal permission). See [`docs/deployment_vps.md`](docs/deployment_vps.md) and
 [`docs/vps_caddy_cloudflare.md`](docs/vps_caddy_cloudflare.md).
 
+### Run scripts in Docker (no local Postgres)
+
+To use the **Dockerized** Postgres for research jobs instead of a local install, a
+profile-gated `tools` service runs any project script on the internal compose network
+(Postgres is **never** published to the host), with your local `data/` CSVs mounted
+read-only. Bring the stack up, then run Gate A in Docker:
+
+```bash
+cp .env.opus.example .env.opus                      # set POSTGRES_PASSWORD + dashboard auth
+make up                                              # postgres + migrate + dashboard (all in docker)
+
+# Gate A on your CSVs, stored in the Dockerized DB + shown at /gate-a:
+make gate-a ARGS="--symbol ETHUSDT --timeframe 15m --csv-file data/ETHUSDT_15m_linear.csv"
+
+# any script: make tools ARGS="scripts/run_gate_a.py --help"
+curl -fsS -u admin:<pw> http://127.0.0.1:8503/gate-a   # results on the dashboard
+```
+
+The `tools` service is **not** started by `up` and exposes **no** host port; it reaches
+Postgres at `postgres:5432` on the internal network. (Equivalent raw form:
+`docker compose --profile tools run --rm tools python scripts/run_gate_a.py …`.)
+
 ## License
 
 Proprietary — all rights reserved.

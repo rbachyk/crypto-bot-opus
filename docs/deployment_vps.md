@@ -12,6 +12,12 @@
 | `postgres` | `postgres:16-alpine` | **none** (internal only) | persistent DB (`pgdata` volume) |
 | `migrate` | `Dockerfile` | — | one-shot `alembic upgrade head`, then exits |
 | `dashboard` | `Dockerfile` | **`127.0.0.1:8503`** | FastAPI dashboard **+ read API** (one app) |
+| `tools` | `Dockerfile` | **none** (profile `tools`) | on-demand script runner (e.g. Gate A); not started by `up` |
+
+The `tools` service lets research/ops scripts run **in Docker** against the internal
+Postgres (no local Postgres, no published DB port). It mounts the host `./data` (CSVs)
+read-only. Invoke via `make gate-a ARGS="…"` / `make tools ARGS="…"` or
+`docker compose --profile tools run --rm tools python scripts/<name>.py …`.
 
 The dashboard service serves both the API and the HTML dashboard. `API_PORT` (8003)
 is reserved for a **(planned)** separate API service; when added it must also bind

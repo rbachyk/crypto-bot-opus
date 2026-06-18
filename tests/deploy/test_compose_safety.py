@@ -75,3 +75,13 @@ def test_compose_has_no_hardcoded_secrets() -> None:
 def test_dockerfile_runs_as_non_root() -> None:
     dockerfile = (_ROOT / "Dockerfile").read_text()
     assert "USER appuser" in dockerfile
+
+
+def test_tools_service_is_profile_gated_internal_and_unpublished() -> None:
+    # The on-demand `tools` runner must not start with `up`, must not publish a host
+    # port, must talk to the INTERNAL postgres, and must mount local CSVs read-only.
+    tools = _compose()["services"]["tools"]
+    assert tools.get("profiles") == ["tools"]  # not started by `up`
+    assert "ports" not in tools or tools["ports"] == []  # no host port
+    assert "@postgres:5432/" in tools["environment"]["DATABASE_URL"]  # internal network
+    assert any(str(v).startswith("./data:") and ":ro" in str(v) for v in tools["volumes"])

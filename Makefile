@@ -3,7 +3,7 @@
 ENV_FILE ?= .env.opus
 COMPOSE  := docker compose --env-file $(ENV_FILE)
 
-.PHONY: help test lint typecheck check build up down ps logs migrate health backup restore
+.PHONY: help test lint typecheck check build up down ps logs migrate health backup restore gate-a tools
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -30,6 +30,14 @@ logs:       ## follow logs (all services)
 	$(COMPOSE) logs -f
 migrate:    ## run database migrations to head
 	$(COMPOSE) run --rm migrate
+
+# --- run scripts IN docker (no local Postgres needed) ------------------------
+gate-a:     ## Gate A in docker: make gate-a ARGS="--timeframe 15m --csv-file data/ETHUSDT_15m_linear.csv"
+	$(COMPOSE) --profile tools build tools
+	$(COMPOSE) --profile tools run --rm tools python scripts/run_gate_a.py $(ARGS)
+tools:      ## run any project script in docker: make tools ARGS="scripts/run_gate_a.py --help"
+	$(COMPOSE) --profile tools build tools
+	$(COMPOSE) --profile tools run --rm tools python $(ARGS)
 health:     ## curl the local (localhost-only) health endpoint
 	curl -fsS http://127.0.0.1:8503/health && echo
 backup:     ## dump the database to backups/
