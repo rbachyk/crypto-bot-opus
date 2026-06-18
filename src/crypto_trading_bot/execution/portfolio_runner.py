@@ -22,10 +22,11 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from crypto_trading_bot.backtest.models import BacktestTrade
 from crypto_trading_bot.domain.enums import PositionSide, TradingMode
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.broker import SimulatedBroker
-from crypto_trading_bot.execution.models import OrderIntent, SimPosition
+from crypto_trading_bot.execution.models import ClosedEconomics, OrderIntent, SimPosition
 from crypto_trading_bot.portfolio.risk_manager import (
     OpenPositionRisk,
     PortfolioRiskManager,
@@ -75,6 +76,8 @@ class PortfolioRunResult:
     starting_equity: Decimal = Decimal("100")
     ending_equity: Decimal = Decimal("100")
     realized_pnl: Decimal = _ZERO
+    # Combined closed trades across all symbols (for the canonical multi-symbol metrics).
+    trades: list[BacktestTrade] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,10 +136,13 @@ class PortfolioPaperRunner:
                 if broker.has_position():
                     resolution = broker.resolve_exit(candle, i)
                     if resolution is not None:
+                        pos = broker.position
                         closed = broker.close_position(resolution, bar_index=i)
                         self._equity += closed.net_pnl
                         result.realized_pnl += closed.net_pnl
                         result.closed += 1
+                        if pos is not None:
+                            result.trades.append(self._to_trade(symbol, pos, closed, candle))
                 if (
                     broker.has_position()
                     and broker.position is not None
@@ -217,6 +223,37 @@ class PortfolioPaperRunner:
     def _account_state(self) -> AccountState:
         # Counts/risk are enforced via PortfolioState; the engine's own count check is left at 0.
         return AccountState(equity=self._equity, available_balance=self._equity)
+
+    @staticmethod
+    def _to_trade(
+        symbol: str, pos: SimPosition, closed: ClosedEconomics, candle: Kline
+    ) -> BacktestTrade:
+        """Build a full :class:`BacktestTrade` from a closed position (for combined metrics)."""
+        return BacktestTrade(
+            symbol=symbol,
+            timeframe=str(candle.timeframe),
+            side=pos.side.value,
+            entry_time=pos.entry_time,
+            exit_time=candle.open_time,
+            entry_price=closed.entry_fill,
+            exit_price=closed.exit_fill,
+            quantity=closed.quantity,
+            stop_loss=pos.stop,
+            take_profit=pos.target if pos.target is not None else pos.entry_ref,
+            gross_pnl=closed.gross_pnl,
+            fees=closed.fees,
+            slippage_cost=closed.slippage_cost,
+            spread_cost=closed.spread_cost,
+            net_pnl=closed.net_pnl,
+            initial_risk=closed.initial_risk,
+            r_multiple=closed.r_multiple,
+            planned_rr=closed.planned_rr,
+            realized_rr=closed.realized_rr,
+            bars_held=closed.bars_held,
+            exit_reason=closed.exit_reason,
+            ambiguous=closed.ambiguous,
+            strategy_name=pos.strategy_name or "",
+        )
 
     def _intent(
         self, symbol: str, signal: Any, candle: Kline, quantity: Decimal, index: int
