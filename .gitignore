@@ -11,7 +11,8 @@ __pycache__/
 
 .DS_Store
 
-data/
+# Root-only market-data dir (CSV dumps); must NOT match the src/crypto_trading_bot/data package.
+/data/
 logs/
 backups/
 *.db
