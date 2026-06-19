@@ -32,7 +32,7 @@ def build_parser(mode: str) -> argparse.ArgumentParser:
     parser.add_argument("--source", choices=["db", "fixture"], default="db")
     parser.add_argument("--fixture-file", default=None)
     parser.add_argument("--symbol", default="ETHUSDT")
-    parser.add_argument("--timeframe", default="1m", choices=[t.value for t in Timeframe])
+    parser.add_argument("--timeframe", default="5m", choices=[t.value for t in Timeframe])
     parser.add_argument("--exchange", default="bybit")
     parser.add_argument("--start", default=None)
     parser.add_argument("--end", default=None)
