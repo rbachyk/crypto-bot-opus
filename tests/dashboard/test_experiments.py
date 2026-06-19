@@ -496,6 +496,78 @@ def test_recover_resubmits_previously_running_job_first(fresh_db: Database) -> N
     assert set(order) == {"q_old", "the_running_one", "q_new"}
 
 
+# --- pause / resume worker ----------------------------------------------------
+
+
+def _status(db: Database, inst: str, run_id: str) -> str:
+    with db.session() as session:
+        exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=inst)
+        assert exp is not None
+        return exp.status
+
+
+def test_scheduler_pause_resume_toggle() -> None:
+    s = ExperimentScheduler(inline=False)
+    assert s.is_paused() is False
+    s.pause()
+    assert s.is_paused() is True
+    s.resume()
+    assert s.is_paused() is False
+
+
+def test_pause_route_persists_flag(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    assert client.get("/experiments", auth=AUTH).json()["paused"] is False
+    assert client.post("/experiments/pause", auth=AUTH).json()["paused"] is True
+    assert client.get("/experiments", auth=AUTH).json()["paused"] is True
+    assert client.post("/experiments/resume", auth=AUTH).json()["paused"] is False
+    assert client.get("/experiments", auth=AUTH).json()["paused"] is False
+
+
+def test_pause_route_requires_auth(fresh_db: Database) -> None:
+    assert _client(fresh_db).post("/experiments/pause").status_code == 401
+
+
+def test_paused_worker_holds_jobs_until_resumed(fresh_db: Database) -> None:
+    settings = make_settings()
+    inst = settings.bot_instance_id
+    scheduler = ExperimentScheduler(fetch=_fetch(), inline=False)
+    scheduler.pause()
+    run_id = _queue(fresh_db, inst, strategy="ma_trend_pullback", symbols=["BTCUSDT"])
+    scheduler.schedule(
+        database=fresh_db, settings=settings, run_id=run_id,
+        spec=ExperimentSpec(strategy_name="ma_trend_pullback", symbols=["BTCUSDT"]),
+    )
+    time.sleep(0.6)
+    assert _status(fresh_db, inst, run_id) == "queued"  # held while paused
+
+    scheduler.resume()
+    deadline = time.time() + 15
+    while time.time() < deadline and _status(fresh_db, inst, run_id) == "queued":
+        time.sleep(0.2)
+    assert _status(fresh_db, inst, run_id) == "completed"  # ran after resume
+
+
+def test_boot_restores_pause_and_holds_recovered_jobs(fresh_db: Database) -> None:
+    from crypto_trading_bot.db.repositories import BotControlStateRepository
+
+    settings = make_settings(dashboard_auth_password="secret")
+    inst = settings.bot_instance_id
+    with fresh_db.session() as session:
+        BotControlStateRepository(session).set_flags(
+            bot_instance_id=inst, experiments_paused=True
+        )
+    _seed(fresh_db, inst, "orphan", "running")
+    scheduler = ExperimentScheduler(fetch=_fetch(), inline=False)
+    create_app(
+        settings, database=fresh_db, experiment_scheduler=scheduler, recover_interrupted=True
+    )
+
+    assert scheduler.is_paused() is True  # pause restored from the DB on boot
+    time.sleep(0.6)
+    assert _status(fresh_db, inst, "orphan") == "queued"  # re-queued but held, not run
+
+
 # --- cancellation + serial worker --------------------------------------------
 
 

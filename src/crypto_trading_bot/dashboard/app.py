@@ -27,6 +27,7 @@ from crypto_trading_bot.dashboard.experiment_jobs import (
 from crypto_trading_bot.dashboard.service import DashboardService
 from crypto_trading_bot.db.base import new_id
 from crypto_trading_bot.db.models import CarryRun, StrategyExperiment
+from crypto_trading_bot.db.repositories import BotControlStateRepository
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.market_data import Timeframe
 from crypto_trading_bot.strategies.factory import (
@@ -67,9 +68,17 @@ def create_app(
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     carry_scheduler = carry_run_scheduler or CarryRunScheduler()
     exp_scheduler = experiment_scheduler or ExperimentScheduler()
+    # Restore a durable pause BEFORE recovery so re-queued jobs don't start until resumed.
+    with database.session() as _s:
+        _paused = BotControlStateRepository(_s).experiments_paused(
+            bot_instance_id=settings.bot_instance_id
+        )
+    if _paused:
+        exp_scheduler.pause()
     # On a real boot (prod entrypoint), re-queue jobs orphaned by the previous restart so a
     # redeploy self-heals instead of leaving an experiment stuck "running" forever. Off by
-    # default so tests that seed running/queued rows aren't disturbed.
+    # default so tests that seed running/queued rows aren't disturbed. A paused worker keeps the
+    # recovered jobs queued until the user resumes — that's how a pause survives a redeploy.
     if recover_interrupted:
         recover_interrupted_experiments(database, settings, exp_scheduler)
 
@@ -466,6 +475,19 @@ def create_app(
         # Authenticated control: cancel every still-queued experiment. A job already running is
         # left to finish, so the reported status never overstates what actually stopped.
         return svc.cancel_pending_experiments()
+
+    @app.post("/experiments/pause", dependencies=[Depends(require_auth)])
+    def experiments_pause(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        # Stop starting new backtests (the in-flight one finishes); durable across redeploys.
+        svc.set_experiments_paused(True)
+        exp_scheduler.pause()
+        return {"paused": True}
+
+    @app.post("/experiments/resume", dependencies=[Depends(require_auth)])
+    def experiments_resume(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        svc.set_experiments_paused(False)
+        exp_scheduler.resume()
+        return {"paused": False}
 
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(

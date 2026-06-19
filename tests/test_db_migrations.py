@@ -92,6 +92,18 @@ def test_trading_sessions_table_and_session_tags(tmp_path: Path) -> None:
     assert "session_id" in order_cols
 
 
+def test_experiments_paused_column_present(tmp_path: Path) -> None:
+    # 0013: durable experiment-worker pause flag.
+    url = _sqlite_url(tmp_path)
+    command.upgrade(alembic_config(url), "head")
+    engine = create_engine(url)
+    try:
+        cols = {c["name"] for c in inspect(engine).get_columns("bot_control_state")}
+    finally:
+        engine.dispose()
+    assert "experiments_paused" in cols
+
+
 def test_downgrade_drops_all_tables(tmp_path: Path) -> None:
     url = _sqlite_url(tmp_path)
     cfg = alembic_config(url)

@@ -646,6 +646,7 @@ class DashboardService:
         ]
         return {
             "experiments": rows,
+            "paused": self.control.experiments_paused(bot_instance_id=self.instance),
             "note": "research/comparison only — a good result does NOT enable demo/live",
         }
 
@@ -686,6 +687,19 @@ class DashboardService:
         """Cancel every still-``queued`` experiment (running jobs finish); returns the count."""
         cancelled = self.experiments.cancel_pending(bot_instance_id=self.instance)
         return {"cancelled": cancelled}
+
+    def set_experiments_paused(self, paused: bool) -> dict[str, Any]:
+        """Durably pause/resume the experiment worker (survives restarts) + audit it."""
+        self.control.set_flags(bot_instance_id=self.instance, experiments_paused=paused)
+        self.audit.record(
+            bot_instance_id=self.instance,
+            event_type="experiments_pause" if paused else "experiments_resume",
+            message=("experiment worker paused" if paused else "experiment worker resumed"),
+            severity="info",
+            trading_mode=self.settings.trading_mode.value,
+            context={"source": "dashboard"},
+        )
+        return {"paused": paused}
 
     def control_state(self) -> dict[str, Any]:
         return serialize_row(self.control.get_or_create(bot_instance_id=self.instance))

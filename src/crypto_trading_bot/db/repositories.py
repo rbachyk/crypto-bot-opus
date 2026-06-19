@@ -403,6 +403,7 @@ class BotControlStateRepository(BaseRepository[BotControlState]):
         bot_instance_id: str,
         new_entries_paused: bool | None = None,
         emergency_stop_active: bool | None = None,
+        experiments_paused: bool | None = None,
         flatten_requested: bool = False,
     ) -> BotControlState:
         state = self.get_or_create(bot_instance_id=bot_instance_id)
@@ -411,6 +412,11 @@ class BotControlStateRepository(BaseRepository[BotControlState]):
             changes["new_entries_paused"] = new_entries_paused
         if emergency_stop_active is not None:
             changes["emergency_stop_active"] = emergency_stop_active
+        if experiments_paused is not None:
+            changes["experiments_paused"] = experiments_paused
         if flatten_requested:
             changes["flatten_requested_at"] = _utcnow()
         return self.update(state, **changes)
+
+    def experiments_paused(self, *, bot_instance_id: str) -> bool:
+        return bool(self.get_or_create(bot_instance_id=bot_instance_id).experiments_paused)

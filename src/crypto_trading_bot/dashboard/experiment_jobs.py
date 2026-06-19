@@ -323,6 +323,20 @@ class ExperimentScheduler:
         self._queue: queue.Queue[_Job] = queue.Queue()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
+        # Set = running; cleared = paused. The worker blocks here before starting each job, so a
+        # pause stops *new* backtests (the in-flight one finishes) and the queue is preserved.
+        self._running = threading.Event()
+        self._running.set()
+
+    def pause(self) -> None:
+        self._running.clear()
+
+    def resume(self) -> None:
+        self._running.set()
+        self._ensure_worker()  # restart the worker if it had drained/exited
+
+    def is_paused(self) -> bool:
+        return not self._running.is_set()
 
     def schedule(
         self, *, database: Database, settings: Settings, run_id: str, spec: ExperimentSpec
@@ -344,10 +358,16 @@ class ExperimentScheduler:
 
     def _loop(self) -> None:
         while True:
+            # Block here while paused (so no new job starts), but stay alive to resume.
+            if not self._running.wait(timeout=1.0):
+                continue
             try:
                 job = self._queue.get(timeout=1.0)
             except queue.Empty:
-                return  # drained — exit; a later schedule() restarts the worker
+                return  # drained — exit; a later schedule()/resume() restarts the worker
+            if not self._running.is_set():  # paused after we pulled — put it back, don't run
+                self._queue.put(job)
+                continue
             try:
                 self._run(job)
             finally:

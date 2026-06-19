@@ -471,6 +471,8 @@ class BotControlState(RecordBase):
 
     new_entries_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     emergency_stop_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Pauses the experiment worker (no new backtests start); durable across restarts.
+    experiments_paused: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     flatten_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
