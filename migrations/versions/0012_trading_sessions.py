@@ -16,6 +16,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
+from crypto_trading_bot.db.types import DecimalType
+
 revision: str = "0012_trading_sessions"
 down_revision: str | None = "0011_experiment_progress"
 branch_labels: str | Sequence[str] | None = None
@@ -49,14 +51,16 @@ def upgrade() -> None:
         sa.Column("config_version", sa.String(32)),
         sa.Column("symbols", sa.JSON()),
         sa.Column("timeframe", sa.String(8)),
-        sa.Column("starting_equity", sa.String()),
-        sa.Column("ending_equity", sa.String()),
+        sa.Column("starting_equity", DecimalType()),
+        sa.Column("ending_equity", DecimalType()),
         sa.Column("started_at", sa.DateTime(timezone=True)),
         sa.Column("ended_at", sa.DateTime(timezone=True)),
         sa.Column("notes", sa.String(512)),
     )
     op.create_index("ix_trading_sessions_bot_instance_id", "trading_sessions", ["bot_instance_id"])
-    op.create_index("ix_trading_sessions_session_id", "trading_sessions", ["session_id"], unique=True)
+    op.create_index(
+        "ix_trading_sessions_session_id", "trading_sessions", ["session_id"], unique=True
+    )
     op.create_index("ix_trading_sessions_trading_mode", "trading_sessions", ["trading_mode"])
     op.create_index("ix_trading_sessions_status", "trading_sessions", ["status"])
 
