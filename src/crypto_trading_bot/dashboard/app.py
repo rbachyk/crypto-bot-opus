@@ -494,8 +494,11 @@ def create_app(
 
     @app.post("/experiments/clear", dependencies=[Depends(require_auth)])
     def experiments_clear(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
-        # Delete every experiment row (empties the queue; a running job aborts). Irreversible.
-        return svc.clear_all_experiments()
+        # Delete every experiment row (empties the queue; a running job aborts), then un-pause the
+        # worker so the cleared queue is ready for new runs. Irreversible.
+        result = svc.clear_all_experiments()
+        exp_scheduler.resume()
+        return result
 
     @app.post("/experiments/pause", dependencies=[Depends(require_auth)])
     def experiments_pause(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:

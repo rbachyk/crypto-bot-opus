@@ -689,8 +689,9 @@ class DashboardService:
         return {"cancelled": cancelled}
 
     def clear_all_experiments(self) -> dict[str, Any]:
-        """Delete every experiment row (empties the queue; a running one aborts)."""
+        """Delete every experiment row and un-pause (a cleared queue is ready to run)."""
         deleted = self.experiments.delete_all(bot_instance_id=self.instance)
+        self.control.set_flags(bot_instance_id=self.instance, experiments_paused=False)
         return {"deleted": deleted}
 
     def set_experiments_paused(self, paused: bool) -> dict[str, Any]:
