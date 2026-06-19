@@ -78,6 +78,24 @@ def _series(symbol: str, base: int, n: int) -> list[Kline]:
     return [_k(symbol, i, str(base + i)) for i in range(n)]
 
 
+def test_oos_reports_monotonic_progress_to_one() -> None:
+    eth = _series("ETHUSDT", 100, 60)
+    btc = _series("BTCUSDT", 200, 60)
+    seen: list[float] = []
+    run_multi_symbol_oos(
+        manager=_manager(),
+        strategies={"ETHUSDT": _EveryOtherLong(), "BTCUSDT": _EveryOtherLong()},
+        candles_by_symbol={"ETHUSDT": eth, "BTCUSDT": btc},
+        trading_mode=TradingMode.backtest,
+        oos_fraction=D("0.3"),
+        progress_cb=seen.append,
+    )
+    assert seen  # progress was reported across the three passes
+    assert all(0.0 <= f <= 1.0 for f in seen)
+    assert seen == sorted(seen)  # non-decreasing
+    assert seen[-1] == 1.0  # ends complete
+
+
 def test_oos_split_runs_three_segments_and_gates() -> None:
     eth = _series("ETHUSDT", 100, 60)
     btc = _series("BTCUSDT", 200, 60)

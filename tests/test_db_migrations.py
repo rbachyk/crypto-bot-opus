@@ -70,6 +70,7 @@ def test_experiment_variant_column_present(tmp_path: Path) -> None:
 
     assert "variant" in cols
     assert "ix_strategy_experiments_variant" in indexes
+    assert "progress" in cols  # 0011: live per-run progress fraction
 
 
 def test_downgrade_drops_all_tables(tmp_path: Path) -> None:

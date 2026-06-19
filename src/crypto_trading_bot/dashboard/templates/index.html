@@ -438,7 +438,8 @@ async function loadExperiments(){
     if(c==='OOS net')return `<span class="${cls(r.oos_net_profit)}">${money(r.oos_net_profit)}</span>`;
     if(c==='OOS PF')return money(r.oos_profit_factor);
     if(c==='window'){const w=r.window; return `<span class="muted">${w&&w[0]?w[0].slice(0,10)+' → '+(w[1]||'').slice(0,10):(r.error||'')}</span>`;}
-    if(c==='status')return `<span class="chip ${r.status}">${r.status}</span>`;
+    if(c==='status'){ const p = r.status==='running'&&typeof r.progress==='number' ? ' '+Math.round(r.progress*100)+'%' : '';
+      return `<span class="chip ${r.status}">${r.status}${p}</span>`; }
     return r[c];
   });
 }
@@ -449,22 +450,37 @@ function renderExpProgress(rows){
   const batch = (LAST_BATCH&&LAST_BATCH.length) ? rows.filter(r=>LAST_BATCH.includes(r.run_id)) : null;
   const scope = batch && batch.length ? batch : rows;
   if(!scope.length){ el.innerHTML=''; return; }
-  const order=['completed','running','queued','failed','cancelled'];
   const counts={completed:0,running:0,queued:0,failed:0,cancelled:0,other:0};
-  for(const r of scope){ (counts[r.status]!==undefined?counts[r.status]++:counts.other++); }
+  let runProg=0;  // summed fractional progress of the running job(s)
+  for(const r of scope){ (counts[r.status]!==undefined?counts[r.status]++:counts.other++);
+    if(r.status==='running') runProg += Math.max(0,Math.min(1, typeof r.progress==='number'?r.progress:0)); }
   const total=scope.length, done=counts.completed+counts.failed+counts.cancelled;
-  const seg=(k)=> counts[k] ? `<span class="seg-${k}" style="width:${(counts[k]/total*100).toFixed(2)}%"></span>` : '';
-  const pile=order.map(seg).join('');
+  const overall=Math.round((done+runProg)/total*100);  // counts finished jobs + the running %
+  // Bar: each finished job is a full block; the running job fills amber by its real progress,
+  // the rest of it (and queued jobs) stay grey — so the bar reflects true overall completion.
+  const w=(x)=>`width:${(x/total*100).toFixed(2)}%`;
+  const segs=[];
+  if(counts.completed) segs.push(`<span class="seg-completed" style="${w(counts.completed)}"></span>`);
+  if(counts.failed)    segs.push(`<span class="seg-failed" style="${w(counts.failed)}"></span>`);
+  if(counts.cancelled) segs.push(`<span class="seg-cancelled" style="${w(counts.cancelled)}"></span>`);
+  if(counts.running){  segs.push(`<span class="seg-running" style="${w(runProg)}"></span>`);
+                       segs.push(`<span class="seg-queued" style="${w(counts.running-runProg)}"></span>`); }
+  if(counts.queued)    segs.push(`<span class="seg-queued" style="${w(counts.queued)}"></span>`);
   const label = batch&&batch.length ? (LAST_BATCH_LABEL||'last batch') : 'all experiments';
   const running = counts.running>0;
+  const runLines = scope.filter(r=>r.status==='running').map(r=>{
+    const p=Math.round((typeof r.progress==='number'?r.progress:0)*100);
+    return `<span class="muted">▶ ${r.variant||r.strategy_name||r.run_id.slice(0,8)}: ${p}%</span>`;
+  }).join(' · ');
   el.innerHTML =
     `<div class="progress"><div class="head">`+
       `<b>${running?'⏳ Running':'✓ Idle'} — ${label}</b>`+
-      `<span class="muted">${done}/${total} finished</span>`+
+      `<span class="muted">${done}/${total} finished · ${overall}% overall</span>`+
       (counts.failed?`<span class="chip failed">${counts.failed} failed</span>`:'')+
-    `</div><div class="bar">${pile}</div>`+
+    `</div><div class="bar">${segs.join('')}</div>`+
+    (runLines?`<div class="legend">${runLines}</div>`:'')+
     `<div class="legend">`+
-      order.filter(k=>counts[k]).map(k=>`<span><i class="seg-${k}"></i>${k} ${counts[k]}</span>`).join('')+
+      ['completed','running','queued','failed','cancelled'].filter(k=>counts[k]).map(k=>`<span><i class="seg-${k}"></i>${k} ${counts[k]}</span>`).join('')+
     `</div></div>`;
 }
 function startBatch(ids,label){ LAST_BATCH=ids||null; LAST_BATCH_LABEL=label||''; }

@@ -18,6 +18,7 @@ open-risk budget was built for. Paper only: no real orders. Deterministic given 
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -37,6 +38,9 @@ from crypto_trading_bot.safety.ownership import build_client_order_id
 from crypto_trading_bot.strategies.base import Strategy
 
 _ZERO = Decimal("0")
+
+# Called with the fraction (0..1) of bars processed, to drive a live progress bar.
+ProgressCallback = Callable[[float], None]
 
 
 def apply_breakeven_stop(
@@ -119,7 +123,12 @@ class PortfolioPaperRunner:
         }
         self._equity = starting_equity
 
-    def run(self, candles_by_symbol: dict[str, list[Kline]]) -> PortfolioRunResult:
+    def run(
+        self,
+        candles_by_symbol: dict[str, list[Kline]],
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> PortfolioRunResult:
         symbols = list(candles_by_symbol)
         n = min(len(candles_by_symbol[s]) for s in symbols)
         result = PortfolioRunResult(
@@ -127,8 +136,12 @@ class PortfolioPaperRunner:
             starting_equity=self.starting_equity,
             ending_equity=self.starting_equity,
         )
+        # Report progress at ~1% granularity (cheap; the callback throttles DB writes itself).
+        step = max(1, n // 100)
 
         for i in range(n):
+            if progress_cb is not None and i % step == 0:
+                progress_cb(i / n)
             # A) resolve exits, then move winners to breakeven.
             for symbol in symbols:
                 broker = self.brokers[symbol]

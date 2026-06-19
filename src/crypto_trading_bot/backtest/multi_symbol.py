@@ -22,7 +22,11 @@ from crypto_trading_bot.backtest.gate_a import GateACriteria, GateAEvaluation, e
 from crypto_trading_bot.backtest.models import BacktestTrade
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
-from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner, PortfolioRunResult
+from crypto_trading_bot.execution.portfolio_runner import (
+    PortfolioPaperRunner,
+    PortfolioRunResult,
+    ProgressCallback,
+)
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskManager
 from crypto_trading_bot.strategies.base import Strategy
 
@@ -64,6 +68,7 @@ def run_multi_symbol_backtest(
     starting_equity: Decimal = Decimal("100"),
     be_trigger_r: Decimal = Decimal("1.0"),
     max_holding_bars: int | None = None,
+    progress_cb: ProgressCallback | None = None,
 ) -> MultiSymbolBacktestResult:
     """Run the basket through signal → risk → executor and return combined + per-symbol metrics."""
     runner = PortfolioPaperRunner(
@@ -74,7 +79,7 @@ def run_multi_symbol_backtest(
         be_trigger_r=be_trigger_r,
         max_holding_bars=max_holding_bars,
     )
-    run = runner.run(candles_by_symbol)
+    run = runner.run(candles_by_symbol, progress_cb=progress_cb)
     symbols = list(candles_by_symbol)
 
     combined = combined_metrics(run.trades, starting_equity=starting_equity)
@@ -128,6 +133,7 @@ def run_multi_symbol_oos(
     criteria: GateACriteria | None = None,
     be_trigger_r: Decimal = Decimal("1.0"),
     max_holding_bars: int | None = None,
+    progress_cb: ProgressCallback | None = None,
 ) -> MultiSymbolOOSResult:
     """Run full / in-sample / out-of-sample combined backtests and apply Gate A to combined OOS.
 
@@ -144,7 +150,20 @@ def run_multi_symbol_oos(
         is_candles[symbol] = candles[:split]
         oos_candles[symbol] = candles[split:]
 
-    def _run(data: dict[str, list[Kline]]) -> MultiSymbolBacktestResult:
+    # The job runs three passes (full / in-sample / out-of-sample). Weight each pass's reported
+    # progress by its share of the total bars so the per-run bar advances smoothly start→finish.
+    def _bars(data: dict[str, list[Kline]]) -> int:
+        return min((len(c) for c in data.values()), default=0)
+
+    weights = [_bars(candles_by_symbol), _bars(is_candles), _bars(oos_candles)]
+    total = sum(weights) or 1
+    offsets = [0, weights[0], weights[0] + weights[1]]
+
+    def _run(data: dict[str, list[Kline]], pass_idx: int) -> MultiSymbolBacktestResult:
+        sub_cb: ProgressCallback | None = None
+        if progress_cb is not None:
+            base, span = offsets[pass_idx] / total, weights[pass_idx] / total
+            sub_cb = lambda frac: progress_cb(base + frac * span)  # noqa: E731
         return run_multi_symbol_backtest(
             manager=manager,
             strategies=strategies,
@@ -153,11 +172,14 @@ def run_multi_symbol_oos(
             starting_equity=starting_equity,
             be_trigger_r=be_trigger_r,
             max_holding_bars=max_holding_bars,
+            progress_cb=sub_cb,
         )
 
-    full = _run(candles_by_symbol)
-    in_sample = _run(is_candles)
-    out_of_sample = _run(oos_candles)
+    full = _run(candles_by_symbol, 0)
+    in_sample = _run(is_candles, 1)
+    out_of_sample = _run(oos_candles, 2)
+    if progress_cb is not None:
+        progress_cb(1.0)
     gate = evaluate_gate_a(out_of_sample.combined, criteria=criteria)
     return MultiSymbolOOSResult(
         oos_fraction=oos_fraction,

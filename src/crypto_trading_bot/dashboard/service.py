@@ -572,6 +572,7 @@ class DashboardService:
         return {
             "run_id": r.run_id,
             "status": r.status,
+            "progress": r.progress,
             "strategy_name": r.strategy_name,
             "family": r.family,
             "variant": r.variant,

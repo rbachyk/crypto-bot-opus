@@ -18,7 +18,16 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from crypto_trading_bot.db.base import RecordBase
@@ -362,6 +371,8 @@ class StrategyExperiment(RecordBase):
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     starting_equity: Mapped[Decimal | None] = mapped_column(DecimalType())
+    # Live fraction (0..1) of the backtest done — drives the per-run progress bar while running.
+    progress: Mapped[float | None] = mapped_column(Float)
     # Combined (across-symbols) headline metrics — the comparison columns.
     trade_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     net_profit: Mapped[Decimal | None] = mapped_column(DecimalType())

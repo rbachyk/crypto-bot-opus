@@ -158,7 +158,23 @@ def execute_strategy_experiment(
             return  # cancelled while queued — don't start it
         exp.status = "running"
         exp.started_at = utcnow()
+        exp.progress = 0.0
         session.commit()
+
+    # Persist the live backtest progress (0..1), throttled so a long job updates a handful of
+    # times per second at most — enough for a smooth bar without hammering the DB.
+    last_write = [0.0, 0.0]  # [monotonic time, fraction]
+
+    def _report(frac: float) -> None:
+        now = time.monotonic()
+        if frac < 1.0 and now - last_write[0] < 1.0 and frac - last_write[1] < 0.02:
+            return
+        last_write[0], last_write[1] = now, frac
+        with database.session() as session:
+            exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=instance)
+            if exp is not None and exp.status == "running":
+                exp.progress = round(frac, 4)
+                session.commit()
 
     try:
         start = spec.start or datetime(2023, 1, 1, tzinfo=UTC)
@@ -176,6 +192,7 @@ def execute_strategy_experiment(
             candles_by_symbol=candles_by_symbol,
             trading_mode=TradingMode.backtest,
             starting_equity=spec.starting_equity,
+            progress_cb=_report,
         )
         result = oos.full
         config_version = next(iter(strategies.values())).config_hash()
@@ -199,6 +216,7 @@ def execute_strategy_experiment(
         if exp is not None:
             exp.status = "completed"
             exp.finished_at = utcnow()
+            exp.progress = 1.0
             exp.config_version = config_version
             exp.window_start = min(windows)
             exp.window_end = max(windows)

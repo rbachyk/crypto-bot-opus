@@ -120,6 +120,27 @@ def test_experiment_completes_with_combined_metrics(fresh_db: Database) -> None:
         assert exp.trade_count >= 0  # combined trade count across the basket
 
 
+def test_completed_experiment_reports_full_progress(fresh_db: Database) -> None:
+    settings = make_settings()
+    symbols = ["BTCUSDT"]
+    run_id = _queue(
+        fresh_db, settings.bot_instance_id, strategy="ma_trend_pullback", symbols=symbols
+    )
+    execute_strategy_experiment(
+        fresh_db,
+        settings,
+        run_id=run_id,
+        spec=ExperimentSpec(strategy_name="ma_trend_pullback", symbols=symbols),
+        fetch=_fetch(),
+    )
+    with fresh_db.session() as session:
+        exp = StrategyExperimentRepository(session).by_run_id(
+            run_id, bot_instance_id=settings.bot_instance_id
+        )
+        assert exp is not None and exp.status == "completed"
+        assert exp.progress == 1.0  # surfaced to the per-run progress bar
+
+
 def test_experiment_fails_on_no_data(fresh_db: Database) -> None:
     settings = make_settings()
     run_id = _queue(
