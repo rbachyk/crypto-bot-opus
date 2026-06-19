@@ -543,9 +543,9 @@ def test_paused_worker_holds_jobs_until_resumed(fresh_db: Database) -> None:
 
     scheduler.resume()
     deadline = time.time() + 40  # generous: the suite runs threaded tests under parallel load
-    while time.time() < deadline and _status(fresh_db, inst, run_id) == "queued":
+    while time.time() < deadline and _status(fresh_db, inst, run_id) not in ("completed", "failed"):
         time.sleep(0.2)
-    assert _status(fresh_db, inst, run_id) == "completed"  # ran after resume
+    assert _status(fresh_db, inst, run_id) == "completed"  # ran to completion after resume
 
 
 def test_boot_restores_pause_and_holds_recovered_jobs(fresh_db: Database) -> None:

@@ -45,6 +45,24 @@ as strings from a form. `STRATEGY_FAMILIES` groups them:
 
 Unknown names / override keys are rejected loudly.
 
+## Regime-gated standalone testing (and the 5m default)
+
+A standalone strategy backtested **naked** trades in *every* regime — a trend strategy is graded
+on range chop it was never built for, so it fails by design and the comparison is meaningless. So
+**single strategies are regime-gated by default**: `build_experiment_strategy` wraps any one
+strategy in a single-member `RegimeRoutedStrategy` (`strategies/regime_gating.py`) gated to its
+family's allowed regimes — the same routing the live combination uses. This applies to the
+variant *screen* too, so the screen-then-combine selection is finally based on each variant run
+*the way it would actually trade*.
+
+* **Detector approaches** (`REGIME_APPROACHES`): `base`, `sensitive` (calls trends earlier), and
+  `strict` (only strong moves) — the regime detector is a research variable, not a constant. Pick
+  one per run via the `_detector` config key (default `base`); `_detector="none"` runs the
+  strategy naked for an explicit gated-vs-naked comparison.
+* **Timeframe**: experiments now default to **5m** (the primary strategy timeframe), not 1h.
+* `FAMILY_GATE` is the single source of truth for family → allowed regimes, shared by the
+  standalone gate and the cross-family suites.
+
 ## Experiment store + background execution
 
 * **Model** `StrategyExperiment` (`strategy_experiments`, migration `0008`) — one strategy +

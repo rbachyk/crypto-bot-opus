@@ -39,14 +39,26 @@ from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
 from crypto_trading_bot.strategies.base import Strategy
 from crypto_trading_bot.strategies.factory import build_strategy
+from crypto_trading_bot.strategies.regime_gating import build_regime_gated_strategy
 from crypto_trading_bot.strategies.suites import build_suite_from_config
 
 
 def build_experiment_strategy(strategy_name: str, config: Mapping[str, Any]) -> Strategy:
-    """Build the strategy for an experiment: a single strategy, or a cross-family ``suite``."""
+    """Build the strategy for an experiment.
+
+    * ``suite`` → the cross-family regime-routed combination.
+    * any single strategy → **regime-gated by default** (only its allowed regimes), because a
+      naked standalone backtest grades a strategy on regimes it was never meant to trade and
+      fails by design. ``config["_detector"]`` picks the regime approach (default ``base``);
+      ``_detector="none"`` runs it naked for an explicit gated-vs-naked comparison.
+    """
     if strategy_name == "suite":
         return build_suite_from_config(config)
-    return build_strategy(strategy_name, config)
+    cfg = dict(config)
+    detector = str(cfg.pop("_detector", "base"))
+    if detector == "none":
+        return build_strategy(strategy_name, cfg)
+    return build_regime_gated_strategy(strategy_name, cfg, detector=detector)
 
 
 _log = get_logger("dashboard.experiment_jobs")
@@ -62,7 +74,7 @@ class ExperimentSpec:
     strategy_name: str
     symbols: list[str]
     config: Mapping[str, Any] = field(default_factory=dict)
-    timeframe: Timeframe = Timeframe.h1
+    timeframe: Timeframe = Timeframe.m5  # 5m is the primary strategy timeframe
     start: datetime | None = None
     end: datetime | None = None
     starting_equity: Decimal = Decimal("100")

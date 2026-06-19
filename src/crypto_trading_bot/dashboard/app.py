@@ -383,7 +383,7 @@ def create_app(
     def experiments_run(
         strategy: str = Query(...),
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
-        timeframe: str = Query("1h"),
+        timeframe: str = Query("5m"),
         start: str | None = Query(None),
         config: str = Query("{}", description="JSON config overrides for the strategy"),
     ) -> dict[str, Any]:
@@ -403,7 +403,7 @@ def create_app(
         param: str = Query(..., description="config parameter to vary"),
         values: str = Query(..., description="comma-separated values to sweep"),
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
-        timeframe: str = Query("1h"),
+        timeframe: str = Query("5m"),
         start: str | None = Query(None),
     ) -> dict[str, Any]:
         # Authenticated control: fan out one background experiment per value of ``param``.
@@ -434,7 +434,7 @@ def create_app(
     @app.post("/experiments/variants/screen", dependencies=[Depends(require_auth)])
     def experiments_variants_screen(
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
-        timeframe: str = Query("1h"),
+        timeframe: str = Query("5m"),
         start: str | None = Query(None),
     ) -> dict[str, Any]:
         # Screen each enabled variant individually (one background experiment per variant), so
@@ -453,7 +453,7 @@ def create_app(
     @app.post("/experiments/suites/run", dependencies=[Depends(require_auth)])
     def experiments_suites_run(
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
-        timeframe: str = Query("1h"),
+        timeframe: str = Query("5m"),
         start: str | None = Query(None),
         top: int = Query(2, ge=1, le=5, description="top variants per family (from the screen)"),
         svc: DashboardService = Depends(get_service),

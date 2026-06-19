@@ -24,16 +24,13 @@ from typing import Any
 
 from crypto_trading_bot.strategies.combination import RegimeRoutedStrategy, StrategyMember
 from crypto_trading_bot.strategies.factory import build_strategy
+from crypto_trading_bot.strategies.regime_gating import FAMILY_GATE
 
 # Family order is fixed so suite names/ids are deterministic.
 FAMILY_ORDER = ("trend", "range", "breakout")
 
-# Regime gate + priority per family (mirrors the default registry / combination).
-_FAMILY_GATE: dict[str, tuple[frozenset[str], int]] = {
-    "trend": (frozenset({"trend_up", "trend_down"}), 20),
-    "breakout": (frozenset({"volatility_expansion", "trend_up", "trend_down"}), 10),
-    "range": (frozenset({"range"}), 5),
-}
+# Regime gate + priority per family — single source of truth (shared with standalone gating).
+_FAMILY_GATE = FAMILY_GATE
 
 
 @dataclass(frozen=True)
