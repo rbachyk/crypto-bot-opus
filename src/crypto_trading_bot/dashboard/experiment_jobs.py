@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -67,20 +68,43 @@ class ExperimentSpec:
     starting_equity: Decimal = Decimal("100")
 
 
+# Per-symbol kline cache so a *batch* (a screen of N variants, or a suite run of M suites — all
+# the same symbols/timeframe/window) downloads each symbol once instead of once per job. Keyed on
+# the raw request (``end=None`` stays None, so every job in a batch shares the key); historical
+# klines are immutable, so a short TTL is safe. The serial worker hits this on every job after the
+# first, turning 12 full re-downloads into one.
+_KLINE_TTL_SECONDS = 900.0
+_kline_cache: dict[tuple[str, str, str, str | None], tuple[float, list[Kline]]] = {}
+_kline_cache_lock = threading.Lock()
+
+
 def default_experiment_fetch(
     symbols: list[str], timeframe: Timeframe, start: datetime, end: datetime | None
 ) -> dict[str, list[Kline]]:
-    """Fetch real public klines for each symbol in the basket."""
-    end = end or datetime.now(UTC)
+    """Fetch real public klines for each symbol in the basket (cached per symbol/window)."""
     out: dict[str, list[Kline]] = {}
     for symbol in symbols:
+        key = (symbol, timeframe.value, start.isoformat(), end.isoformat() if end else None)
+        with _kline_cache_lock:
+            hit = _kline_cache.get(key)
+        if hit is not None and (time.monotonic() - hit[0]) < _KLINE_TTL_SECONDS:
+            out[symbol] = hit[1]
+            continue
         client = BybitPublicMarketData(category="linear", allowed_symbols={symbol})
         try:
-            out[symbol] = fetch_all_klines(
-                client, symbol, timeframe, start=start, end=end, pace_seconds=0.2
+            data = fetch_all_klines(
+                client,
+                symbol,
+                timeframe,
+                start=start,
+                end=end or datetime.now(UTC),
+                pace_seconds=0.2,
             )
         finally:
             client.close()
+        with _kline_cache_lock:
+            _kline_cache[key] = (time.monotonic(), data)
+        out[symbol] = data
     return out
 
 

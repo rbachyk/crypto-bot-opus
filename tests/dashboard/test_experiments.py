@@ -489,6 +489,31 @@ def test_execute_skips_a_cancelled_job(fresh_db: Database) -> None:
         assert exp is not None and exp.status == "cancelled"  # untouched, never ran
 
 
+def test_default_fetch_caches_per_symbol_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A batch (same symbols/timeframe/window) must download each symbol only once.
+    import crypto_trading_bot.dashboard.experiment_jobs as ej
+
+    ej._kline_cache.clear()
+    calls: list[str] = []
+
+    def fake_fetch_all_klines(client, symbol, timeframe, *, start, end, pace_seconds):
+        calls.append(symbol)
+        return _klines(symbol, 5)
+
+    class _FakeClient:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(ej, "fetch_all_klines", fake_fetch_all_klines)
+    monkeypatch.setattr(ej, "BybitPublicMarketData", lambda **kw: _FakeClient())
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    for _ in range(3):  # three "jobs" in the same batch
+        ej.default_experiment_fetch(["BTCUSDT", "ETHUSDT"], Timeframe.h1, start, None)
+    assert sorted(calls) == ["BTCUSDT", "ETHUSDT"]  # each fetched once, not 3 times
+    ej._kline_cache.clear()
+
+
 def test_serial_worker_runs_queued_jobs(fresh_db: Database) -> None:
     # The non-inline scheduler runs queued jobs through its background worker, in order.
     settings = make_settings()

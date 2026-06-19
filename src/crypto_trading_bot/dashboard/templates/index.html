@@ -43,6 +43,8 @@
     .kpi .v{font-size:19px;font-weight:600;margin-top:6px;overflow-wrap:anywhere;line-height:1.25}
     .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px}
     .panel.flex1{flex:1;min-width:320px}
+    .panel>h2:first-child{margin-top:2px}      /* panel title shouldn't carry the big section gap */
+    #p-overview .row{margin-top:18px}          /* separate the charts from the KPI grid above */
     .pos{color:var(--accent)} .neg{color:var(--bad)} .muted{color:var(--muted)}
     table{width:100%;border-collapse:collapse;font-size:12.5px}
     th,td{text-align:left;padding:7px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
