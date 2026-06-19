@@ -17,3 +17,9 @@ def sign_v5(
     """Return the hex HMAC-SHA256 signature for a Bybit v5 request."""
     message = f"{timestamp}{api_key}{recv_window}{payload}"
     return hmac.new(api_secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def sign_ws_auth(*, api_secret: str, expires: int) -> str:
+    """Hex HMAC-SHA256 signature for a Bybit v5 **WebSocket** auth (``GET/realtime{expires}``)."""
+    message = f"GET/realtime{expires}"
+    return hmac.new(api_secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()

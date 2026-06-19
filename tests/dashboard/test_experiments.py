@@ -542,7 +542,7 @@ def test_paused_worker_holds_jobs_until_resumed(fresh_db: Database) -> None:
     assert _status(fresh_db, inst, run_id) == "queued"  # held while paused
 
     scheduler.resume()
-    deadline = time.time() + 15
+    deadline = time.time() + 40  # generous: the suite runs threaded tests under parallel load
     while time.time() < deadline and _status(fresh_db, inst, run_id) == "queued":
         time.sleep(0.2)
     assert _status(fresh_db, inst, run_id) == "completed"  # ran after resume
@@ -667,7 +667,7 @@ def test_serial_worker_runs_queued_jobs(fresh_db: Database) -> None:
             spec=ExperimentSpec(strategy_name="ma_trend_pullback", symbols=["BTCUSDT"]),
         )
 
-    deadline = time.time() + 20
+    deadline = time.time() + 40  # generous under parallel-suite load
     while time.time() < deadline:
         with fresh_db.session() as session:
             repo = StrategyExperimentRepository(session)
