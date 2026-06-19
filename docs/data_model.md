@@ -85,6 +85,29 @@ values for portability.
 > regime layer *labels* records, it never gates execution (the risk engine remains the
 > sole authority). See `docs/strategy_contract.md` for the regime catalogue.
 
+## Trading sessions: `trading_sessions` (run isolation)
+
+The unit of **analytics isolation**: one row per trading *run* (a paper / shadow / demo / live
+loop), so a run's results never mix with another run's, and backtest ≠ paper ≠ demo ≠ live.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `session_id` | `VARCHAR(32)` | unique run id, referenced by every operational record |
+| `trading_mode` | `VARCHAR(16)` | `paper` / `shadow` / `bybit_demo` / `live_mainnet` |
+| `status` | `VARCHAR(16)` | `active` while running, `closed` when the loop ends |
+| `strategy_name` / `strategy_version` / `config_version` | text | what produced the run |
+| `symbols` | JSON | basket traded |
+| `starting_equity` / `ending_equity` | `DecimalType` | equity at open / close |
+| `started_at` / `ended_at` | `UTCDateTime` | run window |
+
+- **Every** operational record (`orders`, `fills`, `positions`, `closed_trades`,
+  `strategy_signals`, `strategy_decisions`, `risk_decisions`, `account_snapshots`) gains a
+  nullable, indexed `session_id`. `OperationalRecorder` stamps it on all writes;
+  `run_trading_session` opens the session, then closes it with the final equity.
+- The dashboard scopes **every** analytics/list query to a selected run (`?session_id=`), a mode
+  (`?mode=`), or "all" — see `DashboardService._apply_scope`. The `__none__` sentinel selects
+  legacy/untagged rows. Backtests stay isolated separately as `strategy_experiments`.
+
 ## Market data: `market_klines` (Phase 3)
 
 Normalized public OHLCV candles. Public reference data — no order, no decision.

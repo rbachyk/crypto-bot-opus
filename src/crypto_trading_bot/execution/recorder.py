@@ -51,6 +51,7 @@ class OperationalRecorder:
         bot_instance_id: str = "opus",
         order_client_id_prefix: str = "CBOT_OPUS",
         trading_mode: str = "paper",
+        session_id: str | None = None,
     ) -> None:
         if not bot_instance_id.strip():
             raise ValueError("bot_instance_id is required")
@@ -60,6 +61,8 @@ class OperationalRecorder:
         self.bot_instance_id = bot_instance_id
         self.prefix = order_client_id_prefix
         self.trading_mode = trading_mode
+        # Tags every persisted operational record so a run's data stays isolated.
+        self.session_id = session_id
         self.orders = OrderRepository(session)
         self.fills = FillRepository(session)
         self.positions = PositionRepository(session)
@@ -96,6 +99,7 @@ class OperationalRecorder:
     ) -> StrategyDecision:
         return self.strategy_decisions.create(
             bot_instance_id=self.bot_instance_id,
+            session_id=self.session_id,
             trading_mode=self.trading_mode,
             symbol=symbol,
             strategy_name=strategy_name,
@@ -122,6 +126,7 @@ class OperationalRecorder:
     ) -> RiskDecision:
         return self.risk_decisions.create(
             bot_instance_id=self.bot_instance_id,
+            session_id=self.session_id,
             trading_mode=self.trading_mode,
             symbol=symbol,
             approved=approved,
@@ -153,6 +158,7 @@ class OperationalRecorder:
         self.assert_managed(client_order_id)
         return self.orders.create(
             bot_instance_id=self.bot_instance_id,
+            session_id=self.session_id,
             trading_mode=self.trading_mode,
             client_order_id=client_order_id,
             symbol=symbol,
@@ -180,6 +186,7 @@ class OperationalRecorder:
     ) -> Fill:
         return self.fills.create(
             bot_instance_id=self.bot_instance_id,
+            session_id=self.session_id,
             trading_mode=self.trading_mode,
             order_id=order_id,
             symbol=symbol,
@@ -203,6 +210,7 @@ class OperationalRecorder:
     ) -> Position:
         return self.positions.create(
             bot_instance_id=self.bot_instance_id,
+            session_id=self.session_id,
             trading_mode=self.trading_mode,
             symbol=symbol,
             side=side,
@@ -222,7 +230,10 @@ class OperationalRecorder:
 
     def record_closed_trade(self, **kwargs: Any) -> ClosedTrade:
         return self.closed_trades.create(
-            bot_instance_id=self.bot_instance_id, trading_mode=self.trading_mode, **kwargs
+            bot_instance_id=self.bot_instance_id,
+            session_id=self.session_id,
+            trading_mode=self.trading_mode,
+            **kwargs,
         )
 
     def record_account_snapshot(
@@ -230,6 +241,7 @@ class OperationalRecorder:
     ) -> AccountSnapshot:
         return self.account_snapshots.create(
             bot_instance_id=self.bot_instance_id,
+            session_id=self.session_id,
             trading_mode=self.trading_mode,
             equity=equity,
             balance=balance,

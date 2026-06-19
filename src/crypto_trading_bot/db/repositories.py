@@ -33,6 +33,7 @@ from crypto_trading_bot.db.models import (
     StrategyDecision,
     StrategyExperiment,
     StrategySignal,
+    TradingSession,
 )
 
 ModelT = TypeVar("ModelT", bound=RecordBase)
@@ -322,6 +323,31 @@ class StrategyExperimentRepository(BaseRepository[StrategyExperiment]):
             exp.status = "cancelled"
             exp.finished_at = _utcnow()
         return len(pending)
+
+
+class TradingSessionRepository(BaseRepository[TradingSession]):
+    model = TradingSession
+
+    def recent(self, *, bot_instance_id: str, limit: int = 200) -> list[TradingSession]:
+        return self.list(bot_instance_id=bot_instance_id, limit=limit, newest_first=True)
+
+    def by_session_id(self, session_id: str, *, bot_instance_id: str) -> TradingSession | None:
+        stmt = select(TradingSession).where(
+            TradingSession.bot_instance_id == bot_instance_id,
+            TradingSession.session_id == session_id,
+        )
+        return self.session.scalar(stmt)
+
+    def close(
+        self, session_id: str, *, bot_instance_id: str, ending_equity: Any | None = None
+    ) -> TradingSession | None:
+        row = self.by_session_id(session_id, bot_instance_id=bot_instance_id)
+        if row is not None:
+            row.status = "closed"
+            row.ended_at = _utcnow()
+            if ending_equity is not None:
+                row.ending_equity = ending_equity
+        return row
 
 
 class CarryReportRepository(BaseRepository[CarryReport]):

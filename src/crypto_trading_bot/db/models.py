@@ -37,6 +37,8 @@ from crypto_trading_bot.db.types import JSON_TYPE, DecimalType, UTCDateTime
 class Order(RecordBase):
     __tablename__ = "orders"
 
+    # Trading run this record belongs to (isolates paper run #1 from #2 from demo/live).
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
     client_order_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     exchange_order_id: Mapped[str | None] = mapped_column(String(64))
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
@@ -57,6 +59,7 @@ class Order(RecordBase):
 class Fill(RecordBase):
     __tablename__ = "fills"
 
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
     order_id: Mapped[str | None] = mapped_column(ForeignKey("orders.id"), index=True)
     exec_id: Mapped[str | None] = mapped_column(String(64))
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
@@ -72,6 +75,7 @@ class Fill(RecordBase):
 class Position(RecordBase):
     __tablename__ = "positions"
 
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     quantity: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
@@ -95,6 +99,7 @@ class ClosedTrade(RecordBase):
 
     __tablename__ = "closed_trades"
 
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     strategy_name: Mapped[str | None] = mapped_column(String(64), index=True)
@@ -119,6 +124,7 @@ class ClosedTrade(RecordBase):
 class StrategySignal(RecordBase):
     __tablename__ = "strategy_signals"
 
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     strategy_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     timeframe: Mapped[str | None] = mapped_column(String(8))
@@ -133,6 +139,7 @@ class StrategySignal(RecordBase):
 class StrategyDecision(RecordBase):
     __tablename__ = "strategy_decisions"
 
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
     signal_id: Mapped[str | None] = mapped_column(ForeignKey("strategy_signals.id"), index=True)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     strategy_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -152,6 +159,7 @@ class RiskDecision(RecordBase):
 
     __tablename__ = "risk_decisions"
 
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
     strategy_decision_id: Mapped[str | None] = mapped_column(
         ForeignKey("strategy_decisions.id"), index=True
     )
@@ -168,6 +176,7 @@ class RiskDecision(RecordBase):
 class AccountSnapshot(RecordBase):
     __tablename__ = "account_snapshots"
 
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
     equity: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
     balance: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
     unrealized_pnl: Mapped[Decimal] = mapped_column(
@@ -344,6 +353,32 @@ class CarryRun(RecordBase):
     error: Mapped[str | None] = mapped_column(String(512))
     params: Mapped[dict | None] = mapped_column(JSON_TYPE)
     result: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+
+class TradingSession(RecordBase):
+    """One trading run (paper / shadow / demo / live) — the unit of analytics isolation.
+
+    Every operational record (trade, order, fill, signal, decision, snapshot) carries this
+    ``session_id`` so a run's results never mix with another run's, and never mix backtest with
+    paper with demo with live. Opened when a loop starts, closed when it stops.
+    """
+
+    __tablename__ = "trading_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True, unique=True)
+    trading_mode: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    label: Mapped[str | None] = mapped_column(String(120))
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="active", index=True)
+    strategy_name: Mapped[str | None] = mapped_column(String(64))
+    strategy_version: Mapped[str | None] = mapped_column(String(32))
+    config_version: Mapped[str | None] = mapped_column(String(32))
+    symbols: Mapped[dict | None] = mapped_column(JSON_TYPE)  # list of symbols
+    timeframe: Mapped[str | None] = mapped_column(String(8))
+    starting_equity: Mapped[Decimal | None] = mapped_column(DecimalType())
+    ending_equity: Mapped[Decimal | None] = mapped_column(DecimalType())
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    notes: Mapped[str | None] = mapped_column(String(512))
 
 
 class StrategyExperiment(RecordBase):

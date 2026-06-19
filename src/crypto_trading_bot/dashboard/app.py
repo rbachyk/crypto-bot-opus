@@ -72,10 +72,20 @@ def create_app(
         with database.session() as session:
             yield session
 
-    def get_service(session: Session = Depends(get_session)) -> DashboardService:
-        return DashboardService(session, settings)
+    def get_service(
+        session: Session = Depends(get_session),
+        session_id: str | None = Query(None, description="scope analytics to one trading run"),
+        mode: str | None = Query(None, description="scope analytics to one trading mode"),
+    ) -> DashboardService:
+        svc = DashboardService(session, settings)
+        svc.set_scope(session_id=session_id, mode=mode)
+        return svc
 
     starting_equity = settings.account_starting_capital_usd
+
+    @app.get("/sessions", dependencies=[Depends(require_auth)])
+    def sessions(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        return svc.list_sessions()
 
     # ----------------------------------------------------------- public
     @app.get("/health")

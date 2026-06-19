@@ -28,6 +28,9 @@
     .topbar h1{font-size:16px;margin:0;flex:0 0 auto}
     .topbar .mode{color:var(--muted);font-size:12px}
     .topbar .right{margin-left:auto;display:flex;gap:14px;align-items:center}
+    .scope-label{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+    .scope-label select{max-width:280px}
+    .scope-banner{display:inline-block;margin-left:10px;font-size:11px;color:var(--blue)}
     .badge{padding:3px 9px;border-radius:999px;font-size:11px;font-weight:600;text-transform:uppercase;background:var(--panel2);color:var(--muted)}
     .badge.running,.badge.active{background:rgba(63,185,80,.15);color:var(--accent)}
     .badge.paused{background:rgba(210,153,34,.15);color:var(--amber)}
@@ -112,6 +115,9 @@
       <h1 id="hdr-title">Overview</h1>
       <span class="mode" id="hdr-mode"></span>
       <div class="right">
+        <label class="scope-label">Run
+          <select id="scope-select" onchange="onScopeChange()" title="Isolate analytics to one run or mode"></select>
+        </label>
         <span class="mode" id="hdr-equity"></span>
         <span id="hdr-status"></span>
         {% if public_url %}<a href="{{ public_url }}" target="_blank">public ↗</a>{% endif %}
@@ -263,6 +269,37 @@
 <script>
 const $ = (id)=>document.getElementById(id);
 async function get(p){ const r=await fetch(p); if(!r.ok) throw new Error(p+': '+r.status); return r.json(); }
+// --- analytics scope (which run/mode the trade analytics are restricted to) ---
+let SCOPE={session_id:null, mode:null};
+function gs(p){ // append the active scope to a path
+  const q=[]; if(SCOPE.session_id)q.push('session_id='+encodeURIComponent(SCOPE.session_id));
+  if(SCOPE.mode)q.push('mode='+encodeURIComponent(SCOPE.mode));
+  return q.length ? p+(p.includes('?')?'&':'?')+q.join('&') : p;
+}
+async function loadScopeOptions(){
+  let d; try{ d=await get('/sessions'); }catch(e){ return; }
+  const sel=$('scope-select'); const cur=sel.value;
+  const opt=(v,t)=>`<option value="${v}">${t}</option>`;
+  let html=opt('all','All data');
+  if((d.modes||[]).length){ html+='<optgroup label="By mode">'+d.modes.map(m=>opt('mode:'+m, m)).join('')+'</optgroup>'; }
+  if((d.sessions||[]).length){
+    html+='<optgroup label="Runs">'+d.sessions.map(s=>{
+      const when=(s.started_at||'').slice(0,16).replace('T',' ');
+      const net=s.net_profit!=null?` · ${(+s.net_profit>=0?'+':'')}${(+s.net_profit).toFixed(2)}`:'';
+      return opt('sid:'+s.session_id, `${s.trading_mode} · ${s.strategy_name||'—'} · ${when} (${s.trade_count}t${net})`);
+    }).join('')+'</optgroup>';
+  }
+  if(d.untagged){ html+=opt('untagged','Unassigned (pre-session trades)'); }
+  sel.innerHTML=html; sel.value=cur||'all';
+}
+function onScopeChange(){
+  const v=$('scope-select').value||'all';
+  SCOPE={session_id:null, mode:null};
+  if(v.startsWith('mode:')) SCOPE.mode=v.slice(5);
+  else if(v.startsWith('sid:')) SCOPE.session_id=v.slice(4);
+  else if(v==='untagged') SCOPE.session_id='__none__';  // sentinel handled below
+  loadPage(CURRENT);
+}
 // Round numeric strings for display (trims trailing zeros); pass non-numbers through.
 function num(v,dp){ if(v===null||v===undefined||v==='')return '—'; const f=parseFloat(v); return isFinite(f)?String(+f.toFixed(dp)):v; }
 const money=(v)=> num(v,2);
@@ -324,7 +361,7 @@ async function loadPage(page){
 
 const LOADERS={
   overview: async()=>{
-    const s=await get('/status');
+    const s=await get(gs('/status'));
     kpis($('status-kpis'),[
       {l:'Equity',v:money(s.current_equity)},
       {l:'Realized P&L',v:money(s.realized_pnl),cls:cls(s.realized_pnl)},
@@ -339,7 +376,7 @@ const LOADERS={
       {l:'Last data',v:tstamp(s.last_data_timestamp)},
       {l:'Emergency stop',v:s.emergency_stop_active?'ACTIVE':'off',cls:s.emergency_stop_active?'neg':'pos'},
     ]);
-    const p=await get('/performance/summary');
+    const p=await get(gs('/performance/summary'));
     kpis($('perf-kpis'),[
       {l:'Net profit',v:money(p.net_profit),cls:cls(p.net_profit)},
       {l:'Trades',v:p.trade_count},
@@ -354,14 +391,14 @@ const LOADERS={
       {l:'Max drawdown',v:money(p.max_drawdown)+' ('+pct(p.max_drawdown_pct)+'%)'},
       {l:'Total fees',v:money(p.total_fees)},
     ]);
-    const eq=await get('/performance/equity-curve'); spark($('equity'),eq.points.map(x=>parseFloat(x.equity)),false);
-    const dd=await get('/performance/drawdown'); spark($('drawdown'),dd.points.map(x=>parseFloat(x.drawdown)),true);
+    const eq=await get(gs('/performance/equity-curve')); spark($('equity'),eq.points.map(x=>parseFloat(x.equity)),false);
+    const dd=await get(gs('/performance/drawdown')); spark($('drawdown'),dd.points.map(x=>parseFloat(x.drawdown)),true);
   },
   trades: loadTrades,
   analytics: async()=>{
-    const b=await get('/performance/breakdowns'); const el=$('analytics-cards'); el.innerHTML='';
+    const b=await get(gs('/performance/breakdowns')); const el=$('analytics-cards'); el.innerHTML='';
     const order=[['by_symbol','By symbol'],['by_side','By side'],['by_strategy','By strategy'],['by_regime','By regime'],['by_mode','By mode'],['by_session','By time-of-day']];
-    const bySym=await get('/performance/by-symbol'); b.by_symbol=bySym;
+    const bySym=await get(gs('/performance/by-symbol')); b.by_symbol=bySym;
     for(const [k,label] of order){ const g=b[k]||{}; const card=document.createElement('div'); card.className='panel flex1';
       let rows=Object.entries(g).map(([name,m])=>({name, net:m.net_profit, pf:m.profit_factor, exp:m.expectancy_r, n:m.trade_count, win:m.win_rate}));
       card.innerHTML=`<h2>${label}</h2>`; const t=document.createElement('table');
@@ -372,7 +409,7 @@ const LOADERS={
     }
   },
   calendar: async()=>{
-    const days=await get('/performance/daily'); const el=$('calendar'); el.innerHTML='';
+    const days=await get(gs('/performance/daily')); const el=$('calendar'); el.innerHTML='';
     const vals=days.map(d=>parseFloat(d.net_pnl)); const max=Math.max(1,...vals.map(Math.abs));
     for(const d of days){ const v=parseFloat(d.net_pnl); const o=Math.min(.85,Math.abs(v)/max*.85+.12);
       const bg=v>=0?`rgba(63,185,80,${o})`:`rgba(248,81,73,${o})`;
@@ -382,11 +419,11 @@ const LOADERS={
     }
     if(!days.length) el.innerHTML='<div class="muted">no closed trades yet</div>';
   },
-  positions: async()=> table($('t-positions'),['symbol','side','quantity','entry_price','unrealized_pnl','realized_pnl','is_open','trading_mode'], await get('/positions')),
-  orders: async()=> table($('t-orders'),['created_at','symbol','side','order_type','status','quantity','price','trading_mode','client_order_id'], await get('/orders')),
-  fills: async()=> table($('t-fills'),['created_at','symbol','side','price','quantity','fee','trading_mode'], await get('/fills')),
-  signals: async()=> table($('t-signals'),['created_at','symbol','strategy_name','signal_type','regime','trading_mode'], await get('/signals')),
-  decisions: async()=> table($('t-decisions'),['created_at','symbol','strategy_name','action','side','regime','rationale'], await get('/decisions')),
+  positions: async()=> table($('t-positions'),['symbol','side','quantity','entry_price','unrealized_pnl','realized_pnl','is_open','trading_mode'], await get(gs('/positions'))),
+  orders: async()=> table($('t-orders'),['created_at','symbol','side','order_type','status','quantity','price','trading_mode','client_order_id'], await get(gs('/orders'))),
+  fills: async()=> table($('t-fills'),['created_at','symbol','side','price','quantity','fee','trading_mode'], await get(gs('/fills'))),
+  signals: async()=> table($('t-signals'),['created_at','symbol','strategy_name','signal_type','regime','trading_mode'], await get(gs('/signals'))),
+  decisions: async()=> table($('t-decisions'),['created_at','symbol','strategy_name','action','side','regime','rationale'], await get(gs('/decisions'))),
   logs: async()=> table($('t-logs'),['created_at','event_type','severity','message'], await get('/logs/recent?limit=80')),
   audit: async()=> table($('t-audit'),['created_at','event_type','severity','message'], await get('/audit?limit=80')),
   strategies: async()=>{ const rows=await get('/strategies');
@@ -405,7 +442,7 @@ async function loadTrades(){
   if(g('f-start'))q.set('start',g('f-start')); if(g('f-end'))q.set('end',g('f-end'));
   if(g('f-symbol'))q.set('symbol',g('f-symbol')); if(g('f-side'))q.set('side',g('f-side')); if(g('f-mode'))q.set('mode',g('f-mode'));
   q.set('limit','200');
-  const rows=await get('/trades?'+q.toString());
+  const rows=await get(gs('/trades?'+q.toString()));
   table($('trades'),['closed_at','symbol','side','strategy','mode','qty','entry','exit','net_pnl','R','regime'],rows,(c,r)=>{
     const m={closed_at:r.closed_at,symbol:r.symbol,side:r.side,strategy:r.strategy_name,mode:r.trading_mode,qty:r.quantity,entry:r.entry_price,exit:r.exit_price,R:r.r_multiple,regime:r.regime};
     if(c==='net_pnl')return `<span class="${cls(r.net_pnl)}">${r.net_pnl}</span>`; return m[c];
@@ -568,8 +605,8 @@ async function ctl(a){ $('ctl-status').textContent='…'; await fetch('/bot/'+a,
 
 // init
 (async()=>{
-  await loadTopbar(); show(location.hash.slice(1)||'overview');
-  setInterval(()=>{ loadTopbar(); if(['overview','experiments','carry'].includes(CURRENT)) loadPage(CURRENT); }, 6000);
+  await loadTopbar(); await loadScopeOptions(); show(location.hash.slice(1)||'overview');
+  setInterval(()=>{ loadTopbar(); loadScopeOptions(); if(['overview','experiments','carry'].includes(CURRENT)) loadPage(CURRENT); }, 6000);
 })();
 </script>
 </body>

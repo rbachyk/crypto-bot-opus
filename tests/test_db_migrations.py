@@ -73,6 +73,25 @@ def test_experiment_variant_column_present(tmp_path: Path) -> None:
     assert "progress" in cols  # 0011: live per-run progress fraction
 
 
+def test_trading_sessions_table_and_session_tags(tmp_path: Path) -> None:
+    # 0012: the trading_sessions table + session_id on every operational record.
+    url = _sqlite_url(tmp_path)
+    command.upgrade(alembic_config(url), "head")
+
+    engine = create_engine(url)
+    try:
+        insp = inspect(engine)
+        tables = set(insp.get_table_names())
+        trade_cols = {c["name"] for c in insp.get_columns("closed_trades")}
+        order_cols = {c["name"] for c in insp.get_columns("orders")}
+    finally:
+        engine.dispose()
+
+    assert "trading_sessions" in tables
+    assert "session_id" in trade_cols
+    assert "session_id" in order_cols
+
+
 def test_downgrade_drops_all_tables(tmp_path: Path) -> None:
     url = _sqlite_url(tmp_path)
     cfg = alembic_config(url)

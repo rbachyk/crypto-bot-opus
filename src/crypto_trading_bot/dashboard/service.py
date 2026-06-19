@@ -37,6 +37,7 @@ from crypto_trading_bot.db.repositories import (
     CarryRunRepository,
     GateAReportRepository,
     StrategyExperimentRepository,
+    TradingSessionRepository,
 )
 from crypto_trading_bot.features.regime import RegimeDetector
 from crypto_trading_bot.ml.registry import default_model_registry
@@ -86,14 +87,76 @@ class DashboardService:
         self.carry_runs = CarryRunRepository(session)
         # Strategy experiments: dashboard-triggered multi-symbol combined backtests (compare).
         self.experiments = StrategyExperimentRepository(session)
+        # Trading sessions: the unit of analytics isolation (a paper/shadow/demo/live run).
+        self.sessions = TradingSessionRepository(session)
+        # Active analytics scope (set per-request from ?session_id= / ?mode=): None = everything.
+        self._scope_session_id: str | None = None
+        self._scope_mode: str | None = None
+
+    def set_scope(self, *, session_id: str | None = None, mode: str | None = None) -> None:
+        """Restrict every analytics/list query to one run (session) or one trading mode."""
+        self._scope_session_id = session_id or None
+        self._scope_mode = mode or None
 
     # ------------------------------------------------------------- generic
+    def _apply_scope(self, stmt: Any, model: Any) -> Any:
+        """Add the active session/mode filters to a query, when the model carries those columns."""
+        if self._scope_session_id and hasattr(model, "session_id"):
+            if self._scope_session_id == "__none__":  # the "unassigned" bucket (no session)
+                stmt = stmt.where(model.session_id.is_(None))
+            else:
+                stmt = stmt.where(model.session_id == self._scope_session_id)
+        if self._scope_mode and hasattr(model, "trading_mode"):
+            stmt = stmt.where(model.trading_mode == self._scope_mode)
+        return stmt
+
     def _scoped(self, model: Any, order_col: Any, *, newest_first: bool = True) -> Any:
         stmt: Any = select(model).where(model.bot_instance_id == self.instance)
+        stmt = self._apply_scope(stmt, model)
         return stmt.order_by(order_col.desc() if newest_first else order_col.asc())
 
     def _sum_decimal(self, values: Sequence[Decimal]) -> Decimal:
         return sum(values, _ZERO)
+
+    # ------------------------------------------------------------ sessions
+    def list_sessions(self) -> dict[str, Any]:
+        """Trading runs (newest first) with a quick per-run summary — the run picker source.
+
+        Each run is isolated: its trades never mix with another run's, or with backtests, or
+        across modes. The summary (trades / net / win-rate) is computed from that run's trades.
+        """
+        rows = self.sessions.recent(bot_instance_id=self.instance, limit=200)
+        # One pass over closed trades, bucketed by session_id (unscoped — we want every run).
+        all_trades = self.session.scalars(
+            select(ClosedTrade).where(ClosedTrade.bot_instance_id == self.instance)
+        ).all()
+        by_sid: dict[str, list[ClosedTrade]] = {}
+        for t in all_trades:
+            if t.session_id:
+                by_sid.setdefault(t.session_id, []).append(t)
+
+        def _summary(trades: list[ClosedTrade]) -> dict[str, Any]:
+            n = len(trades)
+            net = self._sum_decimal([t.net_pnl for t in trades])
+            wins = sum(1 for t in trades if t.net_pnl > _ZERO)
+            return {
+                "trade_count": n,
+                "net_profit": decimal_str(net),
+                "win_rate": decimal_str(Decimal(wins) / Decimal(n)) if n else None,
+            }
+
+        out: list[dict[str, Any]] = []
+        for s in rows:
+            row = serialize_row(s)
+            row.update(_summary(by_sid.get(s.session_id, [])))
+            out.append(row)
+        # Trades from before sessions existed (or untagged) surface as a synthetic "unassigned".
+        untagged = [t for t in all_trades if not t.session_id]
+        return {
+            "sessions": out,
+            "modes": sorted({s.trading_mode for s in rows}),
+            "untagged": _summary(untagged) if untagged else None,
+        }
 
     # --------------------------------------------------------------- lists
     def list_orders(self, *, limit: int = 100) -> list[dict[str, Any]]:
@@ -159,11 +222,8 @@ class DashboardService:
         return [serialize_row(r) for r in rows]
 
     def _closed_trades(self) -> list[ClosedTrade]:
-        stmt = (
-            select(ClosedTrade)
-            .where(ClosedTrade.bot_instance_id == self.instance)
-            .order_by(ClosedTrade.closed_at.asc())
-        )
+        stmt = select(ClosedTrade).where(ClosedTrade.bot_instance_id == self.instance)
+        stmt = self._apply_scope(stmt, ClosedTrade).order_by(ClosedTrade.closed_at.asc())
         return list(self.session.scalars(stmt).all())
 
     # -------------------------------------------------------------- status
@@ -171,6 +231,7 @@ class DashboardService:
         stmt = select(ClosedTrade).where(
             ClosedTrade.bot_instance_id == self.instance, ClosedTrade.closed_at >= since
         )
+        stmt = self._apply_scope(stmt, ClosedTrade)
         return self._sum_decimal([t.net_pnl for t in self.session.scalars(stmt).all()])
 
     def status(self) -> dict[str, Any]:
