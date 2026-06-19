@@ -16,12 +16,16 @@ from crypto_trading_bot.strategies.regime_gating import (
 
 
 def test_detector_approaches_registry() -> None:
-    assert set(regime_approaches()) == {"base", "sensitive", "strict"}
+    # SMA-config variants plus the two non-MA indicator detectors.
+    assert set(regime_approaches()) == {"base", "sensitive", "strict", "adx", "choppiness"}
     base = build_detector("base").config
     sensitive = build_detector("sensitive").config
     strict = build_detector("strict").config
-    # The approaches genuinely differ in how readily they call a trend.
-    assert sensitive.trend_threshold < base.trend_threshold < strict.trend_threshold
+    # The SMA approaches genuinely differ in how readily they call a trend.
+    assert sensitive.trend_threshold < base.trend_threshold < strict.trend_threshold  # type: ignore[attr-defined]
+    # The indicator approaches are different detector classes.
+    assert type(build_detector("adx")).__name__ == "AdxRegimeDetector"
+    assert type(build_detector("choppiness")).__name__ == "ChoppinessRegimeDetector"
     with pytest.raises(KeyError, match="unknown regime approach"):
         build_detector("nope")
 

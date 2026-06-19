@@ -219,7 +219,8 @@ def test_experiment_run_with_config_override(fresh_db: Database) -> None:
     run_id = resp.json()["run_id"]
     body = client.get("/experiments", auth=AUTH).json()
     row = next(r for r in body["experiments"] if r["run_id"] == run_id)
-    assert row["config"] == {"target_rr": "2.5"}
+    assert row["config"]["target_rr"] == "2.5"
+    assert row["config"]["_detector"] == "base"  # detector recorded for provenance
     assert row["status"] == "completed"
 
 

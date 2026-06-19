@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from crypto_trading_bot.domain.market_data import Kline
-from crypto_trading_bot.features.regime import RegimeDetector
+from crypto_trading_bot.features.regime import RegimeDetector, RegimeDetectorProtocol
 from crypto_trading_bot.strategies.base import Signal, Strategy, no_trade
 
 
@@ -45,7 +45,7 @@ class RegimeRoutedStrategy(Strategy):
         self,
         members: Sequence[StrategyMember],
         *,
-        detector: RegimeDetector | None = None,
+        detector: RegimeDetectorProtocol | None = None,
         name: str = "regime_router",
     ) -> None:
         if not members:

@@ -224,8 +224,15 @@ def select_viable_variants(
     return viable
 
 
-def build_suite_from_config(config: Mapping[str, Any]) -> RegimeRoutedStrategy:
-    """Build the suite's regime-routed strategy from a ``{family: variant_name}`` config."""
+def build_suite_from_config(
+    config: Mapping[str, Any], *, detector: str = "base"
+) -> RegimeRoutedStrategy:
+    """Build the suite's regime-routed strategy from a ``{family: variant_name}`` config.
+
+    ``detector`` selects the regime-detector approach used to route the members.
+    """
+    from crypto_trading_bot.strategies.regime_gating import build_detector
+
     chosen: list[StrategyMember] = []
     name_parts: list[str] = []
     for family in FAMILY_ORDER:
@@ -239,4 +246,6 @@ def build_suite_from_config(config: Mapping[str, Any]) -> RegimeRoutedStrategy:
         name_parts.append(str(vname))
     if not chosen:
         raise ValueError("a suite needs at least one family variant")
-    return RegimeRoutedStrategy(chosen, name="__".join(name_parts) or "suite")
+    return RegimeRoutedStrategy(
+        chosen, detector=build_detector(detector), name="__".join(name_parts) or "suite"
+    )

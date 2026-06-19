@@ -17,7 +17,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from crypto_trading_bot.features.regime import RegimeConfig, RegimeDetector
+from crypto_trading_bot.features.regime import (
+    RegimeConfig,
+    RegimeDetector,
+    RegimeDetectorProtocol,
+)
+from crypto_trading_bot.features.regime_indicators import (
+    AdxRegimeDetector,
+    ChoppinessRegimeDetector,
+)
 from crypto_trading_bot.strategies.base import Strategy
 from crypto_trading_bot.strategies.combination import RegimeRoutedStrategy, StrategyMember
 from crypto_trading_bot.strategies.factory import build_strategy, family_of
@@ -30,8 +38,8 @@ FAMILY_GATE: dict[str, tuple[frozenset[str], int]] = {
     "range": (frozenset({"range"}), 5),
 }
 
-# Regime-detector approaches to test strategies under. Memoryless (re-run-safe on slices):
-# `sensitive` calls trends earlier (more in-regime bars), `strict` only on strong moves.
+# SMA/EMA-based config variants of the base detector. `sensitive` calls trends earlier,
+# `strict` only on strong moves.
 REGIME_APPROACHES: dict[str, RegimeConfig] = {
     "base": RegimeConfig(),
     "sensitive": RegimeConfig(
@@ -42,17 +50,26 @@ REGIME_APPROACHES: dict[str, RegimeConfig] = {
     ),
 }
 
+# All selectable detector approaches (memoryless — re-run-safe on backtest slices). `adx` and
+# `choppiness` use genuinely different indicators (directional movement / Choppiness Index +
+# Donchian), not a moving-average crossover, so they give an independent second opinion.
+ALL_APPROACHES = [*REGIME_APPROACHES, "adx", "choppiness"]
+
 DEFAULT_APPROACH = "base"
 
 
 def regime_approaches() -> list[str]:
-    return list(REGIME_APPROACHES)
+    return list(ALL_APPROACHES)
 
 
-def build_detector(name: str = DEFAULT_APPROACH) -> RegimeDetector:
-    if name not in REGIME_APPROACHES:
-        raise KeyError(f"unknown regime approach: {name!r} (have {sorted(REGIME_APPROACHES)})")
-    return RegimeDetector(REGIME_APPROACHES[name])
+def build_detector(name: str = DEFAULT_APPROACH) -> RegimeDetectorProtocol:
+    if name in REGIME_APPROACHES:
+        return RegimeDetector(REGIME_APPROACHES[name])
+    if name == "adx":
+        return AdxRegimeDetector()
+    if name == "choppiness":
+        return ChoppinessRegimeDetector()
+    raise KeyError(f"unknown regime approach: {name!r} (have {sorted(ALL_APPROACHES)})")
 
 
 def build_regime_gated_strategy(

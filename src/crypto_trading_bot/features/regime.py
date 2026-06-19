@@ -20,10 +20,31 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from crypto_trading_bot.domain.enums import MarketRegime
 from crypto_trading_bot.domain.market_data import Kline
+
+
+class _HasMinBars(Protocol):
+    @property
+    def min_bars(self) -> int: ...
+
+
+@runtime_checkable
+class RegimeDetectorProtocol(Protocol):
+    """Classifies a candle window into a regime (so alternative detectors can plug in)."""
+
+    @property
+    def config(self) -> _HasMinBars: ...  # read-only => covariant, so any *Config subtype matches
+
+    def classify(
+        self,
+        history: Sequence[Kline],
+        *,
+        symbol: str | None = ...,
+        timeframe: str | None = ...,
+    ) -> RegimeSnapshot: ...
 
 
 @dataclass(frozen=True)

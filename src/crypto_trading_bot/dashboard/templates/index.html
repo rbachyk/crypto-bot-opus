@@ -227,7 +227,9 @@
         <div class="controls">
           <select id="exp-strategy"></select>
           <input id="exp-symbols" value="BTCUSDT,ETHUSDT,SOLUSDT" size="28"/>
-          <input id="exp-config" placeholder='config JSON e.g. {"reward_rr":"3"}' size="30"/>
+          <span class="fb-label">TF</span><select id="exp-timeframe" title="backtest timeframe"></select>
+          <span class="fb-label">Regime</span><select id="exp-detector" title="regime-detector approach"></select>
+          <input id="exp-config" placeholder='config JSON e.g. {"reward_rr":"3"}' size="26"/>
           <button class="primary" onclick="runExperiment()">Run experiment</button>
           <span id="exp-status" class="muted"></span>
         </div>
@@ -572,7 +574,10 @@ async function loadTrades(){
 let _stratLoaded=false;
 async function loadExperiments(){
   if(!_stratLoaded){ try{ const j=await get('/strategies/families'); const sel=$('exp-strategy'); sel.innerHTML='';
-    for(const s of j.strategies){ const o=document.createElement('option'); o.value=s.name; o.textContent=`${s.name} (${s.family})`; sel.append(o);} _stratLoaded=true;}catch(e){} }
+    for(const s of j.strategies){ const o=document.createElement('option'); o.value=s.name; o.textContent=`${s.name} (${s.family})`; sel.append(o);}
+    const tf=$('exp-timeframe'); tf.innerHTML=(j.timeframes||['5m']).map(t=>`<option${t==='5m'?' selected':''}>${t}</option>`).join('');
+    const dt=$('exp-detector'); dt.innerHTML=(j.detectors||['base']).map(d=>`<option>${d}</option>`).join('');
+    _stratLoaded=true;}catch(e){} }
   const ex=await get('/experiments?limit=100');
   $('exp-meta').textContent = ex.experiments.length?ex.note:'no experiments yet — pick a strategy + symbols and Run.';
   EXP_PAUSED = !!ex.paused;
@@ -646,10 +651,11 @@ function renderExpProgress(rows){
     `</div></div>`;
 }
 function startBatch(ids,label){ LAST_BATCH=ids||null; LAST_BATCH_LABEL=label||''; }
+function tfDet(){ return `&timeframe=${encodeURIComponent($('exp-timeframe').value||'5m')}&detector=${encodeURIComponent($('exp-detector').value||'base')}`; }
 async function runExperiment(){
   const el=$('exp-status'); el.textContent='launching…'; const strat=$('exp-strategy').value;
   const syms=encodeURIComponent($('exp-symbols').value); const cfg=encodeURIComponent($('exp-config').value.trim()||'{}');
-  try{ const r=await fetch(`/experiments/run?strategy=${strat}&symbols=${syms}&config=${cfg}`,{method:'POST'}); const j=await r.json();
+  try{ const r=await fetch(`/experiments/run?strategy=${strat}&symbols=${syms}&config=${cfg}${tfDet()}`,{method:'POST'}); const j=await r.json();
     if(r.ok&&j.run_id) startBatch([j.run_id], strat);
     el.textContent=r.ok?('queued '+(j.run_id||'').slice(0,8)+' (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2000);
@@ -659,14 +665,14 @@ async function runSweep(){
   const syms=encodeURIComponent($('exp-symbols').value); const param=encodeURIComponent($('exp-param').value.trim());
   const values=encodeURIComponent($('exp-values').value.trim());
   if(!param||!values){ el.textContent='enter a param and values'; return; }
-  try{ const r=await fetch(`/experiments/sweep?strategy=${strat}&symbols=${syms}&param=${param}&values=${values}`,{method:'POST'}); const j=await r.json();
+  try{ const r=await fetch(`/experiments/sweep?strategy=${strat}&symbols=${syms}&param=${param}&values=${values}${tfDet()}`,{method:'POST'}); const j=await r.json();
     if(r.ok&&j.run_ids) startBatch(j.run_ids, `sweep ${$('exp-param').value.trim()}`);
     el.textContent=r.ok?('queued '+(j.run_ids||[]).length+' runs (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
 }
 async function screenVariants(){
   const el=$('suite-status'); el.textContent='screening variants individually…'; const syms=encodeURIComponent($('exp-symbols').value);
-  try{ const r=await fetch(`/experiments/variants/screen?symbols=${syms}`,{method:'POST'}); const j=await r.json();
+  try{ const r=await fetch(`/experiments/variants/screen?symbols=${syms}${tfDet()}`,{method:'POST'}); const j=await r.json();
     if(r.ok&&j.run_ids) startBatch(j.run_ids, 'variant screen');
     el.textContent=r.ok?('queued '+(j.variants_screened||0)+' variant screens (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
@@ -674,7 +680,7 @@ async function screenVariants(){
 async function runSuites(){
   const el=$('suite-status'); el.textContent='launching suites…'; const syms=encodeURIComponent($('exp-symbols').value);
   const top=encodeURIComponent($('exp-top').value||'2');
-  try{ const r=await fetch(`/experiments/suites/run?symbols=${syms}&top=${top}`,{method:'POST'}); const j=await r.json();
+  try{ const r=await fetch(`/experiments/suites/run?symbols=${syms}&top=${top}${tfDet()}`,{method:'POST'}); const j=await r.json();
     if(r.ok&&j.run_ids) startBatch(j.run_ids, 'suite run');
     el.textContent=r.ok?('queued '+(j.suites||0)+' suite backtests (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);

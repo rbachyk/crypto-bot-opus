@@ -35,6 +35,7 @@ from crypto_trading_bot.strategies.factory import (
     family_of,
     strategy_names,
 )
+from crypto_trading_bot.strategies.regime_gating import regime_approaches
 from crypto_trading_bot.strategies.suites import all_variants, enumerate_suites
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -320,10 +321,16 @@ def create_app(
 
     @app.get("/strategies/families", dependencies=[Depends(require_auth)])
     def strategy_families() -> dict[str, Any]:
-        # Available strategies grouped by family (for picking an experiment to run).
+        # Available strategies grouped by family + the choices for the run form.
         return {
-            "strategies": [{"name": n, "family": STRATEGY_FAMILIES[n]} for n in strategy_names()]
+            "strategies": [{"name": n, "family": STRATEGY_FAMILIES[n]} for n in strategy_names()],
+            "detectors": regime_approaches(),
+            "timeframes": ["1m", "5m", "15m", "1h", "4h"],
         }
+
+    def _check_detector(detector: str) -> None:
+        if detector not in regime_approaches():
+            raise HTTPException(status_code=400, detail=f"unknown regime detector: {detector}")
 
     @app.get("/experiments", dependencies=[Depends(require_auth)])
     def experiments(
@@ -384,16 +391,19 @@ def create_app(
         strategy: str = Query(...),
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
         timeframe: str = Query("5m"),
+        detector: str = Query("base", description="regime-detector approach to gate the strategy"),
         start: str | None = Query(None),
         config: str = Query("{}", description="JSON config overrides for the strategy"),
     ) -> dict[str, Any]:
-        # Authenticated control: run a strategy (optionally with config overrides) across a basket.
+        # Authenticated control: run a strategy (regime-gated by ``detector``) across a basket.
         if strategy not in STRATEGY_FAMILIES:
             raise HTTPException(status_code=400, detail=f"unknown strategy: {strategy}")
+        _check_detector(detector)
         try:
             overrides = json.loads(config) if config else {}
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail=f"invalid config JSON: {exc}") from exc
+        overrides["_detector"] = detector
         run_id = _launch_experiment(strategy, _basket(symbols), timeframe, start, overrides)
         return {"run_id": run_id, "status": "queued", "strategy": strategy, "config": overrides}
 
@@ -435,14 +445,16 @@ def create_app(
     def experiments_variants_screen(
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
         timeframe: str = Query("5m"),
+        detector: str = Query("base"),
         start: str | None = Query(None),
     ) -> dict[str, Any]:
-        # Screen each enabled variant individually (one background experiment per variant), so
-        # only the viable ones combine into suites (the anti-exponential step).
+        # Screen each enabled variant individually (regime-gated by ``detector``), so only the
+        # viable ones combine into suites (the anti-exponential step).
+        _check_detector(detector)
         basket = _basket(symbols)
         run_ids = [
             _launch_experiment(
-                v.strategy_name, basket, timeframe, start, dict(v.config),
+                v.strategy_name, basket, timeframe, start, {**v.config, "_detector": detector},
                 family=v.family, variant=v.name,
             )
             for v in all_variants()
@@ -454,6 +466,7 @@ def create_app(
     def experiments_suites_run(
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
         timeframe: str = Query("5m"),
+        detector: str = Query("base"),
         start: str | None = Query(None),
         top: int = Query(2, ge=1, le=5, description="top variants per family (from the screen)"),
         svc: DashboardService = Depends(get_service),
@@ -461,11 +474,14 @@ def create_app(
         # Authenticated control: fan out one background backtest per cross-family suite. The
         # product is bounded — only the top-``top`` screened variants per family combine (or the
         # first ``top`` enabled if no screen exists yet), so adding variants never explodes it.
+        _check_detector(detector)
         basket = _basket(symbols)
         viable = svc.viable_variants(per_family=top)
         suites = enumerate_suites(only=viable or None, max_per_family=top)
         run_ids = [
-            _launch_experiment("suite", basket, timeframe, start, dict(s.variant_by_family))
+            _launch_experiment(
+                "suite", basket, timeframe, start, {**s.variant_by_family, "_detector": detector}
+            )
             for s in suites
         ]
         return {"suites": len(suites), "viable_variants": viable, "run_ids": run_ids}

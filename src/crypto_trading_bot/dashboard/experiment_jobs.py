@@ -52,10 +52,10 @@ def build_experiment_strategy(strategy_name: str, config: Mapping[str, Any]) -> 
       fails by design. ``config["_detector"]`` picks the regime approach (default ``base``);
       ``_detector="none"`` runs it naked for an explicit gated-vs-naked comparison.
     """
-    if strategy_name == "suite":
-        return build_suite_from_config(config)
     cfg = dict(config)
     detector = str(cfg.pop("_detector", "base"))
+    if strategy_name == "suite":
+        return build_suite_from_config(cfg, detector="base" if detector == "none" else detector)
     if detector == "none":
         return build_strategy(strategy_name, cfg)
     return build_regime_gated_strategy(strategy_name, cfg, detector=detector)
