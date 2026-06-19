@@ -352,6 +352,8 @@ class StrategyExperiment(RecordBase):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued", index=True)
     strategy_name: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     family: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    # Set for an individual variant *screen* run (maps the result back to a variant); null else.
+    variant: Mapped[str | None] = mapped_column(String(64), index=True)
     config_version: Mapped[str | None] = mapped_column(String(32))
     symbols: Mapped[dict | None] = mapped_column(JSON_TYPE)  # list of symbols (basket)
     timeframe: Mapped[str] = mapped_column(String(8), nullable=False, default="1h")

@@ -56,6 +56,22 @@ def test_decimal_columns_are_lossless_text_on_sqlite(tmp_path: Path) -> None:
     assert "VARCHAR" in str(cols["quantity"]).upper()
 
 
+def test_experiment_variant_column_present(tmp_path: Path) -> None:
+    # 0010 adds the `variant` tag used by the screen-then-combine selector.
+    url = _sqlite_url(tmp_path)
+    command.upgrade(alembic_config(url), "head")
+
+    engine = create_engine(url)
+    try:
+        cols = {c["name"] for c in inspect(engine).get_columns("strategy_experiments")}
+        indexes = {i["name"] for i in inspect(engine).get_indexes("strategy_experiments")}
+    finally:
+        engine.dispose()
+
+    assert "variant" in cols
+    assert "ix_strategy_experiments_variant" in indexes
+
+
 def test_downgrade_drops_all_tables(tmp_path: Path) -> None:
     url = _sqlite_url(tmp_path)
     cfg = alembic_config(url)

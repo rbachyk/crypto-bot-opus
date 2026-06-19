@@ -521,6 +521,41 @@ class DashboardService:
             "error": r.error,
         }
 
+    def viable_variants(self, *, per_family: int = 2) -> dict[str, list[str]]:
+        """Top-``per_family`` variants per family from the latest individual screen runs.
+
+        Reads the most recent completed *variant screen* experiment per variant and keeps the
+        best by out-of-sample net — the anti-exponential filter that bounds the suite product.
+        Returns ``{}`` if nothing has been screened yet.
+        """
+        from crypto_trading_bot.strategies.suites import (
+            VariantScreenResult,
+            select_viable_variants,
+        )
+        from crypto_trading_bot.strategies.suites import variant as get_variant
+
+        rows = self.experiments.recent(bot_instance_id=self.instance, limit=500)
+        seen: set[str] = set()
+        results: list[VariantScreenResult] = []
+        for r in rows:  # newest-first → first occurrence per variant is the latest screen
+            if r.status != "completed" or not r.variant or r.variant in seen:
+                continue
+            seen.add(r.variant)
+            try:
+                family = get_variant(r.variant).family
+            except KeyError:
+                continue  # variant removed from the catalog since the screen
+            results.append(
+                VariantScreenResult(
+                    variant=r.variant,
+                    family=family,
+                    oos_net_profit=r.oos_net_profit or _ZERO,
+                    oos_passed=bool(r.oos_passed),
+                    trade_count=r.oos_trade_count or 0,
+                )
+            )
+        return select_viable_variants(results, per_family=per_family) if results else {}
+
     def list_experiments(self, *, limit: int = 100) -> dict[str, Any]:
         """Strategy experiments (multi-symbol combined backtests) for side-by-side comparison."""
         rows = [
@@ -539,6 +574,7 @@ class DashboardService:
             "status": r.status,
             "strategy_name": r.strategy_name,
             "family": r.family,
+            "variant": r.variant,
             "config_version": r.config_version,
             "config": r.config,
             "symbols": r.symbols,

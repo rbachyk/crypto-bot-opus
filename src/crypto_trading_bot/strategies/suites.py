@@ -16,8 +16,9 @@ of edge — nothing is promoted to demo/live until it passes the gate.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from itertools import product
 from typing import Any
 
@@ -44,6 +45,7 @@ class StrategyVariant:
     strategy_name: str  # a registered base strategy
     config: Mapping[str, str] = field(default_factory=dict)
     rationale: str = ""
+    enabled: bool = True  # disabled variants are excluded from the suite product
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,10 +54,13 @@ class StrategyVariant:
             "strategy_name": self.strategy_name,
             "config": dict(self.config),
             "rationale": self.rationale,
+            "enabled": self.enabled,
         }
 
 
-# Curated proposals. Baseline + a higher-RR and/or more-selective variant per family.
+# Curated proposals per family — a baseline plus higher-RR / more-selective / structural
+# variants. The list can grow freely: the suite product never explodes because variants are
+# screened individually and only the top-K per family combine (see `select_viable_variants`).
 FAMILY_VARIANTS: dict[str, list[StrategyVariant]] = {
     "trend": [
         StrategyVariant("trend_base", "trend", "regime_trend_continuation", {}, "defaults"),
@@ -73,6 +78,20 @@ FAMILY_VARIANTS: dict[str, list[StrategyVariant]] = {
             {"min_expected_move_pct": "0.005", "cost_buffer_mult": "3.0"},
             "fewer, higher-conviction entries (anti-overtrading)",
         ),
+        StrategyVariant(
+            "trend_fast",
+            "trend",
+            "regime_trend_continuation",
+            {"swing_lookback": "10"},
+            "shorter swing window — react faster to pullbacks",
+        ),
+        StrategyVariant(
+            "ma_trend",
+            "trend",
+            "ma_trend_pullback",
+            {"reward_rr": "2.5"},
+            "the moving-average pullback baseline, gated to trend regimes",
+        ),
     ],
     "range": [
         StrategyVariant("range_base", "range", "range_mean_reversion_vwap", {}, "defaults"),
@@ -83,6 +102,13 @@ FAMILY_VARIANTS: dict[str, list[StrategyVariant]] = {
             {"min_rr": "1.5"},
             "raise the reward/risk floor",
         ),
+        StrategyVariant(
+            "range_selective",
+            "range",
+            "range_mean_reversion_vwap",
+            {"min_expected_move_pct": "0.005", "cost_buffer_mult": "3.0"},
+            "fewer, higher-conviction mean-reversion entries",
+        ),
     ],
     "breakout": [
         StrategyVariant("breakout_base", "breakout", "vol_expansion_breakout", {}, "defaults"),
@@ -92,6 +118,20 @@ FAMILY_VARIANTS: dict[str, list[StrategyVariant]] = {
             "vol_expansion_breakout",
             {"target_rr": "3.0"},
             "wider target so breakout winners clear costs",
+        ),
+        StrategyVariant(
+            "breakout_wide",
+            "breakout",
+            "vol_expansion_breakout",
+            {"breakout_window": "30"},
+            "wider consolidation box before the break",
+        ),
+        StrategyVariant(
+            "breakout_selective",
+            "breakout",
+            "vol_expansion_breakout",
+            {"min_expected_move_pct": "0.005", "cost_buffer_mult": "3.0"},
+            "fewer, higher-conviction breakouts",
         ),
     ],
 }
@@ -128,10 +168,63 @@ class Suite:
         return {"name": self.name, "variants": dict(self.variant_by_family)}
 
 
-def enumerate_suites() -> list[Suite]:
-    """Cartesian product of the variants across families (deterministic order)."""
-    combos = product(*(FAMILY_VARIANTS[f] for f in FAMILY_ORDER))
+def enumerate_suites(
+    only: Mapping[str, list[str]] | None = None, *, max_per_family: int | None = None
+) -> list[Suite]:
+    """Cartesian product of the variants across families (deterministic order).
+
+    Growth is bounded three ways so adding variants never explodes the product:
+
+    * disabled variants (``enabled=False``) are excluded;
+    * ``only`` (family → allowed variant names) restricts to a screened/viable subset — the
+      anti-exponential lever; pass the output of :func:`select_viable_variants`;
+    * ``max_per_family`` is a hard ceiling on variants per family (the first N enabled), so the
+      product is at most ``max_per_family ** len(FAMILY_ORDER)`` regardless of catalog size.
+    """
+    per_family: list[list[StrategyVariant]] = []
+    for family in FAMILY_ORDER:
+        variants = [v for v in FAMILY_VARIANTS[family] if v.enabled]
+        if only is not None and family in only:
+            allowed = set(only[family])
+            variants = [v for v in variants if v.name in allowed]
+        if max_per_family is not None:
+            variants = variants[:max_per_family]
+        per_family.append(variants)
+    combos = product(*per_family)
     return [Suite({v.family: v.name for v in combo}) for combo in combos]
+
+
+@dataclass(frozen=True)
+class VariantScreenResult:
+    """An individual variant's screen score (from a single-strategy combined OOS backtest)."""
+
+    variant: str
+    family: str
+    oos_net_profit: Decimal
+    oos_passed: bool
+    trade_count: int
+
+
+def select_viable_variants(
+    results: Sequence[VariantScreenResult], *, per_family: int = 2, min_trades: int = 1
+) -> dict[str, list[str]]:
+    """Keep only the **top ``per_family``** variants per family — the anti-exponential filter.
+
+    Screen each variant on its own (linear in the catalog), then this keeps, per family, the
+    best ``per_family`` by out-of-sample net profit (only those with at least ``min_trades``
+    out-of-sample trades). The cross-family suite product is then over this small viable set, so
+    a family with 10 variants still contributes only ``per_family`` to the product. Pass the
+    result as ``only=`` to :func:`enumerate_suites`.
+    """
+    by_family: dict[str, list[VariantScreenResult]] = {}
+    for r in results:
+        if r.trade_count >= min_trades:
+            by_family.setdefault(r.family, []).append(r)
+    viable: dict[str, list[str]] = {}
+    for family, rows in by_family.items():
+        ranked = sorted(rows, key=lambda r: r.oos_net_profit, reverse=True)
+        viable[family] = [r.variant for r in ranked[: max(1, per_family)]]
+    return viable
 
 
 def build_suite_from_config(config: Mapping[str, Any]) -> RegimeRoutedStrategy:

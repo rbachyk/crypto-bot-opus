@@ -38,9 +38,9 @@
     .row{display:flex;gap:14px;flex-wrap:wrap}
     /* cards */
     .kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(165px,1fr));gap:12px}
-    .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-    .kpi .l{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.03em}
-    .kpi .v{font-size:20px;font-weight:600;margin-top:6px}
+    .kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;min-width:0;overflow:hidden}
+    .kpi .l{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.03em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .kpi .v{font-size:19px;font-weight:600;margin-top:6px;overflow-wrap:anywhere;line-height:1.25}
     .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:16px}
     .panel.flex1{flex:1;min-width:320px}
     .pos{color:var(--accent)} .neg{color:var(--bad)} .muted{color:var(--muted)}
@@ -57,6 +57,23 @@
     .cal{display:grid;grid-template-columns:repeat(14,1fr);gap:4px}
     .cal .d{aspect-ratio:1;border-radius:4px;background:var(--panel2);font-size:9px;color:var(--muted);display:flex;align-items:flex-end;justify-content:center;padding:2px}
     .note{color:var(--muted);font-weight:400;font-size:11px;text-transform:none}
+    /* progress + status chips */
+    .progress{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin-bottom:14px}
+    .progress .head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+    .progress .head b{font-size:13px}
+    .bar{display:flex;height:12px;border-radius:7px;overflow:hidden;background:#0c1117;border:1px solid var(--line)}
+    .bar>span{display:block;height:100%;transition:width .4s ease}
+    .seg-completed{background:var(--accent)} .seg-failed{background:var(--bad)}
+    .seg-running{background:var(--amber);animation:pulse 1.2s ease-in-out infinite}
+    .seg-queued{background:#3a4250}
+    @keyframes pulse{0%{opacity:1}50%{opacity:.45}100%{opacity:1}}
+    .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;color:var(--muted)}
+    .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:middle}
+    .chip{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:600;text-transform:capitalize}
+    .chip.completed{background:rgba(63,185,80,.16);color:var(--accent)}
+    .chip.running{background:rgba(210,153,34,.16);color:var(--amber)}
+    .chip.queued{background:rgba(139,152,165,.16);color:var(--muted)}
+    .chip.failed{background:rgba(248,81,73,.16);color:var(--bad)}
   </style>
 </head>
 <body>
@@ -166,13 +183,18 @@
         </div>
         <div class="controls">
           <span class="muted">Suites:</span>
-          <button onclick="runSuites()">Run all suites</button>
+          <button onclick="screenVariants()">Screen variants</button>
+          <span class="muted">top/family</span>
+          <input id="exp-top" type="number" value="2" min="1" max="5" size="2" style="width:3em"/>
+          <button onclick="runSuites()">Run suites</button>
           <span id="suite-status" class="muted"></span>
-          <span class="note">one cross-family combination (trend×range×breakout) per background run</span>
+          <span class="note">Screen runs each variant alone; only the top-N per family combine (anti-exponential) — then Run suites backtests those combinations</span>
         </div>
+        <div id="exp-viable" class="muted"></div>
+        <div id="exp-progress"></div>
         <div id="exp-meta" class="muted"></div>
         <table id="experiments"><thead><tr>
-          <th>status</th><th>OOS gate</th><th>strategy</th><th>family</th><th>config</th><th>symbols</th>
+          <th>status</th><th>OOS gate</th><th>strategy</th><th>family</th><th>variant</th><th>config</th><th>symbols</th>
           <th>trades</th><th>net</th><th>PF</th><th>exp_R</th><th>maxDD%</th>
           <th>OOS net</th><th>OOS PF</th><th>window</th>
         </tr></thead><tbody></tbody></table>
@@ -240,6 +262,7 @@ async function get(p){ const r=await fetch(p); if(!r.ok) throw new Error(p+': '+
 const money=(v)=> v===null||v===undefined?'—':v;
 const pct=(v)=> v===null||v===undefined?'—':(parseFloat(v)*100).toFixed(2);
 function cls(v){ return (v!==null&&v!==undefined&&parseFloat(v)>=0)?'pos':'neg'; }
+const tstamp=(v)=> !v?'—':String(v).replace('T',' ').replace(/(\.\d+)?(\+00:00|Z)?$/,'').slice(0,16);
 
 function kpis(el, items){ // items: [{l,v,cls?}]
   el.innerHTML='';
@@ -304,7 +327,7 @@ const LOADERS={
       {l:'Active strategy',v:(s.active_strategy||'—')+(s.strategy_version?(' v'+s.strategy_version):'')},
       {l:'Regime',v:s.current_regime||'—'},
       {l:'Symbols',v:(s.active_symbols||[]).join(', ')||'—'},
-      {l:'Last data',v:(s.last_data_timestamp||'—')},
+      {l:'Last data',v:tstamp(s.last_data_timestamp)},
       {l:'Emergency stop',v:s.emergency_stop_active?'ACTIVE':'off',cls:s.emergency_stop_active?'neg':'pos'},
     ]);
     const p=await get('/performance/summary');
@@ -386,9 +409,16 @@ async function loadExperiments(){
     for(const s of j.strategies){ const o=document.createElement('option'); o.value=s.name; o.textContent=`${s.name} (${s.family})`; sel.append(o);} _stratLoaded=true;}catch(e){} }
   const ex=await get('/experiments?limit=100');
   $('exp-meta').textContent = ex.experiments.length?ex.note:'no experiments yet — pick a strategy + symbols and Run.';
+  renderExpProgress(ex.experiments);
+  try{ const sv=await get('/experiments/suites'); const v=sv.viable_variants||{};
+    $('exp-viable').innerHTML = Object.keys(v).length
+      ? 'Viable (screened, top/family): '+Object.entries(v).map(([f,ns])=>`${f}: ${ns.join(', ')}`).join(' · ')+` — ${(sv.suites||[]).length} suite(s) would run`
+      : `<span class="note">No screen yet — Screen variants first, or Run suites uses the per-family cap (${(sv.suites||[]).length} suites).</span>`;
+  }catch(e){}
   table($('experiments'),
-    ['status','OOS gate','strategy','family','config','symbols','trades','net','PF','exp_R','maxDD%','OOS net','OOS PF','window'], ex.experiments, (c,r)=>{
+    ['status','OOS gate','strategy','family','variant','config','symbols','trades','net','PF','exp_R','maxDD%','OOS net','OOS PF','window'], ex.experiments, (c,r)=>{
     if(c==='strategy')return r.strategy_name;
+    if(c==='variant')return r.variant?`<span class="muted">${r.variant}</span>`:'—';
     if(c==='OOS gate'){ if(r.oos_passed===null||r.oos_passed===undefined)return '—';
       return r.oos_passed?'<span class="pos">PASS</span>':'<span class="neg">FAIL</span>'; }
     if(c==='config')return `<span class="muted">${r.config&&Object.keys(r.config).length?JSON.stringify(r.config):'default'}</span>`;
@@ -399,14 +429,41 @@ async function loadExperiments(){
     if(c==='OOS net')return `<span class="${cls(r.oos_net_profit)}">${money(r.oos_net_profit)}</span>`;
     if(c==='OOS PF')return money(r.oos_profit_factor);
     if(c==='window'){const w=r.window; return `<span class="muted">${w&&w[0]?w[0].slice(0,10)+' → '+(w[1]||'').slice(0,10):(r.error||'')}</span>`;}
-    if(c==='status')return `<span class="${r.status==='completed'?'pos':(r.status==='failed'?'neg':'muted')}">${r.status}</span>`;
+    if(c==='status')return `<span class="chip ${r.status}">${r.status}</span>`;
     return r[c];
   });
 }
+// A batch (the run_ids from the last Screen/Suites/Sweep launch) gets a highlighted progress bar.
+let LAST_BATCH=null, LAST_BATCH_LABEL='';
+function renderExpProgress(rows){
+  const el=$('exp-progress'); if(!el) return;
+  const batch = (LAST_BATCH&&LAST_BATCH.length) ? rows.filter(r=>LAST_BATCH.includes(r.run_id)) : null;
+  const scope = batch && batch.length ? batch : rows;
+  if(!scope.length){ el.innerHTML=''; return; }
+  const order=['completed','running','queued','failed'];
+  const counts={completed:0,running:0,queued:0,failed:0,other:0};
+  for(const r of scope){ (counts[r.status]!==undefined?counts[r.status]++:counts.other++); }
+  const total=scope.length, done=counts.completed+counts.failed;
+  const seg=(k)=> counts[k] ? `<span class="seg-${k}" style="width:${(counts[k]/total*100).toFixed(2)}%"></span>` : '';
+  const pile=order.map(seg).join('');
+  const label = batch&&batch.length ? (LAST_BATCH_LABEL||'last batch') : 'all experiments';
+  const running = counts.running>0;
+  el.innerHTML =
+    `<div class="progress"><div class="head">`+
+      `<b>${running?'⏳ Running':'✓ Idle'} — ${label}</b>`+
+      `<span class="muted">${done}/${total} finished</span>`+
+      (counts.failed?`<span class="chip failed">${counts.failed} failed</span>`:'')+
+    `</div><div class="bar">${pile}</div>`+
+    `<div class="legend">`+
+      order.filter(k=>counts[k]).map(k=>`<span><i class="seg-${k}"></i>${k} ${counts[k]}</span>`).join('')+
+    `</div></div>`;
+}
+function startBatch(ids,label){ LAST_BATCH=ids||null; LAST_BATCH_LABEL=label||''; }
 async function runExperiment(){
   const el=$('exp-status'); el.textContent='launching…'; const strat=$('exp-strategy').value;
   const syms=encodeURIComponent($('exp-symbols').value); const cfg=encodeURIComponent($('exp-config').value.trim()||'{}');
   try{ const r=await fetch(`/experiments/run?strategy=${strat}&symbols=${syms}&config=${cfg}`,{method:'POST'}); const j=await r.json();
+    if(r.ok&&j.run_id) startBatch([j.run_id], strat);
     el.textContent=r.ok?('queued '+(j.run_id||'').slice(0,8)+' (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2000);
 }
@@ -416,12 +473,22 @@ async function runSweep(){
   const values=encodeURIComponent($('exp-values').value.trim());
   if(!param||!values){ el.textContent='enter a param and values'; return; }
   try{ const r=await fetch(`/experiments/sweep?strategy=${strat}&symbols=${syms}&param=${param}&values=${values}`,{method:'POST'}); const j=await r.json();
+    if(r.ok&&j.run_ids) startBatch(j.run_ids, `sweep ${$('exp-param').value.trim()}`);
     el.textContent=r.ok?('queued '+(j.run_ids||[]).length+' runs (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
 }
+async function screenVariants(){
+  const el=$('suite-status'); el.textContent='screening variants individually…'; const syms=encodeURIComponent($('exp-symbols').value);
+  try{ const r=await fetch(`/experiments/variants/screen?symbols=${syms}`,{method:'POST'}); const j=await r.json();
+    if(r.ok&&j.run_ids) startBatch(j.run_ids, 'variant screen');
+    el.textContent=r.ok?('queued '+(j.variants_screened||0)+' variant screens (background; refreshing…)'):('error: '+(j.detail||r.status));
+  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
+}
 async function runSuites(){
-  const el=$('suite-status'); el.textContent='launching all suites…'; const syms=encodeURIComponent($('exp-symbols').value);
-  try{ const r=await fetch(`/experiments/suites/run?symbols=${syms}`,{method:'POST'}); const j=await r.json();
+  const el=$('suite-status'); el.textContent='launching suites…'; const syms=encodeURIComponent($('exp-symbols').value);
+  const top=encodeURIComponent($('exp-top').value||'2');
+  try{ const r=await fetch(`/experiments/suites/run?symbols=${syms}&top=${top}`,{method:'POST'}); const j=await r.json();
+    if(r.ok&&j.run_ids) startBatch(j.run_ids, 'suite run');
     el.textContent=r.ok?('queued '+(j.suites||0)+' suite backtests (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
 }

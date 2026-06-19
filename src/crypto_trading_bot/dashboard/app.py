@@ -271,14 +271,21 @@ def create_app(
         return svc.list_experiments(limit=limit)
 
     def _launch_experiment(
-        strategy: str, basket: list[str], timeframe: str, start: str | None, config: dict[str, Any]
+        strategy: str,
+        basket: list[str],
+        timeframe: str,
+        start: str | None,
+        config: dict[str, Any],
+        *,
+        family: str | None = None,
+        variant: str | None = None,
     ) -> str:
         """Validate, store a queued row (committed), and schedule one experiment → run_id."""
         try:
             build_experiment_strategy(strategy, config)  # validate strategy/suite + config
         except (KeyError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        family = "suite" if strategy == "suite" else family_of(strategy)
+        fam = family or ("suite" if strategy == "suite" else family_of(strategy))
         spec = ExperimentSpec(
             strategy_name=strategy,
             symbols=basket,
@@ -294,7 +301,8 @@ def create_app(
                     run_id=run_id,
                     status="queued",
                     strategy_name=strategy,
-                    family=family,
+                    family=fam,
+                    variant=variant,
                     timeframe=spec.timeframe.value,
                     symbols=basket,
                     config=config,
@@ -349,27 +357,56 @@ def create_app(
         return {"strategy": strategy, "param": param, "values": vals, "run_ids": run_ids}
 
     @app.get("/experiments/suites", dependencies=[Depends(require_auth)])
-    def experiments_suites() -> dict[str, Any]:
-        # The variant catalog + every cross-family suite (one combination per row).
+    def experiments_suites(
+        max_per_family: int = Query(2, ge=1, le=5), svc: DashboardService = Depends(get_service)
+    ) -> dict[str, Any]:
+        # Variant catalog, the (bounded) suites, and the screen-derived viable variants.
+        viable = svc.viable_variants(per_family=max_per_family)
+        suites = enumerate_suites(only=viable or None, max_per_family=max_per_family)
         return {
             "variants": [v.to_dict() for v in all_variants()],
-            "suites": [s.to_dict() for s in enumerate_suites()],
+            "viable_variants": viable,
+            "suites": [s.to_dict() for s in suites],
         }
+
+    @app.post("/experiments/variants/screen", dependencies=[Depends(require_auth)])
+    def experiments_variants_screen(
+        symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
+        timeframe: str = Query("1h"),
+        start: str | None = Query(None),
+    ) -> dict[str, Any]:
+        # Screen each enabled variant individually (one background experiment per variant), so
+        # only the viable ones combine into suites (the anti-exponential step).
+        basket = _basket(symbols)
+        run_ids = [
+            _launch_experiment(
+                v.strategy_name, basket, timeframe, start, dict(v.config),
+                family=v.family, variant=v.name,
+            )
+            for v in all_variants()
+            if v.enabled
+        ]
+        return {"variants_screened": len(run_ids), "run_ids": run_ids}
 
     @app.post("/experiments/suites/run", dependencies=[Depends(require_auth)])
     def experiments_suites_run(
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
         timeframe: str = Query("1h"),
         start: str | None = Query(None),
+        top: int = Query(2, ge=1, le=5, description="top variants per family (from the screen)"),
+        svc: DashboardService = Depends(get_service),
     ) -> dict[str, Any]:
-        # Authenticated control: fan out one background backtest per cross-family suite.
+        # Authenticated control: fan out one background backtest per cross-family suite. The
+        # product is bounded — only the top-``top`` screened variants per family combine (or the
+        # first ``top`` enabled if no screen exists yet), so adding variants never explodes it.
         basket = _basket(symbols)
-        suites = enumerate_suites()
+        viable = svc.viable_variants(per_family=top)
+        suites = enumerate_suites(only=viable or None, max_per_family=top)
         run_ids = [
             _launch_experiment("suite", basket, timeframe, start, dict(s.variant_by_family))
             for s in suites
         ]
-        return {"suites": len(suites), "run_ids": run_ids}
+        return {"suites": len(suites), "viable_variants": viable, "run_ids": run_ids}
 
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(

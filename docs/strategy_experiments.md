@@ -106,21 +106,40 @@ a **higher reward/risk** and/or **more selective** variant.
 
 | family | variants |
 | --- | --- |
-| trend | `trend_base`, `trend_high_rr` (target_rr 2.5), `trend_selective` (higher expected-move + cost buffer) |
-| range | `range_base`, `range_high_rr` (min_rr 1.5) |
-| breakout | `breakout_base`, `breakout_high_rr` (target_rr 3.0) |
+| trend | `trend_base`, `trend_high_rr` (target_rr 2.5), `trend_selective` (higher expected-move + cost buffer), `trend_fast` (swing_lookback 10), `ma_trend` (MA pullback, reward_rr 2.5) |
+| range | `range_base`, `range_high_rr` (min_rr 1.5), `range_selective` |
+| breakout | `breakout_base`, `breakout_high_rr` (target_rr 3.0), `breakout_wide` (breakout_window 30), `breakout_selective` |
 
 A **suite** is one variant from each family wired into a `RegimeRoutedStrategy` (the regime
 detector routes to the eligible member per bar). `enumerate_suites()` is the **cartesian
 product** — every combination — so each can be backtested on the combined, OOS-gated base and
-compared. Dashboard: `GET /experiments/suites` (catalog), **POST /experiments/suites/run** ("Run
-all suites" button → one background experiment per suite). The experiment executor builds a suite
-via `build_experiment_strategy` when `strategy_name == "suite"` and stores it under `family =
-"suite"`, so suites compare alongside single strategies (with the OOS gate column).
+compared. The experiment executor builds a suite via `build_experiment_strategy` when
+`strategy_name == "suite"` and stores it under `family = "suite"`, so suites compare alongside
+single strategies (with the OOS gate column).
 
-Adding a variant is a one-line entry in `FAMILY_VARIANTS`; the suite product expands
-automatically. None of this enables anything for demo/live — a suite is promoted only after a
-human reviews a passing combined out-of-sample gate.
+### Anti-exponential: screen-then-combine
+
+The catalog can grow freely, but the cartesian product would explode (`5×3×4 = 60` today,
+`10×10×10 = 1000` later). The fix is to **never combine bad variants**:
+
+1. **Screen** each variant on its own — `POST /experiments/variants/screen` ("Screen variants"
+   button) fans out one single-strategy combined-OOS backtest per variant. This is **linear** in
+   the catalog. Each screen run is tagged with its `variant` (DB column, migration `0010`) so its
+   result maps back.
+2. **Select** the survivors — `select_viable_variants(results, per_family=top)` keeps only the
+   top-`top` variants per family by out-of-sample net profit (dropping any with zero OOS trades).
+   `DashboardService.viable_variants` derives this from the latest completed screen per variant.
+3. **Combine** only the survivors — `enumerate_suites(only=viable, max_per_family=top)` takes the
+   product over the small viable set, so it is at most `top ** 3` regardless of catalog size.
+
+`POST /experiments/suites/run?top=N` ("Run suites" button) runs this bounded set; `GET
+/experiments/suites` shows the viable set + the suites that would run. Three independent bounds
+protect the product: the `enabled=False` flag (manual exclusion), `max_per_family` (hard cap),
+and the screened `viable` set (data-driven). The CLI mirror is
+`scripts/run_suites.py --screen --top N` (fetches data once, screens, then runs the survivors).
+
+Adding a variant is a one-line entry in `FAMILY_VARIANTS`. None of this enables anything for
+demo/live — a suite is promoted only after a human reviews a passing combined out-of-sample gate.
 
 ## Validation gate (out-of-sample on the combined base)
 

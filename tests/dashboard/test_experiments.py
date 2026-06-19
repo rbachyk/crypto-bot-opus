@@ -339,3 +339,89 @@ def test_suites_run_route_fans_out(fresh_db: Database) -> None:
 
 def test_suites_run_requires_auth(fresh_db: Database) -> None:
     assert _client(fresh_db).post("/experiments/suites/run").status_code == 401
+
+
+# --- screen-then-combine (anti-exponential) ----------------------------------
+
+
+def test_variants_screen_route_fans_out_and_tags_each_run(fresh_db: Database) -> None:
+    from crypto_trading_bot.strategies.suites import all_variants
+
+    client = _client(fresh_db)
+    resp = client.post("/experiments/variants/screen?symbols=BTCUSDT", auth=AUTH)
+    assert resp.status_code == 200
+    body = resp.json()
+    enabled = [v for v in all_variants() if v.enabled]
+    assert body["variants_screened"] == len(body["run_ids"]) == len(enabled)
+    rows = client.get("/experiments", auth=AUTH).json()["experiments"]
+    screened = [r for r in rows if r["run_id"] in body["run_ids"]]
+    # Each screen run is a single-strategy backtest tagged with its variant + family.
+    assert all(r["status"] == "completed" for r in screened)
+    assert {r["variant"] for r in screened} == {v.name for v in enabled}
+    assert all(r["family"] in {"trend", "range", "breakout"} for r in screened)
+
+
+def test_screen_keeps_suites_bounded(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    # No screens yet → no viable set, suites fall back to the per-family cap.
+    before = client.get("/experiments/suites?max_per_family=1", auth=AUTH).json()
+    assert before["viable_variants"] == {}
+    assert len(before["suites"]) == 1
+
+    client.post("/experiments/variants/screen?symbols=BTCUSDT", auth=AUTH)
+
+    after = client.get("/experiments/suites?max_per_family=2", auth=AUTH).json()
+    # Whether or not the screen yields a viable set, suites stay bounded by the cap.
+    assert all(len(names) <= 2 for names in after["viable_variants"].values())
+    assert len(after["suites"]) <= 2**3
+
+
+def test_suites_run_is_bounded_by_top(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    client.post("/experiments/variants/screen?symbols=BTCUSDT", auth=AUTH)
+    resp = client.post("/experiments/suites/run?symbols=BTCUSDT&top=1", auth=AUTH)
+    assert resp.status_code == 200
+    body = resp.json()
+    # top=1 → at most one variant per family → at most one suite.
+    assert body["suites"] == len(body["run_ids"]) == 1
+
+
+def test_viable_variants_keeps_top_screened_per_family(fresh_db: Database) -> None:
+    # Seed completed screen rows directly (deterministic) and prove the top-per-family mapping.
+    settings = make_settings()
+    seeds = [
+        ("trend_base", "trend", "10", 40),
+        ("trend_high_rr", "trend", "30", 40),
+        ("trend_selective", "trend", "20", 40),
+        ("range_base", "range", "5", 40),
+        ("breakout_base", "breakout", "-3", 0),  # no OOS trades → not viable
+    ]
+    with fresh_db.session() as session:
+        for name, fam, oos_net, oos_trades in seeds:
+            session.add(
+                StrategyExperiment(
+                    bot_instance_id=settings.bot_instance_id,
+                    run_id=new_id(),
+                    status="completed",
+                    strategy_name="x",
+                    family=fam,
+                    variant=name,
+                    timeframe="1h",
+                    symbols=["BTCUSDT"],
+                    config={},
+                    oos_net_profit=Decimal(oos_net),
+                    oos_trade_count=oos_trades,
+                )
+            )
+    from crypto_trading_bot.dashboard.service import DashboardService
+
+    with fresh_db.session() as session:
+        svc = DashboardService(session, settings)
+        viable = svc.viable_variants(per_family=2)
+    assert viable["trend"] == ["trend_high_rr", "trend_selective"]  # top 2 by OOS net
+    assert viable["range"] == ["range_base"]
+    assert "breakout" not in viable  # zero OOS trades → excluded
+
+
+def test_variants_screen_requires_auth(fresh_db: Database) -> None:
+    assert _client(fresh_db).post("/experiments/variants/screen").status_code == 401

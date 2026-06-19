@@ -83,7 +83,7 @@ def default_experiment_fetch(
     return out
 
 
-def _manager_for(symbols: list[str]) -> PortfolioRiskManager:
+def backtest_portfolio_manager(symbols: list[str]) -> PortfolioRiskManager:
     """A permissive backtest portfolio manager: one position per symbol, edge not risk-capped.
 
     The portfolio caps are deliberately loosened for a *measurement* experiment so the result
@@ -143,7 +143,7 @@ def execute_strategy_experiment(
             for symbol in candles_by_symbol
         }
         oos = run_multi_symbol_oos(
-            manager=_manager_for(list(candles_by_symbol)),
+            manager=backtest_portfolio_manager(list(candles_by_symbol)),
             strategies=strategies,
             candles_by_symbol=candles_by_symbol,
             trading_mode=TradingMode.backtest,
