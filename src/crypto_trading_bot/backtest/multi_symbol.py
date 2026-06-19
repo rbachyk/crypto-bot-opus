@@ -26,6 +26,7 @@ from crypto_trading_bot.execution.portfolio_runner import (
     PortfolioPaperRunner,
     PortfolioRunResult,
     ProgressCallback,
+    StatsCallback,
 )
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskManager
 from crypto_trading_bot.strategies.base import Strategy
@@ -69,6 +70,7 @@ def run_multi_symbol_backtest(
     be_trigger_r: Decimal = Decimal("1.0"),
     max_holding_bars: int | None = None,
     progress_cb: ProgressCallback | None = None,
+    stats_cb: StatsCallback | None = None,
 ) -> MultiSymbolBacktestResult:
     """Run the basket through signal → risk → executor and return combined + per-symbol metrics."""
     runner = PortfolioPaperRunner(
@@ -79,7 +81,7 @@ def run_multi_symbol_backtest(
         be_trigger_r=be_trigger_r,
         max_holding_bars=max_holding_bars,
     )
-    run = runner.run(candles_by_symbol, progress_cb=progress_cb)
+    run = runner.run(candles_by_symbol, progress_cb=progress_cb, stats_cb=stats_cb)
     symbols = list(candles_by_symbol)
 
     combined = combined_metrics(run.trades, starting_equity=starting_equity)
@@ -134,6 +136,7 @@ def run_multi_symbol_oos(
     be_trigger_r: Decimal = Decimal("1.0"),
     max_holding_bars: int | None = None,
     progress_cb: ProgressCallback | None = None,
+    stats_cb: StatsCallback | None = None,
 ) -> MultiSymbolOOSResult:
     """Run full / in-sample / out-of-sample combined backtests and apply Gate A to combined OOS.
 
@@ -164,6 +167,9 @@ def run_multi_symbol_oos(
         if progress_cb is not None:
             base, span = offsets[pass_idx] / total, weights[pass_idx] / total
             sub_cb = lambda frac: progress_cb(base + frac * span)  # noqa: E731
+        # Live partial stats only on the full pass — it produces the headline trade_count/net,
+        # and runs first, so the row fills in while the (longest) pass is computing.
+        pass_stats = stats_cb if pass_idx == 0 else None
         return run_multi_symbol_backtest(
             manager=manager,
             strategies=strategies,
@@ -173,6 +179,7 @@ def run_multi_symbol_oos(
             be_trigger_r=be_trigger_r,
             max_holding_bars=max_holding_bars,
             progress_cb=sub_cb,
+            stats_cb=pass_stats,
         )
 
     full = _run(candles_by_symbol, 0)

@@ -165,6 +165,15 @@ def execute_strategy_experiment(
     # times per second at most — enough for a smooth bar without hammering the DB.
     last_write = [0.0, 0.0]  # [monotonic time, fraction]
 
+    # Latest partial stats from the full pass — written alongside progress so the row shows live
+    # trade count + net while the (long) backtest is still running, not 0 until it finishes.
+    partial_trades = [0]
+    partial_net = [Decimal("0")]
+
+    def _stats(trades: int, net: Decimal) -> None:
+        partial_trades[0] = trades
+        partial_net[0] = net
+
     def _report(frac: float) -> None:
         now = time.monotonic()
         if frac < 1.0 and now - last_write[0] < 1.0 and frac - last_write[1] < 0.02:
@@ -174,6 +183,8 @@ def execute_strategy_experiment(
             exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=instance)
             if exp is not None and exp.status == "running":
                 exp.progress = round(frac, 4)
+                exp.trade_count = partial_trades[0]
+                exp.net_profit = partial_net[0]
                 session.commit()
 
     try:
@@ -193,6 +204,7 @@ def execute_strategy_experiment(
             trading_mode=TradingMode.backtest,
             starting_equity=spec.starting_equity,
             progress_cb=_report,
+            stats_cb=_stats,
         )
         result = oos.full
         config_version = next(iter(strategies.values())).config_hash()

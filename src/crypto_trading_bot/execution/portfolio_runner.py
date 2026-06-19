@@ -41,6 +41,8 @@ _ZERO = Decimal("0")
 
 # Called with the fraction (0..1) of bars processed, to drive a live progress bar.
 ProgressCallback = Callable[[float], None]
+# Called with (closed-trade count, realized P&L) so far, for live partial stats during a run.
+StatsCallback = Callable[[int, Decimal], None]
 
 
 def apply_breakeven_stop(
@@ -128,6 +130,7 @@ class PortfolioPaperRunner:
         candles_by_symbol: dict[str, list[Kline]],
         *,
         progress_cb: ProgressCallback | None = None,
+        stats_cb: StatsCallback | None = None,
     ) -> PortfolioRunResult:
         symbols = list(candles_by_symbol)
         n = min(len(candles_by_symbol[s]) for s in symbols)
@@ -140,8 +143,11 @@ class PortfolioPaperRunner:
         step = max(1, n // 100)
 
         for i in range(n):
-            if progress_cb is not None and i % step == 0:
-                progress_cb(i / n)
+            if i % step == 0:
+                if progress_cb is not None:
+                    progress_cb(i / n)
+                if stats_cb is not None:  # live partial stats (closed trades so far + realized)
+                    stats_cb(len(result.trades), result.realized_pnl)
             # A) resolve exits, then move winners to breakeven.
             for symbol in symbols:
                 broker = self.brokers[symbol]

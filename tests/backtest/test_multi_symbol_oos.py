@@ -96,6 +96,25 @@ def test_oos_reports_monotonic_progress_to_one() -> None:
     assert seen[-1] == 1.0  # ends complete
 
 
+def test_oos_reports_live_partial_stats_during_full_pass() -> None:
+    eth = _series("ETHUSDT", 100, 90)
+    btc = _series("BTCUSDT", 200, 90)
+    seen: list[tuple[int, Decimal]] = []
+    res = run_multi_symbol_oos(
+        manager=_manager(),
+        strategies={"ETHUSDT": _EveryOtherLong(), "BTCUSDT": _EveryOtherLong()},
+        candles_by_symbol={"ETHUSDT": eth, "BTCUSDT": btc},
+        trading_mode=TradingMode.backtest,
+        oos_fraction=D("0.3"),
+        stats_cb=lambda n, net: seen.append((n, net)),
+    )
+    assert seen  # partial stats were reported during the run
+    counts = [n for n, _ in seen]
+    assert counts == sorted(counts)  # trade count only grows
+    # The last partial count approaches the final full-pass trade count.
+    assert counts[-1] <= res.full.combined.trade_count
+
+
 def test_oos_split_runs_three_segments_and_gates() -> None:
     eth = _series("ETHUSDT", 100, 60)
     btc = _series("BTCUSDT", 200, 60)
