@@ -110,12 +110,29 @@ those, run via `scripts/run_carry_validate.py` (Bybit public funding, no keys, n
   amortizes to near-zero, so for funding-only this is rarely binding — the binding risks are
   funding *decay*, caught by walk-forward, and basis/rebalancing, the next layer.)
 
-**Measured result (2021→2026, public funding):** ETHUSDT +13.0%/yr with 7/8 folds positive
-(worst −0.6%) and BTCUSDT +12.3%/yr with 8/8 folds positive (worst +1.5%) both **PASS**; SOLUSDT
-(+0.3%/yr, 5/8 folds, one fold −59.8%) **FAILS** — fragile, correctly rejected. This is
-**funding-only**: a PASS is necessary, not sufficient. The next gates are the all-in basis-drift +
-financing/cost-of-capital walk-forward (slices 3–4) and a real Bybit-demo run, before any
-promotion. Nothing here enables demo/live.
+**Funding-only result (2021→2026, public funding):** ETHUSDT +13.0%/yr with 7/8 folds positive
+(worst −0.6%) and BTCUSDT +12.3%/yr with 8/8 folds positive (worst +1.5%) both **PASS** the
+funding gate; SOLUSDT (+0.3%/yr, 5/8 folds, one fold −59.8%) **FAILS**. A funding PASS is
+necessary, not sufficient.
+
+### All-in walk-forward (the honest profitability number)
+
+`walk_forward_all_in` (run with `scripts/run_carry_validate.py --basis`) repeats the walk-forward
+on the **all-in** carry — funding + spot-leg basis − setup − rebalancing, **financed** (÷ the
+~1.5× capital actually deployed) and compared to a 4% risk-free hurdle (`apply_financing`). Robust
+only if a high fraction of OOS folds beat cash.
+
+**Measured (2021→2026, conservative financing):** the funding edge does **not** survive. ETHUSDT
+all-in return on capital is +4.74%/yr — **excess over risk-free only +0.74%/yr, and just 4/8 folds
+beat cash** (worst −3.6%); BTCUSDT +4.80%/yr → **+0.80%/yr, 4/8 folds** (worst −3.5%). Both
+**FAIL** the walk-forward. The headline +13%/yr funding is almost entirely consumed by the spot
+basis and the cost of capital. **Carry is therefore not a validated champion** as modeled — a
+marginal, time-unstable edge, correctly rejected before any demo/live promotion.
+
+Constructive next step under study: a **selective** carry (only hold when funding is rich enough
+to clear the all-in hurdle, via the strategy's `open_hurdle_annualized`) re-validated through the
+`CarryRunner` per fold — does conditioning on rich-funding periods turn a fragile always-on carry
+into a robust one, or confirm carry isn't enough? Nothing here enables demo/live.
 
 ## Risk engine as the final gate (Phase 5)
 

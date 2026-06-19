@@ -7,9 +7,12 @@ from decimal import Decimal
 
 import pytest
 
+from crypto_trading_bot.analytics.basis_carry import BasisCarryPoint
 from crypto_trading_bot.analytics.carry_validation import (
     cost_sensitivity_funding,
+    validate_all_in_carry,
     validate_funding_carry,
+    walk_forward_all_in,
     walk_forward_funding,
 )
 from crypto_trading_bot.domain.market_data import Exchange, FundingRate
@@ -79,3 +82,40 @@ def test_combined_verdict_shapes() -> None:
 def test_walk_forward_rejects_too_few_settlements() -> None:
     with pytest.raises(ValueError, match="need >="):
         walk_forward_funding(_series(["0.0005"] * 10), n_folds=8)
+
+
+def _points(rate: str, *, n: int, basis_bps: str = "0") -> list[BasisCarryPoint]:
+    """Aligned basis points with a constant funding rate and a flat (closed) basis."""
+    spot = Decimal("3000")
+    perp = spot * (Decimal("1") + Decimal(basis_bps) / Decimal("10000"))
+    return [
+        BasisCarryPoint(
+            funding_time=_T0 + timedelta(hours=_INTERVAL_H * i),
+            rate=Decimal(rate),
+            perp_price=perp,
+            spot_price=spot,
+        )
+        for i in range(n)
+    ]
+
+
+def test_all_in_walk_forward_robust_for_a_fat_flat_basis_carry() -> None:
+    # Fat funding, flat (zero) basis so convergence P&L ~0; after financing it should still
+    # clear the 4% risk-free hurdle in every fold.
+    wf = walk_forward_all_in(_points("0.0006", n=240), symbol="ETHUSDT", n_folds=8)
+    assert wf.n_folds == 8
+    assert wf.folds_positive == 8 and wf.robust is True
+    assert wf.full_excess > 0
+
+
+def test_all_in_walk_forward_fragile_when_funding_thin() -> None:
+    # Thin funding that, after dividing by capital and subtracting the 4% hurdle, fails.
+    wf = walk_forward_all_in(_points("0.00002", n=240), symbol="ETHUSDT", n_folds=8)
+    assert wf.robust is False
+    assert wf.full_excess < 0
+
+
+def test_validate_all_in_carry_shape() -> None:
+    v = validate_all_in_carry(_points("0.0006", n=240), symbol="ETHUSDT", n_folds=8)
+    assert v["passed"] is True
+    assert "all_in_walk_forward" in v and v["reason"]

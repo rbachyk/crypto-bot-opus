@@ -18,9 +18,13 @@ import json
 import sys
 from datetime import UTC, datetime
 
-from crypto_trading_bot.analytics.carry_validation import validate_funding_carry
-from crypto_trading_bot.data.carry_fetch import fetch_all_funding
-from crypto_trading_bot.domain.market_data import validate_symbol
+from crypto_trading_bot.analytics.basis_carry import build_basis_points
+from crypto_trading_bot.analytics.carry_validation import (
+    validate_all_in_carry,
+    validate_funding_carry,
+)
+from crypto_trading_bot.data.carry_fetch import fetch_all_funding, fetch_all_klines
+from crypto_trading_bot.domain.market_data import Timeframe, validate_symbol
 from crypto_trading_bot.exchange.bybit import BybitPublicMarketData
 
 
@@ -35,6 +39,48 @@ def _fmt_pct(x: str) -> str:
     return f"{float(x) * 100:+.2f}%/yr"
 
 
+def _validate_basis(symbol: str, start, end, args, results: list[dict]) -> None:
+    """All-in (funding + basis + financing) walk-forward for one symbol."""
+    perp = BybitPublicMarketData(category="linear", allowed_symbols={symbol})
+    spot = BybitPublicMarketData(category="spot", allowed_symbols={symbol})
+    try:
+        pace = args.pace
+        h1 = Timeframe.h1
+        rates = fetch_all_funding(perp, symbol, start=start, end=end, pace_seconds=pace)
+        perp_k = fetch_all_klines(perp, symbol, h1, start=start, end=end, pace_seconds=pace)
+        spot_k = fetch_all_klines(spot, symbol, h1, start=start, end=end, pace_seconds=pace)
+    finally:
+        perp.close()
+        spot.close()
+    points = build_basis_points(rates, perp_k, spot_k)
+    if len(points) < 2 * args.folds:
+        print(f"{symbol}: only {len(points)} aligned points — skipping.", file=sys.stderr)
+        return
+    v = validate_all_in_carry(points, symbol=symbol, n_folds=args.folds)
+    results.append(v)
+    wf = v["all_in_walk_forward"]
+    print(f"\n=== {symbol} === ALL-IN ({wf['n_folds']} folds, {len(points)} aligned points)",
+          file=sys.stderr)
+    print(
+        f"  full return on capital : {_fmt_pct(wf['full_return_on_capital'])}, "
+        f"excess over risk-free : {_fmt_pct(wf['full_excess'])}",
+        file=sys.stderr,
+    )
+    print(
+        f"  walk-forward excess    : {wf['folds_positive']}/{wf['n_folds']} folds beat cash "
+        f"({float(wf['fraction_positive']) * 100:.0f}%), mean {_fmt_pct(wf['mean_excess'])}, "
+        f"worst {_fmt_pct(wf['min_excess'])}  [{'ROBUST' if wf['robust'] else 'FRAGILE'}]",
+        file=sys.stderr,
+    )
+    print(
+        "  per-fold excess        : "
+        + ", ".join(_fmt_pct(f["excess_over_risk_free"]) for f in wf["folds"]),
+        file=sys.stderr,
+    )
+    verdict = "PASS" if v["passed"] else "FAIL"
+    print(f"  VERDICT                : {verdict} — {v['reason']}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Walk-forward + cost-sensitivity validation for carry.")
     p.add_argument("--symbols", default="ETHUSDT")
@@ -42,6 +88,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--end", default=None)
     p.add_argument("--folds", type=int, default=8)
     p.add_argument("--pace", type=float, default=0.2)
+    p.add_argument(
+        "--basis",
+        action="store_true",
+        help="all-in walk-forward: funding + basis + financing vs risk-free (fetches spot klines)",
+    )
     args = p.parse_args(argv)
 
     symbols = [validate_symbol(s) for s in args.symbols.split(",") if s.strip()]
@@ -50,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
 
     results: list[dict] = []
     for symbol in symbols:
+        if args.basis:
+            _validate_basis(symbol, start, end, args, results)
+            continue
         client = BybitPublicMarketData(allowed_symbols={symbol})
         try:
             rates = fetch_all_funding(
