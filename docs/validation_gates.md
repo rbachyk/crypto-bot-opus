@@ -95,6 +95,28 @@ deliberately conservative so it never flatters a strategy:
 > real limitations: realistic 1m execution needs spread, best bid/ask, trades, or
 > order-book data beyond OHLCV.
 
+## Carry validation: walk-forward + cost sensitivity
+
+A single full-window `net_annualized > 0` is weak evidence — it can be one fat period, or a thin
+edge any honest cost bump erases. `analytics/carry_validation.py` adds the two gates that catch
+those, run via `scripts/run_carry_validate.py` (Bybit public funding, no keys, no orders):
+
+- **Walk-forward** (`walk_forward_funding`) — split the settlement series into consecutive
+  out-of-sample folds and re-measure the net edge in each. *Robust* = net-positive in ≥70% of
+  folds with a positive mean (conservative: each fold pays the full setup cost amortized over its
+  own span). This is what kills "it only worked in one quarter."
+- **Cost sensitivity** (`cost_sensitivity_funding`) — re-measure net as taker/​spread/​slippage
+  scale up; reports the **break-even cost multiple**. (For long holds the one-time setup cost
+  amortizes to near-zero, so for funding-only this is rarely binding — the binding risks are
+  funding *decay*, caught by walk-forward, and basis/rebalancing, the next layer.)
+
+**Measured result (2021→2026, public funding):** ETHUSDT +13.0%/yr with 7/8 folds positive
+(worst −0.6%) and BTCUSDT +12.3%/yr with 8/8 folds positive (worst +1.5%) both **PASS**; SOLUSDT
+(+0.3%/yr, 5/8 folds, one fold −59.8%) **FAILS** — fragile, correctly rejected. This is
+**funding-only**: a PASS is necessary, not sufficient. The next gates are the all-in basis-drift +
+financing/cost-of-capital walk-forward (slices 3–4) and a real Bybit-demo run, before any
+promotion. Nothing here enables demo/live.
+
 ## Risk engine as the final gate (Phase 5)
 
 Even when a strategy proposes a trade and the backtest looks favorable, the
