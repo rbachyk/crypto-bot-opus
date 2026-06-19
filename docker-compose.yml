@@ -65,6 +65,26 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  # Live market-data collector — streams Bybit public klines into the DB (no keys, no orders).
+  collector:
+    build: .
+    command:
+      - "python"
+      - "scripts/run_collector.py"
+      - "--symbols"
+      - "ETHUSDT,BTCUSDT,SOLUSDT"
+      - "--timeframes"
+      - "1m,5m,15m,1h"
+    env_file: [.env.opus]
+    environment:
+      DATABASE_URL: postgresql+psycopg://crypto_bot_opus:${POSTGRES_PASSWORD}@postgres:5432/crypto_bot_opus
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
   # On-demand research/ops runner (e.g. Gate A backtests). NOT started by `up`
   # (profile-gated) — invoke with `docker compose --profile tools run --rm tools ...`
   # or `make gate-a`. Same image; talks to the INTERNAL postgres (no host port needed),

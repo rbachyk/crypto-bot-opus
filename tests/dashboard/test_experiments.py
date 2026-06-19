@@ -475,6 +475,27 @@ def test_recover_requeues_and_completes_interrupted_jobs(fresh_db: Database) -> 
         assert exp.progress == 1.0
 
 
+def test_recover_resubmits_previously_running_job_first(fresh_db: Database) -> None:
+    # The job that was running (the one you were watching) is re-queued before the queued ones.
+    from crypto_trading_bot.dashboard.experiment_jobs import recover_interrupted_experiments
+
+    settings = make_settings()
+    inst = settings.bot_instance_id
+    _seed(fresh_db, inst, "q_old", "queued")
+    _seed(fresh_db, inst, "the_running_one", "running")
+    _seed(fresh_db, inst, "q_new", "queued")
+
+    order: list[str] = []
+
+    class _Recorder:
+        def schedule(self, *, database, settings, run_id, spec) -> None:
+            order.append(run_id)
+
+    recover_interrupted_experiments(fresh_db, settings, _Recorder())
+    assert order[0] == "the_running_one"  # the watched job resumes first
+    assert set(order) == {"q_old", "the_running_one", "q_new"}
+
+
 # --- cancellation + serial worker --------------------------------------------
 
 

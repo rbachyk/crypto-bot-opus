@@ -259,14 +259,22 @@ def recover_interrupted_experiments(
     ``running`` forever (and ``queued`` jobs never picked up). On boot we reset those rows to
     ``queued`` and re-submit them. Backtests aren't checkpointed, so this **re-runs from the
     start** (deterministic — same inputs, same result) rather than literally resuming mid-way.
+
+    Order matters: the job that *was* running is re-submitted **first** (so the one you were
+    watching resumes first), then the rest in original submission order.
     """
     instance = settings.bot_instance_id
     jobs: list[tuple[str, ExperimentSpec]] = []
     with database.session() as session:
         repo = StrategyExperimentRepository(session)
-        for r in repo.recent(bot_instance_id=instance, limit=1000):
-            if r.status not in ("running", "queued"):
-                continue
+        rows = [
+            r
+            for r in repo.recent(bot_instance_id=instance, limit=1000)
+            if r.status in ("running", "queued")
+        ]
+        # Previously-running first (status != "running" sorts after), then oldest-queued first.
+        rows.sort(key=lambda r: (r.status != "running", r.created_at))
+        for r in rows:
             r.status = "queued"
             r.progress = None
             r.started_at = None
