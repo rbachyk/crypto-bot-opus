@@ -176,7 +176,7 @@ class OperationalRecorder:
     def record_fill(
         self,
         *,
-        order_id: str,
+        order_id: str | None = None,
         symbol: str,
         side: str,
         price: Decimal,
