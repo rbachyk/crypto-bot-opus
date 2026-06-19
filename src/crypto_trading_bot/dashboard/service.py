@@ -226,6 +226,27 @@ class DashboardService:
         stmt = self._apply_scope(stmt, ClosedTrade).order_by(ClosedTrade.closed_at.asc())
         return list(self.session.scalars(stmt).all())
 
+    def filtered_trades(
+        self,
+        *,
+        symbol: str | None = None,
+        strategy: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> list[ClosedTrade]:
+        """Scope-aware closed trades, further narrowed by the chart filter bar (chronological)."""
+        stmt = select(ClosedTrade).where(ClosedTrade.bot_instance_id == self.instance)
+        stmt = self._apply_scope(stmt, ClosedTrade)
+        if symbol:
+            stmt = stmt.where(ClosedTrade.symbol == symbol)
+        if strategy:
+            stmt = stmt.where(ClosedTrade.strategy_name == strategy)
+        if start is not None:
+            stmt = stmt.where(ClosedTrade.closed_at >= start)
+        if end is not None:
+            stmt = stmt.where(ClosedTrade.closed_at <= end)
+        return list(self.session.scalars(stmt.order_by(ClosedTrade.closed_at.asc())).all())
+
     # -------------------------------------------------------------- status
     def _pnl_since(self, since: datetime) -> Decimal:
         stmt = select(ClosedTrade).where(

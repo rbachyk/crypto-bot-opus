@@ -16,6 +16,42 @@ def _seed_mixed(session: Session) -> None:
     make_closed_trade(session, net_pnl="-10", r_multiple="-1", closed_at=utc_from_millis(4 * MIN))
 
 
+_DAY = 86_400_000
+
+
+def test_timeseries_groups_by_grain_with_cumulative_equity(dash: DashboardHarness) -> None:
+    dash.seed(
+        lambda s: (
+            make_closed_trade(s, net_pnl="10", closed_at=utc_from_millis(1 * _DAY)),
+            make_closed_trade(s, net_pnl="-4", closed_at=utc_from_millis(2 * _DAY)),
+            make_closed_trade(s, net_pnl="6", closed_at=utc_from_millis(40 * _DAY)),  # next month
+        )
+    )
+    day = dash.client.get("/performance/timeseries?grain=day", auth=dash.auth).json()
+    assert day["grain"] == "day" and len(day["buckets"]) == 3
+    assert [b["cum_equity"] for b in day["buckets"]] == ["110", "106", "112"]
+
+    month = dash.client.get("/performance/timeseries?grain=month", auth=dash.auth).json()
+    assert len(month["buckets"]) == 2  # two days in month 1, one in month 2
+    assert month["buckets"][0]["net_pnl"] == "6"  # 10 - 4
+    assert month["buckets"][1]["net_pnl"] == "6"
+
+
+def test_timeseries_respects_date_and_symbol_filters(dash: DashboardHarness) -> None:
+    def _seed(s: Session) -> None:
+        make_closed_trade(s, symbol="ETHUSDT", net_pnl="10", closed_at=utc_from_millis(1 * _DAY))
+        make_closed_trade(s, symbol="BTCUSDT", net_pnl="99", closed_at=utc_from_millis(1 * _DAY))
+        make_closed_trade(s, symbol="ETHUSDT", net_pnl="5", closed_at=utc_from_millis(9 * _DAY))
+
+    dash.seed(_seed)
+    eth = dash.client.get("/performance/timeseries?grain=day&symbol=ETHUSDT", auth=dash.auth).json()
+    assert [b["net_pnl"] for b in eth["buckets"]] == ["10", "5"]  # BTC's 99 excluded
+    win = dash.client.get(
+        "/performance/timeseries?grain=day&symbol=ETHUSDT&start=1970-01-05", auth=dash.auth
+    ).json()
+    assert [b["net_pnl"] for b in win["buckets"]] == ["5"]  # date window trims the first day
+
+
 def test_summary_metrics(dash: DashboardHarness) -> None:
     dash.seed(_seed_mixed)
     p = dash.client.get("/performance/summary", auth=dash.auth).json()

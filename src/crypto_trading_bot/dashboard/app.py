@@ -10,6 +10,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 
@@ -35,6 +36,7 @@ from crypto_trading_bot.strategies.factory import (
 from crypto_trading_bot.strategies.suites import all_variants, enumerate_suites
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
+_STATIC_DIR = Path(__file__).parent / "static"
 
 
 def _parse_dt(value: str | None) -> datetime | None:
@@ -67,6 +69,9 @@ def create_app(
     app = FastAPI(title="crypto-trading-bot (opus) dashboard", version="0.1.0")
     app.state.settings = settings
     app.state.database = database
+    # Vendored assets (ECharts) — self-hosted so the dashboard works offline on the VPS.
+    if _STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
     def get_session() -> Iterator[Session]:
         with database.session() as session:
@@ -154,20 +159,51 @@ def create_app(
     ) -> list[dict[str, Any]]:
         return svc.list_decisions(limit=limit)
 
-    @app.get("/performance/summary", dependencies=[Depends(require_auth)])
-    def performance_summary(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
-        return performance.summarize(svc._closed_trades(), starting_equity=starting_equity)
-
-    @app.get("/performance/equity-curve", dependencies=[Depends(require_auth)])
-    def equity_curve(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
-        return performance.equity_curve_payload(
-            svc._closed_trades(), starting_equity=starting_equity
+    def _chart_trades(
+        svc: DashboardService, symbol: str | None, strategy: str | None,
+        start: str | None, end: str | None,
+    ) -> Any:
+        return svc.filtered_trades(
+            symbol=symbol, strategy=strategy, start=_parse_dt(start), end=_parse_dt(end)
         )
 
+    @app.get("/performance/summary", dependencies=[Depends(require_auth)])
+    def performance_summary(
+        symbol: str | None = None, strategy: str | None = None,
+        start: str | None = None, end: str | None = None,
+        svc: DashboardService = Depends(get_service),
+    ) -> dict[str, Any]:
+        trades = _chart_trades(svc, symbol, strategy, start, end)
+        return performance.summarize(trades, starting_equity=starting_equity)
+
+    @app.get("/performance/equity-curve", dependencies=[Depends(require_auth)])
+    def equity_curve(
+        symbol: str | None = None, strategy: str | None = None,
+        start: str | None = None, end: str | None = None,
+        svc: DashboardService = Depends(get_service),
+    ) -> dict[str, Any]:
+        trades = _chart_trades(svc, symbol, strategy, start, end)
+        return performance.equity_curve_payload(trades, starting_equity=starting_equity)
+
     @app.get("/performance/drawdown", dependencies=[Depends(require_auth)])
-    def drawdown(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
-        return performance.drawdown_curve_payload(
-            svc._closed_trades(), starting_equity=starting_equity
+    def drawdown(
+        symbol: str | None = None, strategy: str | None = None,
+        start: str | None = None, end: str | None = None,
+        svc: DashboardService = Depends(get_service),
+    ) -> dict[str, Any]:
+        trades = _chart_trades(svc, symbol, strategy, start, end)
+        return performance.drawdown_curve_payload(trades, starting_equity=starting_equity)
+
+    @app.get("/performance/timeseries", dependencies=[Depends(require_auth)])
+    def performance_timeseries(
+        grain: str = Query("day", pattern="^(day|week|month|year)$"),
+        symbol: str | None = None, strategy: str | None = None,
+        start: str | None = None, end: str | None = None,
+        svc: DashboardService = Depends(get_service),
+    ) -> dict[str, Any]:
+        trades = _chart_trades(svc, symbol, strategy, start, end)
+        return performance.timeseries_payload(
+            trades, starting_equity=starting_equity, grain=grain
         )
 
     @app.get("/performance/by-regime", dependencies=[Depends(require_auth)])

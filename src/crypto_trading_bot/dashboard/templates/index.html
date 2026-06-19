@@ -75,6 +75,12 @@
     input,select{background:var(--bg2);color:var(--fg);border:1px solid var(--line2);border-radius:var(--radius-sm);padding:7px 10px;font-size:13px;transition:border-color .12s}
     input:focus,select:focus{outline:none;border-color:var(--blue)}
     svg{display:block;width:100%;height:96px}
+    .chart{width:100%;height:240px} .chart.sm{height:150px} .chart.cal{height:200px}
+    .filterbar{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-bottom:16px;padding:12px 14px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+    .filterbar .fb-label{font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--faint);margin-right:2px}
+    .seg-ctl{display:inline-flex;border:1px solid var(--line2);border-radius:var(--radius-sm);overflow:hidden}
+    .seg-ctl button{border:none;border-radius:0;background:transparent;padding:7px 13px;color:var(--muted);font-weight:600}
+    .seg-ctl button.on{background:var(--accent-soft);color:var(--accent)}
     .cal{display:grid;grid-template-columns:repeat(14,1fr);gap:5px}
     .cal .d{aspect-ratio:1;border-radius:6px;background:var(--panel2);font-size:9px;color:var(--muted);display:flex;align-items:flex-end;justify-content:center;padding:3px;transition:transform .1s}
     .cal .d:hover{transform:scale(1.08)}
@@ -149,8 +155,8 @@
       <h2>Performance <span class="note">(closed trades)</span></h2>
       <div class="kpis" id="perf-kpis"></div>
       <div class="row">
-        <div class="panel flex1"><h2>Equity curve</h2><svg id="equity"></svg></div>
-        <div class="panel flex1"><h2>Drawdown</h2><svg id="drawdown"></svg></div>
+        <div class="panel flex1"><h2>Equity curve</h2><div class="chart" id="equity"></div></div>
+        <div class="panel flex1"><h2>Drawdown</h2><div class="chart" id="drawdown"></div></div>
       </div>
     </section>
 
@@ -172,12 +178,36 @@
 
     <!-- ANALYTICS -->
     <section class="page" id="p-analytics">
+      <div class="filterbar">
+        <span class="fb-label">Period</span>
+        <input id="rpt-start" placeholder="from (YYYY-MM-DD)" size="15"/>
+        <input id="rpt-end" placeholder="to" size="12"/>
+        <span class="fb-label">Symbol</span>
+        <select id="rpt-symbol"><option value="">All</option></select>
+        <span class="fb-label">Strategy</span>
+        <select id="rpt-strategy"><option value="">All</option></select>
+        <span class="fb-label">Group</span>
+        <span class="seg-ctl" id="rpt-grain">
+          <button data-grain="day">Day</button><button data-grain="week">Week</button>
+          <button data-grain="month" class="on">Month</button><button data-grain="year">Year</button>
+        </span>
+        <button class="primary" onclick="loadAnalytics()">Apply</button>
+        <button onclick="resetAnalyticsFilters()">Reset</button>
+      </div>
+      <div class="row">
+        <div class="panel flex1"><h2>Equity curve</h2><div class="chart" id="rpt-equity"></div></div>
+        <div class="panel flex1"><h2>P&amp;L by <span id="rpt-grain-label">month</span></h2><div class="chart" id="rpt-pnl"></div></div>
+      </div>
+      <div class="panel"><h2>Daily P&amp;L calendar</h2><div class="chart cal" id="rpt-cal"></div></div>
+      <h2>Breakdowns</h2>
       <div class="row" id="analytics-cards"></div>
     </section>
 
     <!-- CALENDAR -->
     <section class="page" id="p-calendar">
-      <div class="panel"><h2>Daily realized P&L</h2><div class="cal" id="calendar"></div></div>
+      <div class="panel"><h2>Daily realized P&amp;L <span class="note">(scoped to the selected run)</span></h2>
+        <div class="chart cal" id="calendar" style="height:220px"></div>
+      </div>
     </section>
 
     <!-- generic table pages -->
@@ -284,6 +314,7 @@
   </main>
 </div>
 
+<script src="/static/echarts.min.js"></script>
 <script>
 const $ = (id)=>document.getElementById(id);
 async function get(p){ const r=await fetch(p); if(!r.ok) throw new Error(p+': '+r.status); return r.json(); }
@@ -334,6 +365,47 @@ function table(el, columns, rows, fmt){
   const head='<thead><tr>'+columns.map(c=>`<th>${c}</th>`).join('')+'</tr></thead>';
   const body=rows.map(r=>'<tr>'+columns.map(c=>{const cell=fmt?fmt(c,r):r[c]; return `<td>${cell??''}</td>`}).join('')+'</tr>').join('');
   el.innerHTML=head+'<tbody>'+(body||`<tr><td class="muted">no rows</td></tr>`)+'</tbody>';
+}
+// ---------------- interactive charts (ECharts, vendored) ----------------
+const C={accent:'#3fb950',bad:'#f85149',fg:'#eaf0f7',muted:'#8a97a8',line:'#222b36',panel:'#11161e'};
+const _charts={};
+function chart(id){ const el=$(id); if(!el||!window.echarts) return null;
+  let c=echarts.getInstanceByDom(el); if(!c){ c=echarts.init(el); _charts[id]=c; } c.resize(); return c; }
+window.addEventListener('resize',()=>{ for(const k in _charts) _charts[k].resize(); });
+const _axis={axisLine:{lineStyle:{color:C.line}},axisLabel:{color:C.muted,fontSize:11,hideOverlap:true},splitLine:{lineStyle:{color:'rgba(255,255,255,.045)'}}};
+const _tip={backgroundColor:C.panel,borderColor:C.line,textStyle:{color:C.fg,fontSize:12}};
+function echLine(id, xs, ys, opt={}){ const c=chart(id); if(!c) return;
+  const col=opt.color||C.accent;
+  c.setOption({animation:false,backgroundColor:'transparent',grid:{left:58,right:18,top:14,bottom:46},
+    tooltip:{trigger:'axis',..._tip},
+    xAxis:{type:'category',data:xs,boundaryGap:false,..._axis},
+    yAxis:{type:'value',scale:true,..._axis},
+    dataZoom:[{type:'inside'},{type:'slider',height:16,bottom:8,borderColor:C.line,
+      fillerColor:'rgba(63,185,80,.12)',textStyle:{color:C.muted,fontSize:10}}],
+    series:[{type:'line',data:ys,smooth:true,showSymbol:false,lineStyle:{color:col,width:2},itemStyle:{color:col},
+      areaStyle:opt.area===false?null:{color:new echarts.graphic.LinearGradient(0,0,0,1,
+        [{offset:0,color:col+'40'},{offset:1,color:col+'00'}])}}]},true);
+}
+function echBar(id, xs, vals){ const c=chart(id); if(!c) return;
+  const data=vals.map(v=>({value:v,itemStyle:{color:v>=0?C.accent:C.bad}}));
+  c.setOption({animation:false,backgroundColor:'transparent',grid:{left:58,right:18,top:14,bottom:30},
+    tooltip:{trigger:'axis',..._tip},
+    xAxis:{type:'category',data:xs,..._axis,axisLabel:{...(_axis.axisLabel),interval:'auto'}},
+    yAxis:{type:'value',..._axis},
+    series:[{type:'bar',data,barMaxWidth:36,itemStyle:{borderRadius:[3,3,0,0]}}]},true);
+}
+function echCalendar(id, pairs){ const c=chart(id); if(!c) return;
+  if(!pairs.length){ c.clear(); return; }
+  const vals=pairs.map(p=>p[1]), mx=Math.max(1,...vals.map(Math.abs));
+  const year=pairs[pairs.length-1][0].slice(0,4);
+  c.setOption({backgroundColor:'transparent',
+    tooltip:{..._tip,formatter:p=>p.value[0]+': '+((+p.value[1]>=0?'+':'')+(+p.value[1]).toFixed(2))},
+    visualMap:{min:-mx,max:mx,show:false,inRange:{color:['#f85149','#222b36','#3fb950']}},
+    calendar:{top:30,left:36,right:18,bottom:0,cellSize:['auto',15],range:year,
+      itemStyle:{color:C.panel,borderColor:'#0b0f15',borderWidth:2},
+      splitLine:{lineStyle:{color:C.line}},dayLabel:{color:C.muted,fontSize:10},
+      monthLabel:{color:C.muted,fontSize:11},yearLabel:{show:false}},
+    series:[{type:'heatmap',coordinateSystem:'calendar',data:pairs}]},true);
 }
 function spark(el, values, invert){
   el.innerHTML=''; if(!values.length) return;
@@ -409,33 +481,16 @@ const LOADERS={
       {l:'Max drawdown',v:money(p.max_drawdown)+' ('+pct(p.max_drawdown_pct)+'%)'},
       {l:'Total fees',v:money(p.total_fees)},
     ]);
-    const eq=await get(gs('/performance/equity-curve')); spark($('equity'),eq.points.map(x=>parseFloat(x.equity)),false);
-    const dd=await get(gs('/performance/drawdown')); spark($('drawdown'),dd.points.map(x=>parseFloat(x.drawdown)),true);
+    const eq=await get(gs('/performance/equity-curve'));
+    echLine('equity', eq.points.map(p=>(p.timestamp||'').slice(0,10)), eq.points.map(p=>parseFloat(p.equity)));
+    const dd=await get(gs('/performance/drawdown'));
+    echLine('drawdown', dd.points.map(p=>(p.timestamp||'').slice(0,10)), dd.points.map(p=>parseFloat(p.drawdown)), {color:C.bad});
   },
   trades: loadTrades,
-  analytics: async()=>{
-    const b=await get(gs('/performance/breakdowns')); const el=$('analytics-cards'); el.innerHTML='';
-    const order=[['by_symbol','By symbol'],['by_side','By side'],['by_strategy','By strategy'],['by_regime','By regime'],['by_mode','By mode'],['by_session','By time-of-day']];
-    const bySym=await get(gs('/performance/by-symbol')); b.by_symbol=bySym;
-    for(const [k,label] of order){ const g=b[k]||{}; const card=document.createElement('div'); card.className='panel flex1';
-      let rows=Object.entries(g).map(([name,m])=>({name, net:m.net_profit, pf:m.profit_factor, exp:m.expectancy_r, n:m.trade_count, win:m.win_rate}));
-      card.innerHTML=`<h2>${label}</h2>`; const t=document.createElement('table');
-      table(t,['group','trades','net','PF','exp_R','win%'],rows,(c,r)=>{
-        if(c==='group')return r.name; if(c==='trades')return r.n; if(c==='net')return `<span class="${cls(r.net)}">${money(r.net)}</span>`;
-        if(c==='PF')return money(r.pf); if(c==='exp_R')return money(r.exp); if(c==='win%')return pct(r.win); });
-      card.append(t); el.append(card);
-    }
-  },
+  analytics: loadAnalytics,
   calendar: async()=>{
-    const days=await get(gs('/performance/daily')); const el=$('calendar'); el.innerHTML='';
-    const vals=days.map(d=>parseFloat(d.net_pnl)); const max=Math.max(1,...vals.map(Math.abs));
-    for(const d of days){ const v=parseFloat(d.net_pnl); const o=Math.min(.85,Math.abs(v)/max*.85+.12);
-      const bg=v>=0?`rgba(63,185,80,${o})`:`rgba(248,81,73,${o})`;
-      const cell=document.createElement('div'); cell.className='d'; cell.style.background=bg;
-      cell.title=`${d.date}: ${d.net_pnl} (${d.trades} trades)`; cell.textContent=d.date.slice(5);
-      el.append(cell);
-    }
-    if(!days.length) el.innerHTML='<div class="muted">no closed trades yet</div>';
+    const ts=await get(gs('/performance/timeseries?grain=day'));
+    echCalendar('calendar', ts.buckets.map(b=>[b.period, parseFloat(b.net_pnl)]));
   },
   positions: async()=> table($('t-positions'),['symbol','side','quantity','entry_price','unrealized_pnl','realized_pnl','is_open','trading_mode'], await get(gs('/positions'))),
   orders: async()=> table($('t-orders'),['created_at','symbol','side','order_type','status','quantity','price','trading_mode','client_order_id'], await get(gs('/orders'))),
@@ -454,6 +509,52 @@ const LOADERS={
   gatea: loadGateA,
   controls: async()=>{},
 };
+
+// ------- Analytics report: filter bar + interactive charts + breakdown tables -------
+function _rptGrain(){ const b=document.querySelector('#rpt-grain button.on'); return b?b.dataset.grain:'month'; }
+function _rptQuery(){ const q=new URLSearchParams(); const g=(id)=>$(id).value.trim();
+  if(g('rpt-start'))q.set('start',g('rpt-start')); if(g('rpt-end'))q.set('end',g('rpt-end'));
+  if($('rpt-symbol').value)q.set('symbol',$('rpt-symbol').value);
+  if($('rpt-strategy').value)q.set('strategy',$('rpt-strategy').value);
+  return q;
+}
+function resetAnalyticsFilters(){ $('rpt-start').value=''; $('rpt-end').value=''; $('rpt-symbol').value=''; $('rpt-strategy').value=''; loadAnalytics(); }
+function _fillOptions(sel, values){ const cur=sel.value;
+  sel.innerHTML='<option value="">All</option>'+values.map(v=>`<option value="${v}">${v}</option>`).join('');
+  sel.value=values.includes(cur)?cur:'';
+}
+async function loadAnalytics(){
+  const grain=_rptGrain(); $('rpt-grain-label').textContent=grain;
+  // Breakdown tables (scope-only) + populate the symbol/strategy filter options.
+  const b=await get(gs('/performance/breakdowns'));
+  const bySym=await get(gs('/performance/by-symbol')); b.by_symbol=bySym;
+  _fillOptions($('rpt-symbol'), Object.keys(bySym||{}).sort());
+  _fillOptions($('rpt-strategy'), Object.keys(b.by_strategy||{}).sort());
+  const el=$('analytics-cards'); el.innerHTML='';
+  for(const [k,label] of [['by_symbol','By symbol'],['by_side','By side'],['by_strategy','By strategy'],['by_regime','By regime'],['by_mode','By mode'],['by_session','By time-of-day']]){
+    const g=b[k]||{}; const card=document.createElement('div'); card.className='panel flex1';
+    const rows=Object.entries(g).map(([name,m])=>({name, net:m.net_profit, pf:m.profit_factor, exp:m.expectancy_r, n:m.trade_count, win:m.win_rate}));
+    card.innerHTML=`<h2>${label}</h2>`; const t=document.createElement('table');
+    table(t,['group','trades','net','PF','exp_R','win%'],rows,(c,r)=>{
+      if(c==='group')return r.name; if(c==='trades')return r.n; if(c==='net')return `<span class="${cls(r.net)}">${money(r.net)}</span>`;
+      if(c==='PF')return money(r.pf); if(c==='exp_R')return money(r.exp); if(c==='win%')return pct(r.win); });
+    card.append(t); el.append(card);
+  }
+  // Interactive charts (scope + filter bar).
+  const fq=_rptQuery().toString();
+  const eq=await get(gs('/performance/equity-curve'+(fq?'?'+fq:'')));
+  echLine('rpt-equity', eq.points.map(p=>(p.timestamp||'').slice(0,10)), eq.points.map(p=>parseFloat(p.equity)));
+  const tq=_rptQuery(); tq.set('grain',grain);
+  const ts=await get(gs('/performance/timeseries?'+tq.toString()));
+  echBar('rpt-pnl', ts.buckets.map(x=>x.period), ts.buckets.map(x=>parseFloat(x.net_pnl)));
+  const cq=_rptQuery(); cq.set('grain','day');
+  const cal=await get(gs('/performance/timeseries?'+cq.toString()));
+  echCalendar('rpt-cal', cal.buckets.map(x=>[x.period, parseFloat(x.net_pnl)]));
+}
+document.querySelectorAll('#rpt-grain button').forEach(btn=>btn.onclick=()=>{
+  document.querySelectorAll('#rpt-grain button').forEach(b=>b.classList.remove('on'));
+  btn.classList.add('on'); loadAnalytics();
+});
 
 async function loadTrades(){
   const q=new URLSearchParams(); const g=(id)=>$(id).value.trim();

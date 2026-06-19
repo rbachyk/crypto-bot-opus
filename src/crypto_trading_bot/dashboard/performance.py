@@ -107,6 +107,57 @@ def equity_curve_payload(
     }
 
 
+def _period_key(when: Any, grain: str) -> str:
+    """Bucket label for a timestamp at the requested granularity."""
+    if grain == "year":
+        return when.strftime("%Y")
+    if grain == "month":
+        return when.strftime("%Y-%m")
+    if grain == "week":
+        iso = when.isocalendar()
+        return f"{iso[0]}-W{iso[1]:02d}"
+    return when.strftime("%Y-%m-%d")  # day (default)
+
+
+def timeseries_payload(
+    trades: Sequence[ClosedTrade], *, starting_equity: Decimal, grain: str = "day"
+) -> dict[str, Any]:
+    """Realized P&L bucketed by day/week/month/year + cumulative equity per bucket.
+
+    Feeds the interactive P&L-by-period bar, the equity line, and the calendar heatmap. Buckets
+    are ordered chronologically; ``cum_equity`` is the running equity at the **end** of each
+    bucket (``starting_equity`` + cumulative net P&L).
+    """
+    buckets: dict[str, dict[str, Any]] = {}
+    for t in trades:
+        when = t.closed_at or t.created_at
+        if when is None:
+            continue
+        key = _period_key(when, grain)
+        b = buckets.setdefault(key, {"period": key, "net": _ZERO, "trades": 0, "wins": 0})
+        b["net"] += t.net_pnl
+        b["trades"] += 1
+        if t.net_pnl > _ZERO:
+            b["wins"] += 1
+
+    out: list[dict[str, Any]] = []
+    cum = starting_equity
+    for key in sorted(buckets):
+        b = buckets[key]
+        cum += b["net"]
+        n = b["trades"]
+        out.append(
+            {
+                "period": key,
+                "net_pnl": decimal_str(b["net"]),
+                "trades": n,
+                "win_rate": decimal_str(Decimal(b["wins"]) / Decimal(n)) if n else None,
+                "cum_equity": decimal_str(cum),
+            }
+        )
+    return {"grain": grain, "starting_equity": decimal_str(starting_equity), "buckets": out}
+
+
 def drawdown_curve_payload(
     trades: Sequence[ClosedTrade], *, starting_equity: Decimal
 ) -> dict[str, Any]:
