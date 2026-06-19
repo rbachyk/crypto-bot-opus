@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
 
     symbols = [validate_symbol(s) for s in args.symbols.split(",") if s.strip()]
     timeframe = Timeframe.from_string(args.timeframe)
-    start = _parse_dt(args.start) or datetime(2023, 1, 1, tzinfo=UTC)
+    start = _parse_dt(args.start) or datetime(2021, 1, 1, tzinfo=UTC)
     end = _parse_dt(args.end) or datetime.now(UTC)
 
     print(f"Fetching {len(symbols)} symbols once ({timeframe.value})…", file=sys.stderr)

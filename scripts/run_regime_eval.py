@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
             args.csv_file, symbol=symbol, timeframe=timeframe
         )
     else:
-        start = _parse_dt(args.start) or datetime(2023, 1, 1, tzinfo=UTC)
+        start = _parse_dt(args.start) or datetime(2021, 1, 1, tzinfo=UTC)
         end = _parse_dt(args.end) or datetime.now(UTC)
         client = BybitPublicMarketData(allowed_symbols={symbol})
         try:

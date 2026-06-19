@@ -210,7 +210,7 @@ def execute_strategy_experiment(
             session.commit()
 
     try:
-        start = spec.start or datetime(2023, 1, 1, tzinfo=UTC)
+        start = spec.start or datetime(2021, 1, 1, tzinfo=UTC)
         candles_by_symbol = fetch(spec.symbols, spec.timeframe, start, spec.end)
         candles_by_symbol = {s: c for s, c in candles_by_symbol.items() if len(c) > 1}
         if not candles_by_symbol:
