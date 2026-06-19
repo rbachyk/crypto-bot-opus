@@ -14,6 +14,7 @@ fetch is injectable so tests run deterministically (no network, no threads).
 
 from __future__ import annotations
 
+import queue
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -127,10 +128,13 @@ def execute_strategy_experiment(
     instance = settings.bot_instance_id
     with database.session() as session:
         exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=instance)
-        if exp is not None:
-            exp.status = "running"
-            exp.started_at = utcnow()
-            session.commit()
+        if exp is None:
+            return
+        if exp.status == "cancelled":
+            return  # cancelled while queued — don't start it
+        exp.status = "running"
+        exp.started_at = utcnow()
+        session.commit()
 
     try:
         start = spec.start or datetime(2023, 1, 1, tzinfo=UTC)
@@ -192,24 +196,62 @@ def execute_strategy_experiment(
             session.commit()
 
 
+@dataclass
+class _Job:
+    database: Database
+    settings: Settings
+    run_id: str
+    spec: ExperimentSpec
+
+
 class ExperimentScheduler:
-    """Schedules experiments off the request: a daemon thread in prod, inline in tests."""
+    """Runs experiments off the request through a **single serial worker** (inline in tests).
+
+    Backtests are CPU-bound pure Python, so the GIL serializes them regardless — a single FIFO
+    worker avoids thread thrash, runs jobs in submit order, and (crucially) lets pending jobs sit
+    genuinely ``queued`` so a batch can be cancelled before it starts. The worker is a lazily
+    started daemon thread that exits when the queue drains; ``inline=True`` runs synchronously.
+    """
 
     def __init__(
         self, *, fetch: ExperimentFetch = default_experiment_fetch, inline: bool = False
     ) -> None:
         self.fetch = fetch
         self.inline = inline
+        self._queue: queue.Queue[_Job] = queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._lock = threading.Lock()
 
     def schedule(
         self, *, database: Database, settings: Settings, run_id: str, spec: ExperimentSpec
     ) -> None:
-        def _work() -> None:
-            execute_strategy_experiment(
-                database, settings, run_id=run_id, spec=spec, fetch=self.fetch
-            )
-
+        job = _Job(database, settings, run_id, spec)
         if self.inline:
-            _work()
-        else:
-            threading.Thread(target=_work, name=f"experiment-{run_id}", daemon=True).start()
+            self._run(job)
+            return
+        self._queue.put(job)
+        self._ensure_worker()
+
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._loop, name="experiment-worker", daemon=True
+                )
+                self._worker.start()
+
+    def _loop(self) -> None:
+        while True:
+            try:
+                job = self._queue.get(timeout=1.0)
+            except queue.Empty:
+                return  # drained — exit; a later schedule() restarts the worker
+            try:
+                self._run(job)
+            finally:
+                self._queue.task_done()
+
+    def _run(self, job: _Job) -> None:
+        execute_strategy_experiment(
+            job.database, job.settings, run_id=job.run_id, spec=job.spec, fetch=self.fetch
+        )

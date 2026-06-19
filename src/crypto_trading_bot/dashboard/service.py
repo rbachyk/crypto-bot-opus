@@ -599,6 +599,11 @@ class DashboardService:
             "error": r.error,
         }
 
+    def cancel_pending_experiments(self) -> dict[str, Any]:
+        """Cancel every still-``queued`` experiment (running jobs finish); returns the count."""
+        cancelled = self.experiments.cancel_pending(bot_instance_id=self.instance)
+        return {"cancelled": cancelled}
+
     def control_state(self) -> dict[str, Any]:
         return serialize_row(self.control.get_or_create(bot_instance_id=self.instance))
 

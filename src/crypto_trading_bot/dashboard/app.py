@@ -408,6 +408,12 @@ def create_app(
         ]
         return {"suites": len(suites), "viable_variants": viable, "run_ids": run_ids}
 
+    @app.post("/experiments/cancel", dependencies=[Depends(require_auth)])
+    def experiments_cancel(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        # Authenticated control: cancel every still-queued experiment. A job already running is
+        # left to finish, so the reported status never overstates what actually stopped.
+        return svc.cancel_pending_experiments()
+
     @app.get("/logs/recent", dependencies=[Depends(require_auth)])
     def logs_recent(
         limit: int = Query(50, ge=1, le=500), svc: DashboardService = Depends(get_service)

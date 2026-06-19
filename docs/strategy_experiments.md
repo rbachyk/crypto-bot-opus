@@ -54,8 +54,14 @@ Unknown names / override keys are rejected loudly.
 * **Executor** `dashboard/experiment_jobs.py::execute_strategy_experiment` — fetches klines for
   the basket, builds the strategy via the factory, runs `run_multi_symbol_backtest`, stores the
   combined metrics. The kline fetch is injectable (tests use synthetic data — no network).
-* **Scheduler** `ExperimentScheduler` — runs the job **off the request**: a daemon thread in
-  production, inline in tests. Status moves `queued → running → completed/failed`.
+* **Scheduler** `ExperimentScheduler` — runs jobs **off the request** through a **single serial
+  worker** (a lazily-started daemon thread; inline in tests). Backtests are CPU-bound pure Python
+  so the GIL serializes them regardless — one FIFO worker avoids thread thrash and lets a big
+  batch sit genuinely `queued` so it can be cancelled before it starts. Status moves
+  `queued → running → completed | failed`, or `queued → cancelled` (see below).
+* **Cancellation** `POST /experiments/cancel` ("Stop pending" button) marks every still-`queued`
+  experiment `cancelled`; a job already `running` is left to finish, so the status never
+  overstates what stopped. The executor also re-checks and skips a row cancelled while queued.
 
 The experiment portfolio caps are deliberately **loosened** (`_manager_for`: one position per
 symbol, risk budget effectively uncapped) so a result reflects the strategy's combined *signal
@@ -69,10 +75,16 @@ Realistic risk-constrained sizing is a separate, later concern.
 | `GET /strategies/families` | strategies grouped by family (to pick one) |
 | `GET /experiments` | stored experiments + combined metrics (comparison table) |
 | `POST /experiments/run?strategy=&symbols=&timeframe=&start=` | launch a background experiment |
+| `POST /experiments/sweep?strategy=&param=&values=` | fan out one run per parameter value (within a family) |
+| `POST /experiments/variants/screen?symbols=` | screen each variant individually (anti-exponential step 1) |
+| `POST /experiments/suites/run?top=` | run the bounded cross-family suites |
+| `POST /experiments/cancel` | cancel every still-queued experiment (running ones finish) |
 
 The dashboard panel has a strategy dropdown + a symbols box + a **Run experiment** button; the
 table auto-refreshes and lets you compare strategies/families/configs side by side by combined
-net / PF / expectancy-R / win% / max-DD. Per the dashboard rule, the heavy backtest runs **off
+net / PF / expectancy-R / win% / max-DD. A **progress panel** shows the last launched batch as a
+segmented bar (completed / running / queued / failed / cancelled) with a live `done/total` count
+and per-status chips in the table. Per the dashboard rule, the heavy backtest runs **off
 the request** and the page only reads stored results. **Research/comparison only — a good result
 does NOT enable a strategy for demo/live** (promotion stays gate-controlled).
 

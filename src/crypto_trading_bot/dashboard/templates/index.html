@@ -65,7 +65,7 @@
     .bar>span{display:block;height:100%;transition:width .4s ease}
     .seg-completed{background:var(--accent)} .seg-failed{background:var(--bad)}
     .seg-running{background:var(--amber);animation:pulse 1.2s ease-in-out infinite}
-    .seg-queued{background:#3a4250}
+    .seg-queued{background:#3a4250} .seg-cancelled{background:#6e4a8e}
     @keyframes pulse{0%{opacity:1}50%{opacity:.45}100%{opacity:1}}
     .legend{display:flex;gap:14px;flex-wrap:wrap;margin-top:8px;font-size:11.5px;color:var(--muted)}
     .legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:middle}
@@ -74,6 +74,7 @@
     .chip.running{background:rgba(210,153,34,.16);color:var(--amber)}
     .chip.queued{background:rgba(139,152,165,.16);color:var(--muted)}
     .chip.failed{background:rgba(248,81,73,.16);color:var(--bad)}
+    .chip.cancelled{background:rgba(170,120,210,.16);color:#c9a6e6}
   </style>
 </head>
 <body>
@@ -187,6 +188,7 @@
           <span class="muted">top/family</span>
           <input id="exp-top" type="number" value="2" min="1" max="5" size="2" style="width:3em"/>
           <button onclick="runSuites()">Run suites</button>
+          <button class="danger" onclick="cancelExperiments()">Stop pending</button>
           <span id="suite-status" class="muted"></span>
           <span class="note">Screen runs each variant alone; only the top-N per family combine (anti-exponential) — then Run suites backtests those combinations</span>
         </div>
@@ -445,10 +447,10 @@ function renderExpProgress(rows){
   const batch = (LAST_BATCH&&LAST_BATCH.length) ? rows.filter(r=>LAST_BATCH.includes(r.run_id)) : null;
   const scope = batch && batch.length ? batch : rows;
   if(!scope.length){ el.innerHTML=''; return; }
-  const order=['completed','running','queued','failed'];
-  const counts={completed:0,running:0,queued:0,failed:0,other:0};
+  const order=['completed','running','queued','failed','cancelled'];
+  const counts={completed:0,running:0,queued:0,failed:0,cancelled:0,other:0};
   for(const r of scope){ (counts[r.status]!==undefined?counts[r.status]++:counts.other++); }
-  const total=scope.length, done=counts.completed+counts.failed;
+  const total=scope.length, done=counts.completed+counts.failed+counts.cancelled;
   const seg=(k)=> counts[k] ? `<span class="seg-${k}" style="width:${(counts[k]/total*100).toFixed(2)}%"></span>` : '';
   const pile=order.map(seg).join('');
   const label = batch&&batch.length ? (LAST_BATCH_LABEL||'last batch') : 'all experiments';
@@ -496,6 +498,12 @@ async function runSuites(){
     if(r.ok&&j.run_ids) startBatch(j.run_ids, 'suite run');
     el.textContent=r.ok?('queued '+(j.suites||0)+' suite backtests (background; refreshing…)'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
+}
+async function cancelExperiments(){
+  const el=$('suite-status'); el.textContent='cancelling pending…';
+  try{ const r=await fetch('/experiments/cancel',{method:'POST'}); const j=await r.json();
+    el.textContent=r.ok?('cancelled '+(j.cancelled||0)+' queued job(s); running ones finish'):('error: '+(j.detail||r.status));
+  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,1200);
 }
 
 async function loadCarry(){

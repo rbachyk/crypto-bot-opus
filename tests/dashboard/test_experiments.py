@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import warnings
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -425,3 +426,91 @@ def test_viable_variants_keeps_top_screened_per_family(fresh_db: Database) -> No
 
 def test_variants_screen_requires_auth(fresh_db: Database) -> None:
     assert _client(fresh_db).post("/experiments/variants/screen").status_code == 401
+
+
+# --- cancellation + serial worker --------------------------------------------
+
+
+def _seed(db: Database, instance: str, run_id: str, status: str) -> None:
+    with db.session() as session:
+        session.add(
+            StrategyExperiment(
+                bot_instance_id=instance,
+                run_id=run_id,
+                status=status,
+                strategy_name="ma_trend_pullback",
+                family="trend",
+                timeframe="1h",
+                symbols=["BTCUSDT"],
+                config={},
+            )
+        )
+
+
+def test_cancel_route_cancels_only_queued(fresh_db: Database) -> None:
+    settings = make_settings()
+    inst = settings.bot_instance_id
+    _seed(fresh_db, inst, "q1", "queued")
+    _seed(fresh_db, inst, "q2", "queued")
+    _seed(fresh_db, inst, "r1", "running")
+    _seed(fresh_db, inst, "c1", "completed")
+
+    resp = _client(fresh_db).post("/experiments/cancel", auth=AUTH)
+    assert resp.status_code == 200
+    assert resp.json()["cancelled"] == 2
+
+    with fresh_db.session() as session:
+        repo = StrategyExperimentRepository(session)
+        assert repo.by_run_id("q1", bot_instance_id=inst).status == "cancelled"
+        assert repo.by_run_id("q2", bot_instance_id=inst).status == "cancelled"
+        assert repo.by_run_id("r1", bot_instance_id=inst).status == "running"  # left to finish
+        assert repo.by_run_id("c1", bot_instance_id=inst).status == "completed"
+
+
+def test_cancel_requires_auth(fresh_db: Database) -> None:
+    assert _client(fresh_db).post("/experiments/cancel").status_code == 401
+
+
+def test_execute_skips_a_cancelled_job(fresh_db: Database) -> None:
+    # A job cancelled while queued must not run when the worker reaches it.
+    settings = make_settings()
+    _seed(fresh_db, settings.bot_instance_id, "x1", "cancelled")
+    execute_strategy_experiment(
+        fresh_db,
+        settings,
+        run_id="x1",
+        spec=ExperimentSpec(strategy_name="ma_trend_pullback", symbols=["BTCUSDT"]),
+        fetch=_fetch(),
+    )
+    with fresh_db.session() as session:
+        exp = StrategyExperimentRepository(session).by_run_id(
+            "x1", bot_instance_id=settings.bot_instance_id
+        )
+        assert exp is not None and exp.status == "cancelled"  # untouched, never ran
+
+
+def test_serial_worker_runs_queued_jobs(fresh_db: Database) -> None:
+    # The non-inline scheduler runs queued jobs through its background worker, in order.
+    settings = make_settings()
+    scheduler = ExperimentScheduler(fetch=_fetch(), inline=False)
+    for rid in ("w1", "w2"):
+        _seed(fresh_db, settings.bot_instance_id, rid, "queued")
+        scheduler.schedule(
+            database=fresh_db,
+            settings=settings,
+            run_id=rid,
+            spec=ExperimentSpec(strategy_name="ma_trend_pullback", symbols=["BTCUSDT"]),
+        )
+
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        with fresh_db.session() as session:
+            repo = StrategyExperimentRepository(session)
+            done = [
+                repo.by_run_id(r, bot_instance_id=settings.bot_instance_id).status
+                for r in ("w1", "w2")
+            ]
+        if all(s in ("completed", "failed") for s in done):
+            break
+        time.sleep(0.2)
+    assert all(s == "completed" for s in done)

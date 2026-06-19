@@ -306,6 +306,23 @@ class StrategyExperimentRepository(BaseRepository[StrategyExperiment]):
         )
         return self.session.scalar(stmt)
 
+    def cancel_pending(self, *, bot_instance_id: str) -> int:
+        """Mark every still-``queued`` experiment ``cancelled``; returns how many were cancelled.
+
+        Only queued (not-yet-started) jobs are affected — a running backtest is left to finish,
+        so the status never lies about what actually stopped.
+        """
+        pending = self.session.scalars(
+            select(StrategyExperiment).where(
+                StrategyExperiment.bot_instance_id == bot_instance_id,
+                StrategyExperiment.status == "queued",
+            )
+        ).all()
+        for exp in pending:
+            exp.status = "cancelled"
+            exp.finished_at = _utcnow()
+        return len(pending)
+
 
 class CarryReportRepository(BaseRepository[CarryReport]):
     model = CarryReport
