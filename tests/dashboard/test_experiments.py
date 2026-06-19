@@ -449,6 +449,32 @@ def test_variants_screen_requires_auth(fresh_db: Database) -> None:
     assert _client(fresh_db).post("/experiments/variants/screen").status_code == 401
 
 
+# --- restart recovery (orphaned jobs) ----------------------------------------
+
+
+def test_recover_requeues_and_completes_interrupted_jobs(fresh_db: Database) -> None:
+    # A job left "running" by a killed worker (e.g. a redeploy) must self-heal on boot.
+    from crypto_trading_bot.dashboard.experiment_jobs import recover_interrupted_experiments
+
+    settings = make_settings()
+    inst = settings.bot_instance_id
+    with fresh_db.session() as session:
+        session.add(
+            StrategyExperiment(
+                bot_instance_id=inst, run_id="stuck", status="running",
+                strategy_name="ma_trend_pullback", family="trend", timeframe="1h",
+                symbols=["BTCUSDT"], config={}, progress=0.77,
+            )
+        )
+    scheduler = ExperimentScheduler(fetch=_fetch(), inline=True)  # synchronous
+    n = recover_interrupted_experiments(fresh_db, settings, scheduler)
+    assert n == 1
+    with fresh_db.session() as session:
+        exp = StrategyExperimentRepository(session).by_run_id("stuck", bot_instance_id=inst)
+        assert exp is not None and exp.status == "completed"  # re-ran to completion
+        assert exp.progress == 1.0
+
+
 # --- cancellation + serial worker --------------------------------------------
 
 

@@ -22,6 +22,7 @@ from crypto_trading_bot.dashboard.experiment_jobs import (
     ExperimentScheduler,
     ExperimentSpec,
     build_experiment_strategy,
+    recover_interrupted_experiments,
 )
 from crypto_trading_bot.dashboard.service import DashboardService
 from crypto_trading_bot.db.base import new_id
@@ -58,6 +59,7 @@ def create_app(
     database: Database | None = None,
     carry_run_scheduler: CarryRunScheduler | None = None,
     experiment_scheduler: ExperimentScheduler | None = None,
+    recover_interrupted: bool = False,
 ) -> FastAPI:
     settings = settings or get_settings()
     database = database or Database.from_settings(settings)
@@ -65,6 +67,11 @@ def create_app(
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     carry_scheduler = carry_run_scheduler or CarryRunScheduler()
     exp_scheduler = experiment_scheduler or ExperimentScheduler()
+    # On a real boot (prod entrypoint), re-queue jobs orphaned by the previous restart so a
+    # redeploy self-heals instead of leaving an experiment stuck "running" forever. Off by
+    # default so tests that seed running/queued rows aren't disturbed.
+    if recover_interrupted:
+        recover_interrupted_experiments(database, settings, exp_scheduler)
 
     app = FastAPI(title="crypto-trading-bot (opus) dashboard", version="0.1.0")
     app.state.settings = settings

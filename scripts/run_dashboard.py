@@ -32,7 +32,8 @@ def main(argv: list[str] | None = None) -> int:
 
     from crypto_trading_bot.dashboard.app import create_app
 
-    app = create_app(settings)
+    # recover_interrupted: re-queue any experiment orphaned by the previous restart/redeploy.
+    app = create_app(settings, recover_interrupted=True)
     uvicorn.run(app, host=args.host, port=args.port or settings.dashboard_port)
     return 0
 

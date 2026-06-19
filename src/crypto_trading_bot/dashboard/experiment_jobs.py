@@ -250,6 +250,46 @@ def execute_strategy_experiment(
             session.commit()
 
 
+def recover_interrupted_experiments(
+    database: Database, settings: Settings, scheduler: ExperimentScheduler
+) -> int:
+    """Re-queue experiments orphaned by a restart so a redeploy self-heals (returns the count).
+
+    A dashboard restart kills the in-memory worker, leaving any in-flight job stuck in
+    ``running`` forever (and ``queued`` jobs never picked up). On boot we reset those rows to
+    ``queued`` and re-submit them. Backtests aren't checkpointed, so this **re-runs from the
+    start** (deterministic — same inputs, same result) rather than literally resuming mid-way.
+    """
+    instance = settings.bot_instance_id
+    jobs: list[tuple[str, ExperimentSpec]] = []
+    with database.session() as session:
+        repo = StrategyExperimentRepository(session)
+        for r in repo.recent(bot_instance_id=instance, limit=1000):
+            if r.status not in ("running", "queued"):
+                continue
+            r.status = "queued"
+            r.progress = None
+            r.started_at = None
+            r.error = None
+            jobs.append(
+                (
+                    r.run_id,
+                    ExperimentSpec(
+                        strategy_name=r.strategy_name,
+                        symbols=list(r.symbols or []),
+                        config=dict(r.config or {}),
+                        timeframe=Timeframe.from_string(r.timeframe or "1h"),
+                    ),
+                )
+            )
+        session.commit()
+    for run_id, spec in jobs:
+        scheduler.schedule(database=database, settings=settings, run_id=run_id, spec=spec)
+    if jobs:
+        _log.info("recovered_interrupted_experiments", count=len(jobs))
+    return len(jobs)
+
+
 @dataclass
 class _Job:
     database: Database
