@@ -27,7 +27,10 @@ from crypto_trading_bot.backtest.multi_symbol import run_multi_symbol_oos
 from crypto_trading_bot.config.settings import Settings
 from crypto_trading_bot.data.carry_fetch import fetch_all_klines
 from crypto_trading_bot.db.base import utcnow
-from crypto_trading_bot.db.repositories import StrategyExperimentRepository
+from crypto_trading_bot.db.repositories import (
+    BotControlStateRepository,
+    StrategyExperimentRepository,
+)
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline, Timeframe
@@ -62,6 +65,10 @@ def build_experiment_strategy(strategy_name: str, config: Mapping[str, Any]) -> 
 
 
 _log = get_logger("dashboard.experiment_jobs")
+
+
+class _ExperimentCancelledError(Exception):
+    """Raised inside the backtest loop to abort a running job that was cancelled/cleared."""
 
 # (symbols, timeframe, start, end) -> {symbol: klines}
 ExperimentFetch = Callable[
@@ -187,17 +194,20 @@ def execute_strategy_experiment(
         partial_net[0] = net
 
     def _report(frac: float) -> None:
-        now = time.monotonic()
-        if frac < 1.0 and now - last_write[0] < 1.0 and frac - last_write[1] < 0.02:
-            return
-        last_write[0], last_write[1] = now, frac
+        # Read the row every checkpoint so a running backtest can be cancelled/cleared mid-run:
+        # if the row was marked cancelled or deleted, abort cooperatively (the write is throttled).
         with database.session() as session:
             exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=instance)
-            if exp is not None and exp.status == "running":
-                exp.progress = round(frac, 4)
-                exp.trade_count = partial_trades[0]
-                exp.net_profit = partial_net[0]
-                session.commit()
+            if exp is None or exp.status == "cancelled":
+                raise _ExperimentCancelledError
+            now = time.monotonic()
+            if frac < 1.0 and now - last_write[0] < 1.0 and frac - last_write[1] < 0.02:
+                return
+            last_write[0], last_write[1] = now, frac
+            exp.progress = round(frac, 4)
+            exp.trade_count = partial_trades[0]
+            exp.net_profit = partial_net[0]
+            session.commit()
 
     try:
         start = spec.start or datetime(2023, 1, 1, tzinfo=UTC)
@@ -220,6 +230,16 @@ def execute_strategy_experiment(
         )
         result = oos.full
         config_version = next(iter(strategies.values())).config_hash()
+    except _ExperimentCancelledError:
+        # Aborted mid-run by a cancel/clear — leave the row cancelled (or gone); never mark failed.
+        _log.info("experiment_cancelled_midrun", run_id=run_id)
+        with database.session() as session:
+            exp = StrategyExperimentRepository(session).by_run_id(run_id, bot_instance_id=instance)
+            if exp is not None and exp.status != "completed":
+                exp.status = "cancelled"
+                exp.finished_at = utcnow()
+                session.commit()
+        return
     except Exception as exc:
         _log.error("experiment_failed", run_id=run_id, error=str(exc))
         with database.session() as session:
@@ -302,11 +322,19 @@ def recover_interrupted_experiments(
                     ),
                 )
             )
+        # Recovered jobs are re-queued but the worker is left **paused** so a redeploy never
+        # auto-starts a batch — the user resumes when ready (durable, survives the next restart).
+        if jobs:
+            BotControlStateRepository(session).set_flags(
+                bot_instance_id=instance, experiments_paused=True
+            )
         session.commit()
+    if jobs:
+        scheduler.pause()
     for run_id, spec in jobs:
         scheduler.schedule(database=database, settings=settings, run_id=run_id, spec=spec)
     if jobs:
-        _log.info("recovered_interrupted_experiments", count=len(jobs))
+        _log.info("recovered_interrupted_experiments_paused", count=len(jobs))
     return len(jobs)
 
 

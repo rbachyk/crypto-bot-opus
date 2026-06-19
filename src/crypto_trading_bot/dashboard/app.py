@@ -488,9 +488,14 @@ def create_app(
 
     @app.post("/experiments/cancel", dependencies=[Depends(require_auth)])
     def experiments_cancel(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
-        # Authenticated control: cancel every still-queued experiment. A job already running is
-        # left to finish, so the reported status never overstates what actually stopped.
+        # Cancel every queued AND running experiment (a running backtest aborts at its next
+        # checkpoint, within ~a second).
         return svc.cancel_pending_experiments()
+
+    @app.post("/experiments/clear", dependencies=[Depends(require_auth)])
+    def experiments_clear(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
+        # Delete every experiment row (empties the queue; a running job aborts). Irreversible.
+        return svc.clear_all_experiments()
 
     @app.post("/experiments/pause", dependencies=[Depends(require_auth)])
     def experiments_pause(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:

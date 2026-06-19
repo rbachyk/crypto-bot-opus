@@ -247,7 +247,8 @@
           <input id="exp-top" type="number" value="2" min="1" max="5" size="2" style="width:3em"/>
           <button class="primary" onclick="runSuites()">Run suites</button>
           <button id="pause-btn" onclick="togglePause()">Pause worker</button>
-          <button class="danger" onclick="cancelExperiments()">Stop pending</button>
+          <button class="danger" onclick="cancelExperiments()">Stop all</button>
+          <button class="danger" onclick="clearExperiments()">Clear all</button>
           <span id="suite-status" class="muted"></span>
           <span class="note">Screen runs each variant alone; only the top-N per family combine (anti-exponential) — then Run suites backtests those combinations</span>
         </div>
@@ -693,9 +694,16 @@ async function togglePause(){
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,800);
 }
 async function cancelExperiments(){
-  const el=$('suite-status'); el.textContent='cancelling pending…';
+  const el=$('suite-status'); el.textContent='cancelling…';
   try{ const r=await fetch('/experiments/cancel',{method:'POST'}); const j=await r.json();
-    el.textContent=r.ok?('cancelled '+(j.cancelled||0)+' queued job(s); running ones finish'):('error: '+(j.detail||r.status));
+    el.textContent=r.ok?('cancelled '+(j.cancelled||0)+' job(s) — running one aborts within ~1s'):('error: '+(j.detail||r.status));
+  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,1200);
+}
+async function clearExperiments(){
+  if(!confirm('Delete ALL experiment rows and empty the queue? This cannot be undone.')) return;
+  const el=$('suite-status'); el.textContent='clearing…';
+  try{ const r=await fetch('/experiments/clear',{method:'POST'}); const j=await r.json();
+    el.textContent=r.ok?('cleared '+(j.deleted||0)+' experiment(s) — queue empty'):('error: '+(j.detail||r.status));
   }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,1200);
 }
 

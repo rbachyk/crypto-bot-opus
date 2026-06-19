@@ -307,22 +307,37 @@ class StrategyExperimentRepository(BaseRepository[StrategyExperiment]):
         )
         return self.session.scalar(stmt)
 
-    def cancel_pending(self, *, bot_instance_id: str) -> int:
-        """Mark every still-``queued`` experiment ``cancelled``; returns how many were cancelled.
+    def cancel_active(self, *, bot_instance_id: str) -> int:
+        """Mark every ``queued`` **and** ``running`` experiment ``cancelled``; returns the count.
 
-        Only queued (not-yet-started) jobs are affected — a running backtest is left to finish,
-        so the status never lies about what actually stopped.
+        A queued job is skipped when the worker reaches it; a running job aborts cooperatively at
+        its next progress checkpoint (within ~a second). Finished jobs are untouched.
         """
-        pending = self.session.scalars(
+        active = self.session.scalars(
             select(StrategyExperiment).where(
                 StrategyExperiment.bot_instance_id == bot_instance_id,
-                StrategyExperiment.status == "queued",
+                StrategyExperiment.status.in_(("queued", "running")),
             )
         ).all()
-        for exp in pending:
+        for exp in active:
             exp.status = "cancelled"
             exp.finished_at = _utcnow()
-        return len(pending)
+        return len(active)
+
+    def delete_all(self, *, bot_instance_id: str) -> int:
+        """Delete every experiment row for the instance (empties the queue); returns the count.
+
+        A row deleted mid-run makes the in-flight backtest abort at its next checkpoint and any
+        queued in-memory jobs no-op when the worker reaches them.
+        """
+        rows = self.session.scalars(
+            select(StrategyExperiment).where(
+                StrategyExperiment.bot_instance_id == bot_instance_id
+            )
+        ).all()
+        for row in rows:
+            self.session.delete(row)
+        return len(rows)
 
 
 class TradingSessionRepository(BaseRepository[TradingSession]):

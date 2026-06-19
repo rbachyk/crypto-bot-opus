@@ -684,9 +684,14 @@ class DashboardService:
         }
 
     def cancel_pending_experiments(self) -> dict[str, Any]:
-        """Cancel every still-``queued`` experiment (running jobs finish); returns the count."""
-        cancelled = self.experiments.cancel_pending(bot_instance_id=self.instance)
+        """Cancel every queued **and** running experiment (running aborts mid-backtest)."""
+        cancelled = self.experiments.cancel_active(bot_instance_id=self.instance)
         return {"cancelled": cancelled}
+
+    def clear_all_experiments(self) -> dict[str, Any]:
+        """Delete every experiment row (empties the queue; a running one aborts)."""
+        deleted = self.experiments.delete_all(bot_instance_id=self.instance)
+        return {"deleted": deleted}
 
     def set_experiments_paused(self, paused: bool) -> dict[str, Any]:
         """Durably pause/resume the experiment worker (survives restarts) + audit it."""

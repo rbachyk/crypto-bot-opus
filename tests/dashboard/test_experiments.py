@@ -489,11 +489,18 @@ def test_recover_resubmits_previously_running_job_first(fresh_db: Database) -> N
     order: list[str] = []
 
     class _Recorder:
+        paused = False
+
         def schedule(self, *, database, settings, run_id, spec) -> None:
             order.append(run_id)
 
-    recover_interrupted_experiments(fresh_db, settings, _Recorder())
+        def pause(self) -> None:
+            self.paused = True
+
+    rec = _Recorder()
+    recover_interrupted_experiments(fresh_db, settings, rec)
     assert order[0] == "the_running_one"  # the watched job resumes first
+    assert rec.paused is True  # recovered jobs are held paused (no auto-start after redeploy)
     assert set(order) == {"q_old", "the_running_one", "q_new"}
 
 
@@ -588,24 +595,58 @@ def _seed(db: Database, instance: str, run_id: str, status: str) -> None:
         )
 
 
-def test_cancel_route_cancels_only_queued(fresh_db: Database) -> None:
+def test_cancel_route_cancels_queued_and_running(fresh_db: Database) -> None:
     settings = make_settings()
     inst = settings.bot_instance_id
     _seed(fresh_db, inst, "q1", "queued")
-    _seed(fresh_db, inst, "q2", "queued")
     _seed(fresh_db, inst, "r1", "running")
     _seed(fresh_db, inst, "c1", "completed")
 
     resp = _client(fresh_db).post("/experiments/cancel", auth=AUTH)
     assert resp.status_code == 200
-    assert resp.json()["cancelled"] == 2
+    assert resp.json()["cancelled"] == 2  # queued + running
 
     with fresh_db.session() as session:
         repo = StrategyExperimentRepository(session)
         assert repo.by_run_id("q1", bot_instance_id=inst).status == "cancelled"
-        assert repo.by_run_id("q2", bot_instance_id=inst).status == "cancelled"
-        assert repo.by_run_id("r1", bot_instance_id=inst).status == "running"  # left to finish
-        assert repo.by_run_id("c1", bot_instance_id=inst).status == "completed"
+        assert repo.by_run_id("r1", bot_instance_id=inst).status == "cancelled"  # running too
+        assert repo.by_run_id("c1", bot_instance_id=inst).status == "completed"  # finished kept
+
+
+def test_clear_route_deletes_all_experiments(fresh_db: Database) -> None:
+    settings = make_settings()
+    inst = settings.bot_instance_id
+    _seed(fresh_db, inst, "q1", "queued")
+    _seed(fresh_db, inst, "r1", "running")
+    _seed(fresh_db, inst, "c1", "completed")
+
+    resp = _client(fresh_db).post("/experiments/clear", auth=AUTH)
+    assert resp.status_code == 200 and resp.json()["deleted"] == 3
+    assert _client(fresh_db).get("/experiments", auth=AUTH).json()["experiments"] == []
+
+
+def test_clear_requires_auth(fresh_db: Database) -> None:
+    assert _client(fresh_db).post("/experiments/clear").status_code == 401
+
+
+def test_running_experiment_aborts_when_cancelled_midrun(fresh_db: Database) -> None:
+    settings = make_settings()
+    inst = settings.bot_instance_id
+    run_id = _queue(fresh_db, inst, strategy="ma_trend_pullback", symbols=["BTCUSDT"])
+
+    def cancelling_fetch(symbols, timeframe, start, end):
+        # The job is now "running"; cancel it before the backtest loop starts.
+        with fresh_db.session() as session:
+            StrategyExperimentRepository(session).cancel_active(bot_instance_id=inst)
+        return {s: _klines(s, 120) for s in symbols}
+
+    execute_strategy_experiment(
+        fresh_db, settings, run_id=run_id,
+        spec=ExperimentSpec(strategy_name="ma_trend_pullback", symbols=["BTCUSDT"]),
+        fetch=cancelling_fetch,
+    )
+    # It aborted cooperatively at the first progress checkpoint — never marked completed/failed.
+    assert _status(fresh_db, inst, run_id) == "cancelled"
 
 
 def test_cancel_requires_auth(fresh_db: Database) -> None:
