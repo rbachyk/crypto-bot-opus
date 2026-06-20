@@ -226,16 +226,24 @@
     <section class="page" id="p-workflow">
       <div class="panel">
         <h2>Research Workflow <span class="note">(research-only — no demo/mainnet trading is started from these steps)</span></h2>
+        <div id="wf-worker" class="note" style="margin-bottom:6px"></div>
         <div class="controls">
+          <span class="muted">Mode</span>
+          <select id="wf-mode" onchange="wfModeChange()">
+            <option value="synthetic">synthetic</option>
+            <option value="historical_csv">historical_csv</option>
+          </select>
           <span class="muted">Universe</span>
           <input id="wf-universe" type="number" value="50" min="1" max="200" size="3" style="width:4em"/>
-          <span class="muted">Input dir (optional, real CSV)</span>
-          <input id="wf-input" placeholder="data/historical/… (blank = synthetic)" size="24"/>
+          <span class="muted" id="wf-input-lbl">Input dir</span>
+          <input id="wf-input" placeholder="blank = synthetic" size="22"/>
           <span class="muted">Range</span>
           <input id="wf-start" placeholder="start (YYYY-MM-DD)" size="14"/>
           <input id="wf-end" placeholder="end (YYYY-MM-DD)" size="14"/>
+          <button onclick="wfDiscover()">Discover</button>
+          <button onclick="wfCoverage()">Coverage</button>
           <button onclick="wfPreflight()">Preflight</button>
-          <button class="primary" onclick="wfCreate()">New workflow</button>
+          <button class="primary" id="wf-create-btn" onclick="wfCreate()">New workflow</button>
           <span id="wf-status" class="muted"></span>
         </div>
         <div class="controls">
@@ -244,6 +252,8 @@
           <button onclick="wfReap()">Reap stale jobs</button>
           <span id="wf-reaper" class="muted"></span>
         </div>
+        <div id="wf-discover" class="muted" style="margin-top:6px"></div>
+        <div id="wf-coverage" class="muted" style="margin-top:6px"></div>
         <div id="wf-preflight" class="muted" style="margin-top:6px"></div>
         <div class="note">Demo &amp; Mainnet are locked until all evidence gates pass. Steps run only on explicit click; the next step never auto-runs.</div>
         <div id="wf-gates" class="muted" style="margin-top:8px"></div>
@@ -495,12 +505,55 @@ function wfStopPoll(){ if(WF_POLL){ clearInterval(WF_POLL); WF_POLL=null; } }
 async function loadWorkflow(){
   try{
     const j=await get('/api/research/workflows');
-    wfRenderRuns(j.workflows||[]); wfRenderReaper(j.reaper||{});
+    wfRenderRuns(j.workflows||[]); wfRenderReaper(j.reaper||{}); wfWorker();
     if(!WF_RUN && j.workflows.length) WF_RUN=j.workflows[0].run_id;
     if(WF_RUN){ await wfRefresh(); }
     else { $('wf-steps').querySelector('tbody').innerHTML='<tr><td colspan="7" class="muted">No workflow yet — click “New workflow”.</td></tr>'; $('wf-gates').textContent=''; }
     wfStartPoll();
   }catch(e){ console.error(e); }
+}
+function wfModeChange(){
+  const hist=$('wf-mode').value==='historical_csv';
+  $('wf-input').value = hist ? 'data/historical' : '';
+  $('wf-input').readOnly = hist;        // historical_csv fixes the path to data/historical
+  $('wf-universe').value = hist ? '50' : $('wf-universe').value;
+  $('wf-universe').readOnly = hist;     // and fixes the universe at 50
+  $('wf-input-lbl').textContent = hist ? 'data/historical (fixed)' : 'Input dir';
+}
+async function wfWorker(){
+  try{
+    const w=await get('/api/research/worker/status');
+    const el=$('wf-worker');
+    el.innerHTML='Worker: '+(w.active_worker_detected?'<span class="pos">active</span>':'<span class="neg">not detected</span>')
+      +' · queued '+w.queued_jobs+' · running '+w.running_jobs+' · stale '+w.stale_jobs_count
+      +(w.last_job_heartbeat?' · hb '+tstamp(w.last_job_heartbeat):'')
+      +(w.warning?' · <span class="neg">'+w.warning+'</span>':'');
+  }catch(e){ console.error(e); }
+}
+async function wfDiscover(){
+  const d=await get('/api/research/historical-data/discover');
+  $('wf-discover').innerHTML='Discovery: root <code>'+d.allowed_root+'</code> · files '+d.files_found
+    +' · valid '+d.valid_symbol_files+' · invalid '+d.invalid_files.length
+    +' · symbols '+d.symbols_found.length+(d.earliest_timestamp?' · '+d.earliest_timestamp.slice(0,10)+'→'+(d.latest_timestamp||'').slice(0,10):'');
+}
+async function wfCoverage(){
+  const s=$('wf-start').value.trim(), e=$('wf-end').value.trim();
+  let url='/api/research/historical-data/coverage';
+  if(s) url+='?start='+encodeURIComponent(s)+(e?'&end='+encodeURIComponent(e):'');
+  const c=await get(url);
+  $('wf-coverage').innerHTML='Coverage: eligible≈<b>'+c.eligible_symbols_estimate+'</b> · '
+    +(c.can_build_universe_50?'<span class="pos">can build 50</span>':'<span class="neg">cannot build 50</span>')
+    +' · days '+(c.date_range_days==null?'—':c.date_range_days)
+    +' · available '+c.symbols_available_for_range.length+' · partial '+c.symbols_with_partial_coverage.length
+    +' · missing '+c.symbols_missing_for_range.length
+    +(c.blockers.length?' · <span class="neg">'+c.blockers.join(', ')+'</span>':'');
+}
+async function wfDryRun(){
+  $('wf-status').textContent='estimating…';
+  const r=await fetch('/api/research/workflows/'+WF_RUN+'/candidate-generation/dry-run',{method:'POST'});
+  const j=await r.json();
+  if(r.ok){ $('wf-status').innerHTML='Dry-run: '+j.estimated_decision_cycles+' decision cycles · '+j.estimated_runtime_category+' · '+j.symbols_with_warmup+' warm symbols (no candidate_events.csv written)'; }
+  else { $('wf-status').innerHTML='<span class="neg">dry-run: '+(j.detail||r.status)+'</span>'; }
 }
 function wfRenderRuns(runs){
   const sel=$('wf-runs');
@@ -517,8 +570,9 @@ async function wfRefresh(){
   const run=await get('/api/research/workflows/'+WF_RUN);
   const jobs=(await get('/api/research/workflows/'+WF_RUN+'/jobs')).jobs||[];
   const arts=(await get('/api/research/workflows/'+WF_RUN+'/artifacts')).artifacts||[];
+  const gates=await get('/api/research/workflows/'+WF_RUN+'/gates');
   const active=jobs.find(j=>['QUEUED','RUNNING','CANCEL_REQUESTED'].includes(j.status));
-  wfRender(run, active); wfRenderArtifacts(arts);
+  wfRender(run, active, gates); wfRenderArtifacts(arts); wfWorker();
 }
 async function wfPreflight(){
   const u=encodeURIComponent($('wf-universe').value||'50');
@@ -556,7 +610,9 @@ function wfRenderArtifacts(arts){
 async function wfPreview(name){
   const pre=$('wf-preview'); pre.style.display='block';
   const p=await get('/api/research/workflows/'+WF_RUN+'/artifacts/'+encodeURIComponent(name)+'/preview');
-  pre.textContent=name+' ['+p.type+', '+p.size_bytes+' bytes'+(p.truncated?', truncated':'')+']\n'+JSON.stringify(p.content,null,2).slice(0,4000);
+  const head=name+' ['+p.type+', '+p.size_bytes+' bytes'+(p.truncated?', truncated':'')+']';
+  const summary=p.summary?('\nKey evidence: '+JSON.stringify(p.summary,null,2)):'';
+  pre.textContent=head+summary+'\n\n'+JSON.stringify(p.content,null,2).slice(0,4000);
 }
 async function wfRunStep(stepId){
   $('wf-status').textContent='enqueuing '+stepId+'…';
@@ -569,7 +625,7 @@ async function wfCancel(jobId){
   await fetch('/api/research/workflows/'+WF_RUN+'/jobs/'+jobId+'/cancel',{method:'POST'});
   $('wf-status').textContent='cancel requested'; wfRefresh();
 }
-function wfRender(run, active){
+function wfRender(run, active, gates){
   if(active){
     const pct=active.progress_percent||0;
     $('wf-status').innerHTML='<b>'+active.step_id+'</b> '+active.status+' — '
@@ -579,15 +635,20 @@ function wfRender(run, active){
       +(active.heartbeat_at?' <span class="muted">hb '+tstamp(active.heartbeat_at)+'</span>':'');
   }
   const g=run.gate_results||{};
+  const ga=(gates&&gates.gate_a)||{};
   $('wf-gates').innerHTML='Gates: '+[
     ['universe',g.selected_universe_size], ['candidates',g.total_candidates],
     ['executed',g.executed_selected_candidates], ['labeled',g.candidates_with_outcome_labels],
     ['days',g.date_range_days], ['leakage_ok',g.label_leakage_check_passed],
     ['ml_ready', g.ml_ready===true?'<span class="pos">true</span>':'<span class="neg">false</span>']
   ].filter(x=>x[1]!==undefined).map(x=>x[0]+'=<b>'+x[1]+'</b>').join(' · ')
-   + (g.ml_blockers&&g.ml_blockers.length?' · blockers: '+g.ml_blockers.join(', '):'');
+   + (g.ml_blockers&&g.ml_blockers.length?' · blockers: '+g.ml_blockers.join(', '):'')
+   + '<br>Gate A (pre-ML evidence): '+(ga.gate_a_passed?'<span class="pos">PASSED</span>':'<span class="neg">not passed</span>')
+   + (ga.gate_a_blockers&&ga.gate_a_blockers.length?' · blockers: '+ga.gate_a_blockers.join(', '):'')
+   + ' <span class="note">ML/demo/mainnet stay locked until Gate A + ML readiness pass.</span>';
   const tb=$('wf-steps').querySelector('tbody'); tb.innerHTML='';
   const jobActive=!!active;  // while any job is active, no other Run is allowed
+  const mtfPassed=run.steps.some(s=>s.step==='MULTI_TIMEFRAME_BUILD' && s.status==='PASSED');
   for(const s of run.steps){
     const tr=document.createElement('tr');
     const stCls=s.status==='PASSED'?'pos':(['FAILED','STALE','CANCELLED'].includes(s.status)?'neg':'muted');
@@ -595,10 +656,14 @@ function wfRender(run, active){
     const rerun=['PASSED','FAILED','CANCELLED','STALE'].includes(s.status);
     const canRun=s.enabled && s.implemented && !jobActive;
     const label=active&&active.step_id===s.step?'Running…':(rerun?'Rerun':s.action_label);
-    const btn=canRun
+    let btn=canRun
       ? '<button onclick="wfRunStep(\''+s.step+'\')">'+label+'</button>'
       : '<button disabled title="'+(jobActive?'another job active':(s.blocked_reason||(s.implemented?'':'later phase')))+'">'+(s.implemented?(jobActive?'Wait':'Locked'):'Locked (later)')+'</button>';
-    tr.innerHTML='<td>'+s.step+'</td>'
+    // Dry-run estimate is offered on the candidate-generation step once timeframes are built.
+    if(s.step==='CANDIDATE_GENERATION') btn+=' <button '+(mtfPassed&&!jobActive?'':'disabled')+' onclick="wfDryRun()" title="Estimate workload without writing the dataset">Dry Run</button>';
+    const gd=s.guidance||{};
+    const guide=gd.purpose?(gd.purpose+' Next: '+(gd.next_if_passed||'')+' Blocked if: '+(gd.blocked_if||'')):'';
+    tr.innerHTML='<td title="'+guide.replace(/"/g,'&quot;')+'">'+s.step+'</td>'
       +'<td class="'+stCls+'">'+s.status+'</td>'
       +'<td class="muted">'+(s.blocked_reason||'')+'</td>'
       +'<td class="muted">'+(s.last_run_at?tstamp(s.last_run_at):'—')+'</td>'

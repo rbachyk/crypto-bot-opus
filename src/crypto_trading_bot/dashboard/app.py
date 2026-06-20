@@ -617,6 +617,20 @@ def create_app(
             "note": "research-only - no demo/mainnet trading is started from these steps",
         }
 
+    @app.get("/api/research/historical-data/discover", dependencies=[Depends(require_auth)])
+    def research_discover() -> dict[str, Any]:
+        return research.discover_historical()
+
+    @app.get("/api/research/historical-data/coverage", dependencies=[Depends(require_auth)])
+    def research_coverage(
+        start: str | None = Query(None), end: str | None = Query(None)
+    ) -> dict[str, Any]:
+        return research.coverage_historical(start=start, end=end)
+
+    @app.get("/api/research/worker/status", dependencies=[Depends(require_auth)])
+    def research_worker_status() -> dict[str, Any]:
+        return research.worker_status()
+
     @app.get("/api/research/preflight", dependencies=[Depends(require_auth)])
     def research_preflight(
         input_data_path: str | None = Query(None),
@@ -745,9 +759,11 @@ def create_app(
     def research_gates(run_id: str) -> dict[str, Any]:
         run = _research_run_or_404(run_id)
         g = run.gate_results
+        gate_a = research.gate_a(run_id)
         return {
             "run_id": run_id,
             "gate_results": g,
+            "gate_a": gate_a,
             "summary": {
                 "historical_data_quality_passed": g.get("historical_data_quality_passed"),
                 "selected_universe_size": g.get("selected_universe_size"),
@@ -756,10 +772,29 @@ def create_app(
                 "candidates_with_outcome_labels": g.get("candidates_with_outcome_labels"),
                 "date_range_days": g.get("date_range_days"),
                 "label_leakage_check_passed": g.get("label_leakage_check_passed"),
+                "timeframe_data_quality_passed": g.get("timeframe_data_quality_passed"),
+                "gate_a_passed": gate_a["gate_a_passed"],
+                "gate_a_blockers": gate_a["gate_a_blockers"],
                 "ml_ready": g.get("ml_ready", False),
                 "ml_blockers": g.get("ml_blockers", []),
             },
         }
+
+    @app.get("/api/research/workflows/{run_id}/gate-a", dependencies=[Depends(require_auth)])
+    def research_gate_a(run_id: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        return research.gate_a(run_id)
+
+    @app.post(
+        "/api/research/workflows/{run_id}/candidate-generation/dry-run",
+        dependencies=[Depends(require_auth)],
+    )
+    def research_dry_run(run_id: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        try:
+            return research.dry_run_candidate_generation(run_id)
+        except StepBlockedError as exc:
+            raise HTTPException(status_code=409, detail=exc.reason) from exc
 
     # ------------------------------------------------------- dashboard UI
     @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth)])

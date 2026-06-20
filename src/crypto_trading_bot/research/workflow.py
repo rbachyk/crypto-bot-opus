@@ -80,6 +80,70 @@ IMPLEMENTED_STEPS: frozenset[WorkflowStep] = frozenset(
 )
 
 ORDER: tuple[WorkflowStep, ...] = tuple(WorkflowStep)
+
+# Plain-language "what to do next" guidance shown per step in the dashboard (P2E).
+STEP_GUIDANCE: dict[WorkflowStep, dict[str, str]] = {
+    WorkflowStep.data_validation: {
+        "purpose": "Verify historical CSV files and date coverage.",
+        "next_if_passed": "Run Universe Selection.",
+        "blocked_if": "No valid CSV files or an invalid date range.",
+    },
+    WorkflowStep.universe_selection: {
+        "purpose": "Select exactly 50 eligible symbols by liquidity and continuity.",
+        "next_if_passed": "Build multi-timeframe data.",
+        "blocked_if": "Data validation has not passed.",
+    },
+    WorkflowStep.multi_timeframe_build: {
+        "purpose": "Resample 1m into 5m/15m/1h/4h and check warmup quality.",
+        "next_if_passed": "Dry-run, then run Candidate Generation.",
+        "blocked_if": "Universe selection has not passed.",
+    },
+    WorkflowStep.candidate_generation: {
+        "purpose": "Generate candidate signals and labels from historical data.",
+        "next_if_passed": "Run the Dataset Evidence Gate. This can take long; monitor progress.",
+        "blocked_if": "Multi-timeframe build has not passed.",
+    },
+    WorkflowStep.dataset_evidence_gate: {
+        "purpose": "Check candidate counts, labels and leakage form usable evidence.",
+        "next_if_passed": "Run Threshold Diagnostics.",
+        "blocked_if": "Candidate generation has not passed.",
+    },
+    WorkflowStep.threshold_diagnostics: {
+        "purpose": "Report score-bucket distributions (diagnostic only; never tuned on).",
+        "next_if_passed": "Run the ML Readiness Gate.",
+        "blocked_if": "The dataset evidence gate has not passed.",
+    },
+    WorkflowStep.ml_readiness_gate: {
+        "purpose": "Determine whether ML training may be unlocked.",
+        "next_if_passed": "ML remains disabled until Gate A and readiness blockers clear.",
+        "blocked_if": "The dataset evidence gate has not passed.",
+    },
+    WorkflowStep.ml_training: {
+        "purpose": "Train the ML signal-quality model (later phase; locked).",
+        "next_if_passed": "Backtest gate.",
+        "blocked_if": "Gate A / ML readiness not passed (ml_ready must be true).",
+    },
+    WorkflowStep.backtest_gate: {
+        "purpose": "Backtest promotion gate (later phase; locked).",
+        "next_if_passed": "Paper gate.",
+        "blocked_if": "ML training has not passed.",
+    },
+    WorkflowStep.paper_gate: {
+        "purpose": "Paper-trading promotion gate (later phase; locked).",
+        "next_if_passed": "Demo gate.",
+        "blocked_if": "Backtest gate has not passed.",
+    },
+    WorkflowStep.demo_gate: {
+        "purpose": "Bybit demo promotion gate (later phase; locked).",
+        "next_if_passed": "Mainnet gate.",
+        "blocked_if": "Paper gate has not passed.",
+    },
+    WorkflowStep.mainnet_gate: {
+        "purpose": "Mainnet promotion gate (later phase; locked, manual approval).",
+        "next_if_passed": "Carefully gated live trading (out of scope here).",
+        "blocked_if": "Demo gate not passed or manual approval missing.",
+    },
+}
 _ACTION_LABELS: dict[WorkflowStep, str] = {
     WorkflowStep.data_validation: "Validate historical data",
     WorkflowStep.universe_selection: "Select 50-symbol universe",
@@ -117,6 +181,10 @@ class StepState:
     def action_label(self) -> str:
         return _ACTION_LABELS[self.step]
 
+    @property
+    def guidance(self) -> dict[str, str]:
+        return STEP_GUIDANCE[self.step]
+
     def to_dict(self) -> dict[str, object]:
         return {
             "step": self.step.value,
@@ -128,6 +196,7 @@ class StepState:
             "summary": self.summary,
             "artifacts": self.artifacts,
             "action_label": self.action_label,
+            "guidance": self.guidance,
         }
 
 

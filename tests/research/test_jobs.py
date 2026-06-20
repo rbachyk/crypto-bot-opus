@@ -144,6 +144,22 @@ def test_step_returning_error_marks_job_and_step_failed_with_sanitized_error(
     assert fresh is not None and fresh.steps[W.data_validation].status == StepStatus.failed
 
 
+def test_step_that_does_not_pass_is_marked_failed_not_passed(
+    service: ResearchWorkflowService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A clean run that fails its own gate criteria (passed=False, no error) must be FAILED.
+    def fake_execute(step: object, run: object, ctx: object, prog: object) -> StepResult:
+        return StepResult(passed=False, summary={"reason": "no eligible symbols"})
+
+    monkeypatch.setattr(ex_mod, "execute", fake_execute)
+    run = service.create_run()
+    job = service.enqueue_step(run.run_id, W.data_validation)
+    _drain(service)
+    assert (service.get_job(job.job_id) or job).status == JobStatus.failed
+    fresh = service.get(run.run_id)
+    assert fresh is not None and fresh.steps[W.data_validation].status == StepStatus.failed
+
+
 def test_raised_exception_is_caught_sanitized_and_marks_failed(
     service: ResearchWorkflowService, monkeypatch: pytest.MonkeyPatch
 ) -> None:

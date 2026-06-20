@@ -224,3 +224,68 @@ def test_artifact_metadata_endpoint(ctx: Ctx) -> None:
         f"/api/research/workflows/{run_id}/artifacts/historical_quality_report.json/metadata"
     )
     assert body["step_id"] == "DATA_VALIDATION" and body["current"] is True
+
+
+# --- P2E: discovery, coverage, worker, Gate A, dry-run -----------------------
+
+
+def test_historical_discover_endpoint(ctx: Ctx, tmp_path: Path) -> None:
+    (tmp_path / "historical" / "BTCUSDT.csv").write_text(
+        "timestamp,open,high,low,close,volume\n2024-01-01T00:00:00+00:00,1,1,1,1,5\n"
+    )
+    body = ctx.get("/api/research/historical-data/discover")
+    assert body["files_found"] == 1 and "BTCUSDT" in body["symbols_found"]
+
+
+def test_historical_coverage_endpoint(ctx: Ctx) -> None:
+    body = ctx.get("/api/research/historical-data/coverage?start=2024-01-01&end=2024-03-01")
+    assert "can_build_universe_50" in body and body["date_range_days"] == 60
+
+
+def test_worker_status_endpoint(ctx: Ctx) -> None:
+    body = ctx.get("/api/research/worker/status")
+    assert body["worker_required_for_long_steps"] is True
+    assert "active_worker_detected" in body and "stale_jobs_count" in body
+
+
+def test_gates_endpoint_includes_gate_a(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.run(run_id, "DATA_VALIDATION")
+    gates = ctx.get(f"/api/research/workflows/{run_id}/gates")
+    assert "gate_a" in gates and gates["gate_a"]["gate_a_passed"] is False
+    assert "gate_a_blockers" in gates["summary"]
+
+
+def test_dry_run_blocked_before_multi_timeframe(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.run(run_id, "DATA_VALIDATION")
+    r = ctx.client.post(
+        f"/api/research/workflows/{run_id}/candidate-generation/dry-run", auth=AUTH
+    )
+    assert r.status_code == 409
+
+
+def test_dry_run_after_multi_timeframe(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    for step in ("DATA_VALIDATION", "UNIVERSE_SELECTION", "MULTI_TIMEFRAME_BUILD"):
+        ctx.run(run_id, step)
+    body = ctx.client.post(
+        f"/api/research/workflows/{run_id}/candidate-generation/dry-run", auth=AUTH
+    ).json()
+    assert body["wrote_candidate_events"] is False and "estimated_decision_cycles" in body
+
+
+def test_step_model_includes_guidance(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    run = ctx.get(f"/api/research/workflows/{run_id}")
+    dv = {s["step"]: s for s in run["steps"]}["DATA_VALIDATION"]
+    assert {"purpose", "next_if_passed", "blocked_if"} <= set(dv["guidance"])
+
+
+def test_evidence_preview_includes_summary(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.run(run_id, "DATA_VALIDATION")
+    body = ctx.get(
+        f"/api/research/workflows/{run_id}/artifacts/historical_quality_report.json/preview"
+    )
+    assert body["summary"] is not None and "eligible_symbols" in body["summary"]

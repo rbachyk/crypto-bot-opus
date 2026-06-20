@@ -33,6 +33,7 @@ from crypto_trading_bot.ml.candidate_dataset import candidate_to_event
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
+from crypto_trading_bot.research.gate_a import evaluate_gate_a
 from crypto_trading_bot.research.workflow import WorkflowRun, WorkflowStep
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
@@ -232,15 +233,20 @@ def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext, prog: Progres
     frames = build_timeframes(candles)
     prog(80, "computing timeframe quality")
     quality = timeframe_data_quality(frames)
+    warmed = quality["symbols_with_sufficient_warmup"]
+    blocked = quality["symbols_blocked_by_insufficient_history"]
+    tf_passed = bool(warmed) and not blocked
     name = _write_json(ctx, run, "timeframe_quality_report.json", quality)
     prog(100, "done")
     return StepResult(
         passed=bool(frames),
         summary={
             "symbols_built": len(frames),
-            "warmed": len(quality["symbols_with_sufficient_warmup"]),  # type: ignore[arg-type]
+            "warmed": len(warmed),  # type: ignore[arg-type]
+            "timeframe_data_quality_passed": tf_passed,
         },
         artifacts={"timeframe_quality_report": name},
+        gate_results={"timeframe_data_quality_passed": tf_passed},
     )
 
 
@@ -275,6 +281,37 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
         },
         artifacts={"candidate_events": "candidate_events.csv"},
     )
+
+
+def dry_run_candidate_generation(run: WorkflowRun, ctx: StepContext) -> dict[str, object]:
+    """Estimate the candidate-generation workload without writing the full dataset (P2E §8).
+
+    Validates the selected universe, builds/verifies the multi-timeframe streams, and estimates the
+    number of 5m decision cycles + a runtime category - so a long run is never launched blindly.
+    Writes only a small estimate artifact; never the large ``candidate_events.csv``/report.
+    """
+    candles = _load_candles(run, ctx)
+    symbols = list(candles)
+    frames = build_timeframes(candles)
+    quality = timeframe_data_quality(frames)
+    decision_cycles = sum(len(f.decision_5m) for f in frames.values())
+    warm = len(quality["symbols_with_sufficient_warmup"])  # type: ignore[arg-type]
+    category = (
+        "fast" if decision_cycles < 5_000
+        else "medium" if decision_cycles < 50_000
+        else "long"
+    )
+    estimate = {
+        "dry_run": True,
+        "symbols_in_universe": len(symbols),
+        "symbols_with_warmup": warm,
+        "estimated_decision_cycles": decision_cycles,
+        "estimated_runtime_category": category,
+        "wrote_candidate_events": False,
+        "note": "estimate only - no candidate_events.csv or dataset report written",
+    }
+    _write_json(ctx, run, "candidate_generation_dry_run.json", estimate)
+    return estimate
 
 
 def step_dataset_evidence_gate(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
@@ -401,6 +438,22 @@ def _build_report(
         label_leakage_check_passed=bool(labels["label_leakage_check_passed"]),
         historical_data_quality_passed=True,
     )
+    tf_quality = timeframe_data_quality(build_timeframes(candles_1m))
+    selected_universe = len(run.selected_symbols) if run.selected_symbols else eligible_symbols
+    gate_a = evaluate_gate_a(
+        {
+            "historical_data_quality_passed": True,
+            "eligible_symbols": eligible_symbols,
+            "selected_universe_size": selected_universe,
+            "date_range_days": date_range_days,
+            "total_candidates": len(recorded),
+            "executed_selected_candidates": len(executed),
+            "candidates_with_outcome_labels": len(outcomes),
+            "label_leakage_check_passed": bool(labels["label_leakage_check_passed"]),
+            "timeframe_data_quality_passed": bool(tf_quality["symbols_with_sufficient_warmup"])
+            and not tf_quality["symbols_blocked_by_insufficient_history"],
+        }
+    ).to_dict()
     return {
         "total_candidates": len(recorded),
         "selected_candidates": len(selected),
@@ -421,7 +474,8 @@ def _build_report(
         "outcome_label_validation": labels,
         "date_range_days": round(date_range_days, 2),
         "ml_readiness": readiness,
-        "timeframe_data_quality": timeframe_data_quality(build_timeframes(candles_1m)),
+        "timeframe_data_quality": tf_quality,
+        "gate_a": gate_a,
     }
 
 

@@ -57,6 +57,7 @@ class ArtifactPreview:
     size_bytes: int
     truncated: bool
     content: object
+    summary: dict[str, object] | None = None  # key evidence fields for known artifacts (P2E)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -65,7 +66,44 @@ class ArtifactPreview:
             "size_bytes": self.size_bytes,
             "truncated": self.truncated,
             "content": self.content,
+            "summary": self.summary,
         }
+
+
+# Key fields surfaced per evidence artifact so the dashboard need not show raw JSON (P2E §9).
+_EVIDENCE_FIELDS: dict[str, tuple[str, ...]] = {
+    "historical_quality_report.json": (
+        "eligible_symbols", "rejected_symbols", "total_symbols_found", "selected_universe_size",
+    ),
+    "universe_50.json": ("selected_universe_size",),
+    "timeframe_quality_report.json": (
+        "symbols_with_sufficient_warmup", "symbols_blocked_by_insufficient_history",
+    ),
+    "candidate_dataset_report.json": (
+        "total_candidates", "executed_selected_candidates", "candidates_with_outcome_labels",
+        "date_range_days",
+    ),
+    "ml_readiness_report.json": ("ml_ready", "ml_blockers"),
+}
+
+
+def evidence_summary(name: str, content: object) -> dict[str, object] | None:
+    """Pull key fields out of a known evidence artifact (so the UI need not parse raw JSON)."""
+    if not isinstance(content, dict):
+        return None
+    out: dict[str, object] = {}
+    for key in _EVIDENCE_FIELDS.get(name, ()):
+        value = content.get(key)
+        if isinstance(value, list):
+            out[key] = len(value)
+        elif value is not None:
+            out[key] = value
+    # Gate A is embedded in the candidate dataset report; surface its headline too.
+    if name == "candidate_dataset_report.json" and isinstance(content.get("gate_a"), dict):
+        ga = content["gate_a"]
+        out["gate_a_passed"] = ga.get("gate_a_passed")
+        out["gate_a_blockers"] = ga.get("gate_a_blockers")
+    return out or None
 
 
 # --------------------------------------------------------------- path safety
@@ -232,7 +270,10 @@ def _json_preview(path: Path, name: str, size: int) -> ArtifactPreview:
             content={"note": "artifact exceeds preview limit", **summary},
         )
     data = json.loads(path.read_text())
-    return ArtifactPreview(name=name, type="json", size_bytes=size, truncated=False, content=data)
+    return ArtifactPreview(
+        name=name, type="json", size_bytes=size, truncated=False, content=data,
+        summary=evidence_summary(name, data),
+    )
 
 
 def _csv_preview(path: Path, name: str, size: int) -> ArtifactPreview:

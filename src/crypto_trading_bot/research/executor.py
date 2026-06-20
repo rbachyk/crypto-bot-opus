@@ -183,6 +183,10 @@ class ResearchJobExecutor:
             result = execute(step, run, self.context, prog)
             if result.error is not None:
                 self._finish_failed(job, step, result.error)
+            elif not result.passed:
+                # The step ran cleanly but did not meet its own gate criteria -> FAILED, not PASSED
+                # (mirrors the synchronous run_step path; a gate must never auto-pass).
+                self._finish_failed(job, step, "step_did_not_pass")
             else:
                 self._finish_passed(job, step, result)
         except StepCancelledError:
@@ -261,6 +265,10 @@ class ResearchJobExecutor:
                 bot_instance_id=self.instance
             )
             return [jb.load(dict(r.state)) for r in rows]
+
+    def worker_alive(self) -> bool:
+        """True if the in-process daemon worker thread is running (non-inline mode only)."""
+        return self._worker is not None and self._worker.is_alive()
 
     def count_stale(self) -> int:
         with self.database.session() as session:

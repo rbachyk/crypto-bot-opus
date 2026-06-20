@@ -8,20 +8,28 @@ offline CLIs remain a manual fallback; this service is how research is meant to 
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 
 from crypto_trading_bot.db.base import new_id, utcnow
 from crypto_trading_bot.db.repositories import ResearchWorkflowRunRepository
 from crypto_trading_bot.db.session import Database
+from crypto_trading_bot.research import historical as hist
 from crypto_trading_bot.research import workflow as wf
 from crypto_trading_bot.research.executor import ResearchJobExecutor
+from crypto_trading_bot.research.gate_a import evaluate_gate_a
 from crypto_trading_bot.research.jobs import WorkflowJob
 from crypto_trading_bot.research.reaper import (
     DEFAULT_STALE_AFTER_SECONDS,
     ReapResult,
     ResearchReaper,
 )
-from crypto_trading_bot.research.steps import StepContext, StepResult, execute
+from crypto_trading_bot.research.steps import (
+    StepContext,
+    StepResult,
+    dry_run_candidate_generation,
+    execute,
+)
 from crypto_trading_bot.research.validation import (
     DEFAULT_HISTORICAL_ROOT,
     ArtifactPreview,
@@ -227,6 +235,70 @@ class ResearchWorkflowService:
 
     def reaper_status(self) -> dict[str, object]:
         return self.reaper.status()
+
+    # -------------------------------------------------- historical data (P2E)
+    def discover_historical(self) -> dict[str, object]:
+        """Fast sampled discovery of CSVs under the allowed historical root."""
+        return hist.discover(self.historical_root)
+
+    def coverage_historical(
+        self, *, start: str | None, end: str | None
+    ) -> dict[str, object]:
+        """Date-range coverage preview: can a 50-symbol universe be built for [start, end]?"""
+        return hist.coverage(self.historical_root, start=start, end=end)
+
+    # --------------------------------------------------------- Gate A (P2E)
+    def gate_a(self, run_id: str) -> dict[str, object]:
+        """Evaluate Gate A (pre-ML data/candidate evidence) from this run's accumulated evidence."""
+        run = self.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        return evaluate_gate_a(run.gate_results).to_dict()
+
+    # ------------------------------------------------- worker status (P2E)
+    def worker_status(self) -> dict[str, object]:
+        """Operational visibility: is a background worker alive, are jobs heartbeating?"""
+        last_hb: str | None = None
+        with self.database.session() as session:
+            from crypto_trading_bot.db.repositories import ResearchWorkflowJobRepository
+
+            repo = ResearchWorkflowJobRepository(session)
+            running = repo.running_or_cancel_requested(bot_instance_id=self.instance)
+            queued = repo.queued(bot_instance_id=self.instance)
+        heartbeats = [j.heartbeat_at for j in running if j.heartbeat_at is not None]
+        cutoff = utcnow() - timedelta(seconds=self.reaper.stale_after_seconds)
+        fresh = [hb for hb in heartbeats if hb >= cutoff]
+        if heartbeats:
+            last_hb = max(heartbeats).isoformat()
+        thread_alive = self.executor.worker_alive()
+        active_worker = bool(fresh) or thread_alive
+        warn = (not active_worker) and bool(queued)
+        return {
+            "worker_required_for_long_steps": True,
+            "active_worker_detected": active_worker,
+            "in_process_worker_thread_alive": thread_alive,
+            "queued_jobs": len(queued),
+            "running_jobs": len(running),
+            "last_job_heartbeat": last_hb,
+            "stale_jobs_count": self.executor.count_stale(),
+            "last_reaper_run_at": self.reaper.status()["last_reaper_run_at"],
+            "warning": (
+                "Background worker may not be running. Long steps will remain queued "
+                "until a worker is active." if warn else None
+            ),
+        }
+
+    # ------------------------------------------- dry-run candidate gen (P2E)
+    def dry_run_candidate_generation(self, run_id: str) -> dict[str, object]:
+        """Estimate candidate-generation workload (requires MULTI_TIMEFRAME_BUILD passed)."""
+        run = self.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        if run.steps[WorkflowStep.multi_timeframe_build].status != StepStatus.passed:
+            raise StepBlockedError(
+                WorkflowStep.candidate_generation, "requires_MULTI_TIMEFRAME_BUILD_passed"
+            )
+        return dry_run_candidate_generation(run, self.context)
 
     # ------------------------------------------------------ artifacts/preview (P2D)
     def artifact_records(self, run_id: str) -> list[dict[str, object]]:
