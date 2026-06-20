@@ -226,6 +226,10 @@
     <section class="page" id="p-workflow">
       <div class="panel">
         <h2>Research Workflow <span class="note">(research-only — no demo/mainnet trading is started from these steps)</span></h2>
+        <div id="wf-next" style="margin-bottom:6px;padding:6px 10px;border-radius:6px;background:var(--panel2)"></div>
+        <details style="margin-bottom:6px"><summary>Operational Readiness</summary>
+          <div id="wf-readiness" class="muted" style="margin-top:6px"></div>
+        </details>
         <div id="wf-worker" class="note" style="margin-bottom:6px"></div>
         <div class="controls">
           <span class="muted">Mode</span>
@@ -505,11 +509,25 @@ function wfStopPoll(){ if(WF_POLL){ clearInterval(WF_POLL); WF_POLL=null; } }
 async function loadWorkflow(){
   try{
     const j=await get('/api/research/workflows');
-    wfRenderRuns(j.workflows||[]); wfRenderReaper(j.reaper||{}); wfWorker();
+    wfRenderRuns(j.workflows||[]); wfRenderReaper(j.reaper||{}); wfWorker(); wfReadiness();
     if(!WF_RUN && j.workflows.length) WF_RUN=j.workflows[0].run_id;
     if(WF_RUN){ await wfRefresh(); }
-    else { $('wf-steps').querySelector('tbody').innerHTML='<tr><td colspan="7" class="muted">No workflow yet — click “New workflow”.</td></tr>'; $('wf-gates').textContent=''; }
+    else { $('wf-steps').querySelector('tbody').innerHTML='<tr><td colspan="7" class="muted">No workflow yet — click “New workflow”.</td></tr>'; $('wf-gates').textContent=''; wfNextAction(null); }
     wfStartPoll();
+  }catch(e){ console.error(e); }
+}
+async function wfReadiness(){
+  try{
+    const r=await get('/api/research/operational-readiness');
+    const dot=s=>s==='PASS'?'<span class="pos">PASS</span>':(s==='WARN'?'<span style="color:#d9a">WARN</span>':'<span class="neg">FAIL</span>');
+    $('wf-readiness').innerHTML='Overall: '+dot(r.overall)+'<br>'+r.items.map(i=>dot(i.status)+' <b>'+i.name+'</b> — '+i.message).join('<br>');
+  }catch(e){ console.error(e); }
+}
+async function wfNextAction(runId){
+  try{
+    const url='/api/research/next-action'+(runId?('?run_id='+encodeURIComponent(runId)):'');
+    const a=await get(url);
+    $('wf-next').innerHTML='👉 <b>Next action:</b> '+a.detail+(a.target_step?' <span class="muted">('+a.target_step+')</span>':'');
   }catch(e){ console.error(e); }
 }
 function wfModeChange(){
@@ -552,7 +570,7 @@ async function wfDryRun(){
   $('wf-status').textContent='estimating…';
   const r=await fetch('/api/research/workflows/'+WF_RUN+'/candidate-generation/dry-run',{method:'POST'});
   const j=await r.json();
-  if(r.ok){ $('wf-status').innerHTML='Dry-run: '+j.estimated_decision_cycles+' decision cycles · '+j.estimated_runtime_category+' · '+j.symbols_with_warmup+' warm symbols (no candidate_events.csv written)'; }
+  if(r.ok){ $('wf-status').innerHTML='Dry-run: '+j.estimated_5m_decision_bars+' decision bars · runtime <b>'+j.expected_runtime_category+'</b> · artifact '+j.estimated_artifact_size_category+(j.risk_of_timeout_or_large_run?' · <span class="neg">large run</span>':'')+' — '+j.recommended_action; }
   else { $('wf-status').innerHTML='<span class="neg">dry-run: '+(j.detail||r.status)+'</span>'; }
 }
 function wfRenderRuns(runs){
@@ -572,7 +590,7 @@ async function wfRefresh(){
   const arts=(await get('/api/research/workflows/'+WF_RUN+'/artifacts')).artifacts||[];
   const gates=await get('/api/research/workflows/'+WF_RUN+'/gates');
   const active=jobs.find(j=>['QUEUED','RUNNING','CANCEL_REQUESTED'].includes(j.status));
-  wfRender(run, active, gates); wfRenderArtifacts(arts); wfWorker();
+  wfRender(run, active, gates); wfRenderArtifacts(arts); wfWorker(); wfNextAction(WF_RUN);
 }
 async function wfPreflight(){
   const u=encodeURIComponent($('wf-universe').value||'50');

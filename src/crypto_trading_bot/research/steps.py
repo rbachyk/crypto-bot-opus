@@ -33,7 +33,7 @@ from crypto_trading_bot.ml.candidate_dataset import candidate_to_event
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
-from crypto_trading_bot.research.gate_a import evaluate_gate_a
+from crypto_trading_bot.research.gate_a import evaluate_gate_a, gate_a_report
 from crypto_trading_bot.research.workflow import WorkflowRun, WorkflowStep
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
@@ -283,30 +283,65 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
     )
 
 
+def _runtime_category(symbols: int, days: float) -> str:
+    """Bucket a candidate-generation run by size (CLAUDE.md P2F §7 rules)."""
+    if symbols >= 50 and days > 90:
+        return "very_large"
+    if symbols >= 31 and days >= 30:
+        return "large"
+    if symbols >= 10 or days >= 7:
+        return "medium"
+    return "small"
+
+
+def _artifact_size_category(decision_bars: int) -> str:
+    if decision_bars >= 200_000:
+        return "very_large"
+    if decision_bars >= 20_000:
+        return "large"
+    if decision_bars >= 2_000:
+        return "medium"
+    return "small"
+
+
 def dry_run_candidate_generation(run: WorkflowRun, ctx: StepContext) -> dict[str, object]:
-    """Estimate the candidate-generation workload without writing the full dataset (P2E §8).
+    """Estimate the candidate-generation workload without writing the dataset (P2E §8 / P2F §7).
 
     Validates the selected universe, builds/verifies the multi-timeframe streams, and estimates the
-    number of 5m decision cycles + a runtime category - so a long run is never launched blindly.
-    Writes only a small estimate artifact; never the large ``candidate_events.csv``/report.
+    number of 5m decision bars, complexity, runtime + artifact-size category - so a long run is
+    never launched blindly. Writes only a small estimate artifact; never the large
+    ``candidate_events.csv``/report.
     """
     candles = _load_candles(run, ctx)
     symbols = list(candles)
     frames = build_timeframes(candles)
     quality = timeframe_data_quality(frames)
-    decision_cycles = sum(len(f.decision_5m) for f in frames.values())
+    decision_bars = sum(len(f.decision_5m) for f in frames.values())
+    rows_1m = sum(len(c) for c in candles.values())
+    days = _date_range_days(run, candles)
     warm = len(quality["symbols_with_sufficient_warmup"])  # type: ignore[arg-type]
-    category = (
-        "fast" if decision_cycles < 5_000
-        else "medium" if decision_cycles < 50_000
-        else "long"
+    runtime = _runtime_category(len(symbols), days)
+    artifact_size = _artifact_size_category(decision_bars)
+    large = runtime in ("large", "very_large")
+    recommended = (
+        "Very large run - prefer a shorter date range or run off-hours with a worker supervised."
+        if runtime == "very_large"
+        else "Large run - ensure a worker is running and monitor progress."
+        if runtime == "large"
+        else "Safe to run candidate generation."
     )
     estimate = {
         "dry_run": True,
-        "symbols_in_universe": len(symbols),
+        "estimated_symbols": len(symbols),
         "symbols_with_warmup": warm,
-        "estimated_decision_cycles": decision_cycles,
-        "estimated_runtime_category": category,
+        "estimated_1m_rows": rows_1m,
+        "estimated_5m_decision_bars": decision_bars,
+        "estimated_date_range_days": round(days, 2),
+        "estimated_candidate_generation_complexity": decision_bars,
+        "estimated_artifact_size_category": artifact_size,
+        "expected_runtime_category": runtime,
+        "risk_of_timeout_or_large_run": large,
+        "recommended_action": recommended,
         "wrote_candidate_events": False,
         "note": "estimate only - no candidate_events.csv or dataset report written",
     }
@@ -360,14 +395,27 @@ def step_ml_readiness_gate(run: WorkflowRun, ctx: StepContext, prog: Progress) -
     readiness = report["ml_readiness"]
     prog(90, "writing ml_readiness_report")
     name = _write_json(ctx, run, "ml_readiness_report.json", readiness)
+    # Persist Gate A (pre-ML evidence) as a standalone artifact from the accumulated evidence. By
+    # this final implemented step, run.gate_results holds every earlier step's gate values.
+    ga = gate_a_report(
+        run.gate_results,
+        created_at=datetime.now(UTC).isoformat(),
+        source_artifacts=[
+            "historical_quality_report.json", "universe_50.json",
+            "timeframe_quality_report.json", "candidate_dataset_report.json",
+        ],
+    )
+    ga_name = _write_json(ctx, run, "gate_a_report.json", ga)
     prog(100, "done")
     return StepResult(
         passed=True,  # the gate step itself ran; ml_ready (below) governs ML_TRAINING's lock
         summary={"ml_ready": readiness["ml_ready"], "ml_blockers": readiness["ml_blockers"]},  # type: ignore[index]
-        artifacts={"ml_readiness_report": name},
+        artifacts={"ml_readiness_report": name, "gate_a_report": ga_name},
         gate_results={
             "ml_ready": readiness["ml_ready"],  # type: ignore[index]
             "ml_blockers": readiness["ml_blockers"],  # type: ignore[index]
+            "gate_a_passed": ga["gate_a_passed"],
+            "gate_a_blockers": ga["gate_a_blockers"],
         },
     )
 

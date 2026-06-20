@@ -60,6 +60,30 @@ def _num(values: Mapping[str, Any], key: str) -> float:
         return 0.0
 
 
+_REPORT_EVIDENCE_KEYS = (
+    "historical_data_quality_passed", "eligible_symbols", "selected_universe_size",
+    "date_range_days", "total_candidates", "executed_selected_candidates",
+    "candidates_with_outcome_labels", "label_leakage_check_passed",
+    "timeframe_data_quality_passed",
+)
+
+
+def gate_a_report(
+    values: Mapping[str, Any], *, created_at: str, source_artifacts: list[str]
+) -> dict[str, Any]:
+    """The standalone, persistable Gate A report (the values it judged + verdict + provenance)."""
+    result = evaluate_gate_a(values)
+    report: dict[str, Any] = {
+        "gate_a_passed": result.passed,
+        "gate_a_blockers": result.blockers,
+    }
+    for key in _REPORT_EVIDENCE_KEYS:
+        report[key] = values.get(key)
+    report["created_at"] = created_at
+    report["source_artifacts"] = source_artifacts
+    return report
+
+
 def evaluate_gate_a(values: Mapping[str, Any]) -> GateAResult:
     """Evaluate Gate A from merged evidence (``run.gate_results`` or a candidate report)."""
     eligible = _num(values, "eligible_symbols")

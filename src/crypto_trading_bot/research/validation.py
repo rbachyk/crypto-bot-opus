@@ -84,6 +84,15 @@ _EVIDENCE_FIELDS: dict[str, tuple[str, ...]] = {
         "date_range_days",
     ),
     "ml_readiness_report.json": ("ml_ready", "ml_blockers"),
+    "gate_a_report.json": (
+        "gate_a_passed", "gate_a_blockers", "eligible_symbols", "selected_universe_size",
+        "date_range_days", "total_candidates", "executed_selected_candidates",
+        "candidates_with_outcome_labels",
+    ),
+    "candidate_generation_dry_run.json": (
+        "estimated_symbols", "estimated_5m_decision_bars", "expected_runtime_category",
+        "estimated_artifact_size_category", "recommended_action",
+    ),
 }
 
 
@@ -95,7 +104,8 @@ def evidence_summary(name: str, content: object) -> dict[str, object] | None:
     for key in _EVIDENCE_FIELDS.get(name, ()):
         value = content.get(key)
         if isinstance(value, list):
-            out[key] = len(value)
+            # Keep short lists (e.g. blockers) verbatim; summarise long ones as a count.
+            out[key] = value if len(value) <= 12 else len(value)
         elif value is not None:
             out[key] = value
     # Gate A is embedded in the candidate dataset report; surface its headline too.

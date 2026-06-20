@@ -631,6 +631,14 @@ def create_app(
     def research_worker_status() -> dict[str, Any]:
         return research.worker_status()
 
+    @app.get("/api/research/operational-readiness", dependencies=[Depends(require_auth)])
+    def research_operational_readiness() -> dict[str, Any]:
+        return research.operational_readiness()
+
+    @app.get("/api/research/next-action", dependencies=[Depends(require_auth)])
+    def research_next_action(run_id: str | None = Query(None)) -> dict[str, Any]:
+        return research.next_action(run_id)
+
     @app.get("/api/research/preflight", dependencies=[Depends(require_auth)])
     def research_preflight(
         input_data_path: str | None = Query(None),

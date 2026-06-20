@@ -272,7 +272,7 @@ def test_dry_run_after_multi_timeframe(ctx: Ctx) -> None:
     body = ctx.client.post(
         f"/api/research/workflows/{run_id}/candidate-generation/dry-run", auth=AUTH
     ).json()
-    assert body["wrote_candidate_events"] is False and "estimated_decision_cycles" in body
+    assert body["wrote_candidate_events"] is False and "estimated_5m_decision_bars" in body
 
 
 def test_step_model_includes_guidance(ctx: Ctx) -> None:
@@ -289,3 +289,32 @@ def test_evidence_preview_includes_summary(ctx: Ctx) -> None:
         f"/api/research/workflows/{run_id}/artifacts/historical_quality_report.json/preview"
     )
     assert body["summary"] is not None and "eligible_symbols" in body["summary"]
+
+
+# --- P2F: operational readiness, next-action, Gate A artifact ----------------
+
+
+def test_operational_readiness_endpoint(ctx: Ctx) -> None:
+    body = ctx.get("/api/research/operational-readiness")
+    assert body["overall"] in ("PASS", "WARN", "FAIL")
+    names = {i["name"] for i in body["items"]}
+    assert {"ml_locked", "demo_locked", "mainnet_locked", "research_only_mode"} <= names
+
+
+def test_next_action_endpoint_no_run(ctx: Ctx) -> None:
+    body = ctx.get("/api/research/next-action")
+    assert body["action"] == "create_workflow"
+
+
+def test_next_action_endpoint_after_create(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    body = ctx.get(f"/api/research/next-action?run_id={run_id}")
+    assert body["action"] == "run_step" and body["target_step"] == "DATA_VALIDATION"
+
+
+def test_gate_a_report_artifact_listed(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    for step in _IMPLEMENTED:
+        ctx.run(run_id, step)
+    arts = {a["name"] for a in ctx.get(f"/api/research/workflows/{run_id}/artifacts")["artifacts"]}
+    assert "gate_a_report.json" in arts

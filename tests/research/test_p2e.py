@@ -227,8 +227,8 @@ def test_dry_run_estimates_cycles_without_writing_candidate_events(
     run_id = _run_until_multi_timeframe(service)
     estimate = service.dry_run_candidate_generation(run_id)
     assert estimate["wrote_candidate_events"] is False
-    assert estimate["estimated_decision_cycles"] >= 0
-    assert "estimated_runtime_category" in estimate
+    assert estimate["estimated_5m_decision_bars"] >= 0
+    assert "expected_runtime_category" in estimate
     assert not (service.artifacts_dir / run_id / "candidate_events.csv").exists()
 
 

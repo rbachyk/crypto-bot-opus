@@ -1,0 +1,90 @@
+"""Operational guidance for real dashboard-controlled runs (P2F).
+
+Two pure helpers the dashboard leans on so the operator is never guessing:
+
+* :func:`recommended_next_action` - given a run's state, returns *exactly one* next thing to do
+  (create a workflow, run a step, inspect a failed artifact, wait for a job, or - once all evidence
+  is in - what the Gate A / ML-readiness verdict means). It never recommends training ML; at most it
+  says ML *can be unlocked in the next phase*.
+
+No I/O here; the service supplies state and persistence. ML/demo/mainnet stay locked.
+"""
+
+from __future__ import annotations
+
+from crypto_trading_bot.research.workflow import (
+    IMPLEMENTED_STEPS,
+    ORDER,
+    StepStatus,
+    WorkflowRun,
+    WorkflowStep,
+)
+
+# Which artifact to inspect when a given step fails.
+_FAIL_ARTIFACT: dict[WorkflowStep, str] = {
+    WorkflowStep.data_validation: "historical_quality_report.json",
+    WorkflowStep.universe_selection: "universe_50.json",
+    WorkflowStep.multi_timeframe_build: "timeframe_quality_report.json",
+    WorkflowStep.candidate_generation: "candidate_dataset_report.json",
+    WorkflowStep.dataset_evidence_gate: "candidate_dataset_report.json",
+    WorkflowStep.threshold_diagnostics: "threshold_diagnostics.json",
+    WorkflowStep.ml_readiness_gate: "ml_readiness_report.json",
+}
+_IMPLEMENTED_ORDER = tuple(s for s in ORDER if s in IMPLEMENTED_STEPS)
+
+
+def _action(action: str, detail: str, target: str | None = None) -> dict[str, str | None]:
+    return {"action": action, "detail": detail, "target_step": target}
+
+
+def recommended_next_action(
+    run: WorkflowRun | None,
+    *,
+    gate_a_passed: bool,
+    ml_ready: bool,
+    active_job_step: str | None = None,
+) -> dict[str, str | None]:
+    """Return the single recommended next action for the current workflow state."""
+    if run is None:
+        return _action("create_workflow", "Create a research workflow.")
+    if active_job_step is not None:
+        return _action(
+            "wait",
+            f"Wait for {active_job_step} to finish, or cancel it if needed.",
+            active_job_step,
+        )
+    for step in _IMPLEMENTED_ORDER:
+        st = run.steps[step].status
+        if st == StepStatus.passed:
+            continue
+        if st == StepStatus.failed:
+            artifact = _FAIL_ARTIFACT[step]
+            suffix = (
+                " and fix the CSV files." if step == WorkflowStep.data_validation
+                else " ML training remains locked." if step == WorkflowStep.ml_readiness_gate
+                else "."
+            )
+            return _action(
+                "inspect_artifact", f"{step.value} failed - inspect {artifact}{suffix}", step.value
+            )
+        if st == StepStatus.stale:
+            return _action("rerun_step", f"Re-run {step.value} - its inputs changed.", step.value)
+        # not_started / blocked: the first unfinished implemented step is the one to run next.
+        return _action("run_step", f"Run {run.steps[step].action_label}.", step.value)
+
+    # Every implemented step passed - report the evidence verdict (never recommend training).
+    if not gate_a_passed:
+        return _action(
+            "collect_more_evidence",
+            "Gate A not passed - collect more historical data or improve candidate coverage; "
+            "do not train ML.",
+        )
+    if not ml_ready:
+        return _action(
+            "ml_locked",
+            "Inspect ml_readiness_report.json - ML training remains locked until ml_ready is true.",
+        )
+    return _action(
+        "ml_unlockable_next_phase",
+        "Gate A passed and ML is ready - ML training can be unlocked in the next phase.",
+    )

@@ -15,6 +15,7 @@ from crypto_trading_bot.db.base import new_id, utcnow
 from crypto_trading_bot.db.repositories import ResearchWorkflowRunRepository
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.research import historical as hist
+from crypto_trading_bot.research import ops
 from crypto_trading_bot.research import workflow as wf
 from crypto_trading_bot.research.executor import ResearchJobExecutor
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
@@ -42,6 +43,22 @@ from crypto_trading_bot.research.validation import (
 from crypto_trading_bot.research.workflow import StepStatus, WorkflowRun, WorkflowStep
 
 DEFAULT_ARTIFACTS_DIR = Path("data/research_runs")
+
+
+def _coerce_int(value: object) -> int:
+    return int(value) if isinstance(value, int | float | str) else 0
+
+
+def _span_days(earliest: object, latest: object) -> int | None:
+    """Whole days spanned by two ISO timestamps (for the readiness range check)."""
+    from datetime import datetime
+
+    if not isinstance(earliest, str) or not isinstance(latest, str):
+        return None
+    try:
+        return (datetime.fromisoformat(latest) - datetime.fromisoformat(earliest)).days
+    except ValueError:
+        return None
 
 
 class StepBlockedError(Exception):
@@ -287,6 +304,89 @@ class ResearchWorkflowService:
                 "until a worker is active." if warn else None
             ),
         }
+
+    # ------------------------------------------ operational readiness (P2F)
+    def operational_readiness(self) -> dict[str, object]:
+        """PASS/WARN/FAIL checklist the operator must satisfy before a real run (P2F §4)."""
+        items: list[dict[str, object]] = []
+
+        def add(name: str, status: str, message: str) -> None:
+            items.append({"name": name, "status": status, "message": message})
+
+        root = self.historical_root
+        folder_ok = root.is_dir()
+        add(
+            "historical_data_folder_exists", "PASS" if folder_ok else "FAIL",
+            f"{root} exists" if folder_ok else f"{root} is missing - create it and add CSVs",
+        )
+        disc = hist.discover(root)
+        csv_count = _coerce_int(disc["files_found"])
+        valid = _coerce_int(disc["valid_symbol_files"])
+        add(
+            "historical_csv_files_count", "PASS" if csv_count > 0 else "WARN",
+            f"{csv_count} csv file(s), {valid} valid",
+        )
+        add(
+            "eligible_symbols_estimate", "PASS" if valid >= 50 else "WARN",
+            f"~{valid} eligible symbol file(s)",
+        )
+        add(
+            "can_build_universe_50", "PASS" if valid >= 50 else "WARN",
+            "enough symbols for a 50-universe" if valid >= 50 else "need >= 50 valid symbol files",
+        )
+        span = _span_days(disc.get("earliest_timestamp"), disc.get("latest_timestamp"))
+        add(
+            "recommended_range_days_met",
+            "PASS" if span is not None and span >= 60 else "WARN",
+            f"~{span} day(s) of data found" if span is not None else "no dated CSVs yet"
+            " (recommend >= 60 days)",
+        )
+        w = self.worker_status()
+        add(
+            "worker_status", "PASS" if w["active_worker_detected"] else "WARN",
+            "background worker active" if w["active_worker_detected"]
+            else "no active worker detected - start scripts/run_research_ops.py",
+        )
+        reaper = self.reaper.status()
+        add(
+            "reaper_status", "PASS" if reaper["last_reaper_run_at"] else "WARN",
+            f"last reap {reaper['last_reaper_run_at']}" if reaper["last_reaper_run_at"]
+            else "reaper has not run yet",
+        )
+        stale = _coerce_int(reaper["stale_jobs_count"])
+        add(
+            "stale_jobs_count", "PASS" if stale == 0 else "WARN",
+            f"{stale} stale job(s)" if stale else "no stale jobs",
+        )
+        from crypto_trading_bot.research.validation import _is_writable
+
+        writable = _is_writable(self.artifacts_dir)
+        add(
+            "artifact_directory_writable", "PASS" if writable else "FAIL",
+            f"{self.artifacts_dir} writable" if writable else f"{self.artifacts_dir} not writable",
+        )
+        add("research_only_mode", "PASS", "research-only - no demo/mainnet, no live calls")
+        add("ml_locked", "PASS", "ML training locked until Gate A + ml_ready")
+        add("demo_locked", "PASS", "demo trading locked")
+        add("mainnet_locked", "PASS", "mainnet trading locked")
+        worst = "FAIL" if any(i["status"] == "FAIL" for i in items) else (
+            "WARN" if any(i["status"] == "WARN" for i in items) else "PASS"
+        )
+        return {"overall": worst, "items": items}
+
+    # ----------------------------------------------- next-action guidance (P2F)
+    def next_action(self, run_id: str | None = None) -> dict[str, object]:
+        """The single recommended next action for the operator (or 'create a workflow')."""
+        run = self.get(run_id) if run_id else None
+        active = self.executor.active_job(run_id) if run_id else None
+        gate_a_passed = bool(run.gate_results.get("gate_a_passed")) if run else False
+        ml_ready = bool(run.gate_results.get("ml_ready")) if run else False
+        return dict(
+            ops.recommended_next_action(
+                run, gate_a_passed=gate_a_passed, ml_ready=ml_ready,
+                active_job_step=active.step_id if active else None,
+            )
+        )
 
     # ------------------------------------------- dry-run candidate gen (P2E)
     def dry_run_candidate_generation(self, run_id: str) -> dict[str, object]:
