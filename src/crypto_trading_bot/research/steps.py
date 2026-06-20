@@ -15,7 +15,7 @@ from __future__ import annotations
 import csv
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -68,6 +68,31 @@ class StepContext:
     artifacts_dir: Path
     synthetic_bars: int = 7500
     synthetic_symbols: int = 5
+
+
+class StepCancelledError(Exception):
+    """Raised inside a step when the job's cancel flag is set at a safe checkpoint."""
+
+
+@dataclass
+class Progress:
+    """Monotonic progress reporter + cooperative cancel check, passed into each step.
+
+    Calling ``progress(pct, message)`` clamps ``pct`` to be non-decreasing, reports it, then raises
+    :class:`StepCancelledError` if a cancel has been requested - so a step cancels between
+    work simply by reporting progress.
+    """
+
+    on_update: Callable[[int, str], None] = lambda pct, msg: None
+    on_cancel: Callable[[], bool] = lambda: False
+    _last: int = 0
+
+    def __call__(self, pct: int, message: str) -> None:
+        pct = max(self._last, min(100, pct))
+        self._last = pct
+        self.on_update(pct, message)
+        if self.on_cancel():
+            raise StepCancelledError
 
 
 class _AlwaysLong(Strategy):
@@ -139,15 +164,18 @@ def _read_report(ctx: StepContext, run: WorkflowRun) -> dict[str, object]:
 
 
 # ------------------------------------------------------------------- steps
-def step_data_validation(run: WorkflowRun, ctx: StepContext) -> StepResult:
+def step_data_validation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(10, "loading CSV files")
     if run.input_data_path:
-        symbols = [s for s in (run.selected_symbols or load_fallback_universe())]
+        symbols = list(run.selected_symbols or load_fallback_universe())
         results = load_directory(
             Path(run.input_data_path), symbols, start=None, end=None
         )
+        prog(50, "validating symbols")
         report = aggregate_quality({s: r.quality for s, r in results.items()})
         passed = bool(report["eligible_symbols"])
     else:
+        prog(50, "validating symbols")
         universe = _synthetic_universe(ctx)
         report = {
             "source": "synthetic", "total_symbols_found": len(universe),
@@ -155,7 +183,9 @@ def step_data_validation(run: WorkflowRun, ctx: StepContext) -> StepResult:
             "symbols_with_gaps": [], "symbols_with_invalid_rows": [],
         }
         passed = True
+    prog(90, "writing historical_quality_report")
     name = _write_json(ctx, run, "historical_quality_report.json", report)
+    prog(100, "done")
     return StepResult(
         passed=passed,
         summary={
@@ -170,18 +200,22 @@ def step_data_validation(run: WorkflowRun, ctx: StepContext) -> StepResult:
     )
 
 
-def step_universe_selection(run: WorkflowRun, ctx: StepContext) -> StepResult:
+def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(30, "loading quality report")
     if run.input_data_path:
         symbols = load_fallback_universe()
         results = load_directory(Path(run.input_data_path), symbols)
+        prog(70, "selecting 50 symbols")
         selection = build_universe(
             {s: r.quality for s, r in results.items()}, size=run.universe_size
         )
         selected = selection.selected
     else:
+        prog(70, "selecting 50 symbols")
         selected = list(_synthetic_universe(ctx))[: run.universe_size]
     payload = {"selected": selected, "selected_universe_size": len(selected)}
     name = _write_json(ctx, run, "universe_50.json", payload)
+    prog(100, "done")
     return StepResult(
         passed=bool(selected),
         summary={"selected_universe_size": len(selected)},
@@ -191,11 +225,15 @@ def step_universe_selection(run: WorkflowRun, ctx: StepContext) -> StepResult:
     )
 
 
-def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext) -> StepResult:
+def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(20, "loading candles")
     candles = _load_candles(run, ctx)
+    prog(50, "resampling symbols")
     frames = build_timeframes(candles)
+    prog(80, "computing timeframe quality")
     quality = timeframe_data_quality(frames)
     name = _write_json(ctx, run, "timeframe_quality_report.json", quality)
+    prog(100, "done")
     return StepResult(
         passed=bool(frames),
         summary={
@@ -206,7 +244,8 @@ def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext) -> StepResult
     )
 
 
-def step_candidate_generation(run: WorkflowRun, ctx: StepContext) -> StepResult:
+def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(10, "loading universe and candles")
     candles = _load_candles(run, ctx)
     symbols = list(candles)
     sink = ListCandidateSink()
@@ -215,13 +254,19 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext) -> StepResult:
         trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
     )
-    runner.run_multi_timeframe(candles)
+    # Map the runner's 0..1 progress onto 20-90% (prog() raises StepCancelledError on cancel).
+    runner.run_multi_timeframe(
+        candles,
+        progress_cb=lambda frac: prog(20 + int(frac * 70), "processing symbols/time windows"),
+    )
 
+    prog(95, "writing candidate_events.csv")
     run_dir = ctx.artifacts_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     _export_csv(sink, run_dir / "candidate_events.csv")
     report = _build_report(run, sink, candles)
     _write_json(ctx, run, _REPORT_FILE, report)
+    prog(100, "done")
     return StepResult(
         passed=bool(sink.recorded),
         summary={
@@ -232,9 +277,11 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext) -> StepResult:
     )
 
 
-def step_dataset_evidence_gate(run: WorkflowRun, ctx: StepContext) -> StepResult:
+def step_dataset_evidence_gate(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(50, "reading candidate dataset report")
     report = _read_report(ctx, run)
     labels = report["outcome_label_validation"]
+    prog(90, "writing gate result")
     passed = bool(report["total_candidates"]) and bool(labels["label_leakage_check_passed"])  # type: ignore[index]
     gate = {
         "total_candidates": report["total_candidates"],
@@ -244,13 +291,15 @@ def step_dataset_evidence_gate(run: WorkflowRun, ctx: StepContext) -> StepResult
         "date_range_days": report["date_range_days"],
         "label_leakage_check_passed": labels["label_leakage_check_passed"],  # type: ignore[index]
     }
+    prog(100, "done")
     return StepResult(
         passed=passed, summary=gate, artifacts={"candidate_dataset_report": _REPORT_FILE},
         gate_results=gate,
     )
 
 
-def step_threshold_diagnostics(run: WorkflowRun, ctx: StepContext) -> StepResult:
+def step_threshold_diagnostics(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(50, "reading candidate dataset report")
     report = _read_report(ctx, run)
     diagnostics = {
         "score_distribution": report["score_distribution"],
@@ -259,17 +308,22 @@ def step_threshold_diagnostics(run: WorkflowRun, ctx: StepContext) -> StepResult
         "score_bucket_outcome_metrics": report["score_bucket_outcome_metrics"],
         "note": "diagnostic only - thresholds are NOT tuned on this",
     }
+    prog(90, "writing threshold_diagnostics")
     name = _write_json(ctx, run, "threshold_diagnostics.json", diagnostics)
+    prog(100, "done")
     return StepResult(
         passed=True, summary={"buckets": len(report["score_distribution"])},  # type: ignore[arg-type]
         artifacts={"threshold_diagnostics": name},
     )
 
 
-def step_ml_readiness_gate(run: WorkflowRun, ctx: StepContext) -> StepResult:
+def step_ml_readiness_gate(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(50, "reading candidate dataset report")
     report = _read_report(ctx, run)
     readiness = report["ml_readiness"]
+    prog(90, "writing ml_readiness_report")
     name = _write_json(ctx, run, "ml_readiness_report.json", readiness)
+    prog(100, "done")
     return StepResult(
         passed=True,  # the gate step itself ran; ml_ready (below) governs ML_TRAINING's lock
         summary={"ml_ready": readiness["ml_ready"], "ml_blockers": readiness["ml_blockers"]},  # type: ignore[index]
@@ -292,13 +346,18 @@ EXECUTORS = {
 }
 
 
-def execute(step: WorkflowStep, run: WorkflowRun, ctx: StepContext) -> StepResult:
+def execute(
+    step: WorkflowStep, run: WorkflowRun, ctx: StepContext, prog: Progress | None = None
+) -> StepResult:
     """Execute an implemented step; never called for the future disabled (ML/trading) steps."""
     executor = EXECUTORS.get(step)
     if executor is None:
         return StepResult(passed=False, error=f"step_not_implemented: {step.value}")
+    progress = prog or Progress()
     try:
-        return executor(run, ctx)
+        return executor(run, ctx, progress)
+    except StepCancelledError:
+        raise  # cancellation is not a failure - the executor marks the job/step CANCELLED
     except Exception as exc:
         return StepResult(passed=False, error=f"{type(exc).__name__}: {exc}")
 

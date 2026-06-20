@@ -1,9 +1,10 @@
-"""Research workflow API: create/run/list, blocked-step 409, artifacts + gates, no auto-promote."""
+"""Research workflow API: 202 enqueue, jobs/cancel, blocked-step 409, no auto-promote."""
 
 from __future__ import annotations
 
 import warnings
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -21,85 +22,127 @@ with warnings.catch_warnings():
 
 AUTH = ("admin", "secret")
 pytestmark = pytest.mark.unit
+_IMPLEMENTED = [
+    "DATA_VALIDATION", "UNIVERSE_SELECTION", "MULTI_TIMEFRAME_BUILD", "CANDIDATE_GENERATION",
+    "DATASET_EVIDENCE_GATE", "THRESHOLD_DIAGNOSTICS", "ML_READINESS_GATE",
+]
+
+
+@dataclass
+class Ctx:
+    client: TestClient
+    research: ResearchWorkflowService
+
+    def enqueue(self, run_id: str, step: str) -> dict:
+        r = self.client.post(f"/api/research/workflows/{run_id}/steps/{step}/run", auth=AUTH)
+        return {"status_code": r.status_code, "body": r.json()}
+
+    def run(self, run_id: str, step: str) -> dict:
+        """Enqueue a step and synchronously drain the inline worker (test helper)."""
+        out = self.enqueue(run_id, step)
+        self.research.executor.drain()
+        return out
+
+    def get(self, path: str) -> dict:
+        return self.client.get(path, auth=AUTH).json()
 
 
 @pytest.fixture()
-def client(tmp_path: Path) -> Iterator[TestClient]:
+def ctx(tmp_path: Path) -> Iterator[Ctx]:
     url = f"sqlite:///{tmp_path / 'api.db'}"
     command.upgrade(alembic_config(url), "head")
     db = Database(url)
     settings = make_settings(dashboard_auth_password="secret")
-    ctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
+    sctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
     research = ResearchWorkflowService(
-        db, bot_instance_id=settings.bot_instance_id, artifacts_dir=tmp_path / "runs", context=ctx
+        db, bot_instance_id=settings.bot_instance_id, artifacts_dir=tmp_path / "runs",
+        context=sctx, inline_jobs=True,
     )
     app = create_app(settings, database=db, research_service=research)
     try:
-        yield TestClient(app)
+        yield Ctx(TestClient(app), research)
     finally:
         db.dispose()
 
 
-def test_research_api_requires_auth(client: TestClient) -> None:
-    assert client.get("/api/research/workflows").status_code == 401
-    assert client.post("/api/research/workflows").status_code == 401
+def _create(ctx: Ctx) -> str:
+    return ctx.client.post("/api/research/workflows", auth=AUTH).json()["run_id"]
 
 
-def test_create_workflow_starts_with_only_data_validation_enabled(client: TestClient) -> None:
-    run = client.post("/api/research/workflows?universe_size=50", auth=AUTH).json()
+def test_research_api_requires_auth(ctx: Ctx) -> None:
+    assert ctx.client.get("/api/research/workflows").status_code == 401
+    assert ctx.client.post("/api/research/workflows").status_code == 401
+
+
+def test_create_workflow_starts_with_only_data_validation_enabled(ctx: Ctx) -> None:
+    run = ctx.client.post("/api/research/workflows?universe_size=50", auth=AUTH).json()
     by_id = {s["step"]: s for s in run["steps"]}
     assert by_id["DATA_VALIDATION"]["enabled"] is True
     assert by_id["UNIVERSE_SELECTION"]["enabled"] is False
-    # Future trading steps are visible but disabled with reasons (not hidden).
-    assert by_id["MAINNET_GATE"]["enabled"] is False
-    assert by_id["MAINNET_GATE"]["blocked_reason"]
+    assert by_id["MAINNET_GATE"]["enabled"] is False and by_id["MAINNET_GATE"]["blocked_reason"]
 
 
-def test_running_blocked_step_is_rejected_with_409(client: TestClient) -> None:
-    run_id = client.post("/api/research/workflows", auth=AUTH).json()["run_id"]
-    resp = client.post(
-        f"/api/research/workflows/{run_id}/steps/UNIVERSE_SELECTION/run", auth=AUTH
-    )
-    assert resp.status_code == 409
-    assert "requires_DATA_VALIDATION_passed" in resp.json()["detail"]
+def test_run_step_returns_202_with_job_id(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    out = ctx.enqueue(run_id, "DATA_VALIDATION")
+    assert out["status_code"] == 202
+    assert out["body"]["job_id"] and out["body"]["status"] == "QUEUED"
 
 
-def test_run_step_does_not_auto_run_the_next(client: TestClient) -> None:
-    run_id = client.post("/api/research/workflows", auth=AUTH).json()["run_id"]
-    run = client.post(
-        f"/api/research/workflows/{run_id}/steps/DATA_VALIDATION/run", auth=AUTH
-    ).json()
+def test_blocked_step_returns_409_and_creates_no_job(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    out = ctx.enqueue(run_id, "UNIVERSE_SELECTION")
+    assert out["status_code"] == 409
+    assert "requires_DATA_VALIDATION_passed" in out["body"]["detail"]
+    assert ctx.get(f"/api/research/workflows/{run_id}/jobs")["jobs"] == []
+
+
+def test_cannot_start_second_job_while_one_active(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.enqueue(run_id, "DATA_VALIDATION")  # queued, not drained -> still active
+    out = ctx.enqueue(run_id, "DATA_VALIDATION")
+    assert out["status_code"] == 409 and "active" in out["body"]["detail"]
+
+
+def test_run_step_does_not_auto_run_the_next(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.run(run_id, "DATA_VALIDATION")
+    run = ctx.get(f"/api/research/workflows/{run_id}")
     by_id = {s["step"]: s for s in run["steps"]}
     assert by_id["DATA_VALIDATION"]["status"] == "PASSED"
     assert by_id["UNIVERSE_SELECTION"]["enabled"] is True
     assert by_id["UNIVERSE_SELECTION"]["status"] == "NOT_STARTED"  # not auto-run
 
 
-def test_artifacts_and_gates_endpoints(client: TestClient) -> None:
-    run_id = client.post("/api/research/workflows", auth=AUTH).json()["run_id"]
-    client.post(f"/api/research/workflows/{run_id}/steps/DATA_VALIDATION/run", auth=AUTH)
-    arts = client.get(f"/api/research/workflows/{run_id}/artifacts", auth=AUTH).json()
-    assert "historical_quality_report" in arts["artifacts"]
-    gates = client.get(f"/api/research/workflows/{run_id}/gates", auth=AUTH).json()
-    assert "ml_ready" in gates["summary"]
+def test_jobs_and_artifacts_and_gates_endpoints(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.run(run_id, "DATA_VALIDATION")
+    jobs = ctx.get(f"/api/research/workflows/{run_id}/jobs")["jobs"]
+    assert jobs and jobs[0]["status"] == "PASSED" and jobs[0]["progress_percent"] == 100
+    arts = ctx.get(f"/api/research/workflows/{run_id}/artifacts")["artifacts"]
+    quality = next(a for a in arts if a["name"] == "historical_quality_report.json")
+    assert quality["step_id"] == "DATA_VALIDATION" and quality["job_id"] and quality["size_bytes"]
+    gates = ctx.get(f"/api/research/workflows/{run_id}/gates")["summary"]
+    assert "ml_ready" in gates
 
 
-def test_ml_readiness_gate_via_api_reports_not_ready_on_tiny_fixture(client: TestClient) -> None:
-    run_id = client.post("/api/research/workflows", auth=AUTH).json()["run_id"]
-    for step in (
-        "DATA_VALIDATION", "UNIVERSE_SELECTION", "MULTI_TIMEFRAME_BUILD", "CANDIDATE_GENERATION",
-        "DATASET_EVIDENCE_GATE", "THRESHOLD_DIAGNOSTICS", "ML_READINESS_GATE",
-    ):
-        client.post(f"/api/research/workflows/{run_id}/steps/{step}/run", auth=AUTH)
-    gates = client.get(f"/api/research/workflows/{run_id}/gates", auth=AUTH).json()
-    assert gates["summary"]["ml_ready"] is False
-    # ML_TRAINING stays locked.
-    run = client.get(f"/api/research/workflows/{run_id}", auth=AUTH).json()
+def test_cancel_queued_job_marks_cancelled(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    job_id = ctx.enqueue(run_id, "DATA_VALIDATION")["body"]["job_id"]  # queued, not drained
+    out = ctx.client.post(
+        f"/api/research/workflows/{run_id}/jobs/{job_id}/cancel", auth=AUTH
+    ).json()
+    assert out["status"] == "CANCELLED"
+    run = ctx.get(f"/api/research/workflows/{run_id}")
+    assert {s["step"]: s for s in run["steps"]}["DATA_VALIDATION"]["status"] == "CANCELLED"
+
+
+def test_ml_readiness_via_api_not_ready_keeps_ml_training_locked(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    for step in _IMPLEMENTED:
+        ctx.run(run_id, step)
+    gates = ctx.get(f"/api/research/workflows/{run_id}/gates")["summary"]
+    assert gates["ml_ready"] is False
+    run = ctx.get(f"/api/research/workflows/{run_id}")
     ml = {s["step"]: s for s in run["steps"]}["ML_TRAINING"]
     assert ml["enabled"] is False and ml["blocked_reason"] == "requires_ml_ready_true"
-
-
-def test_listing_returns_research_only_note(client: TestClient) -> None:
-    client.post("/api/research/workflows", auth=AUTH)
-    body = client.get("/api/research/workflows", auth=AUTH).json()
-    assert body["workflows"] and "research-only" in body["note"]

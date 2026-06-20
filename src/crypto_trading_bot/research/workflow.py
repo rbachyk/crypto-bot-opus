@@ -47,6 +47,7 @@ class StepStatus(StrEnum):
     failed = "FAILED"
     blocked = "BLOCKED"
     stale = "STALE"
+    cancelled = "CANCELLED"
 
 
 # Exact dependency graph (each step -> its single required predecessor; DATA_VALIDATION has none).
@@ -283,6 +284,18 @@ def blocked_reason(
     if step == WorkflowStep.mainnet_gate and not manual_approval:
         return "requires_manual_approval"
     return None
+
+
+def mark_downstream_stale(run: WorkflowRun, step: WorkflowStep) -> None:
+    """After a (re)run of ``step``, mark every later step that had *passed* as STALE.
+
+    A re-run produces fresh artifacts, so any downstream evidence built on the previous run is out
+    of date and must be re-run. Steps that never passed are untouched (still blocked/not-started).
+    """
+    idx = ORDER.index(step)
+    for later in ORDER[idx + 1 :]:
+        if run.steps[later].status == StepStatus.passed:
+            run.steps[later].status = StepStatus.stale
 
 
 def recompute(run: WorkflowRun, *, manual_approval: bool = False) -> None:

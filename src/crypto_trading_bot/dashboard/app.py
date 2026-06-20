@@ -31,6 +31,7 @@ from crypto_trading_bot.db.models import CarryRun, StrategyExperiment
 from crypto_trading_bot.db.repositories import BotControlStateRepository
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.market_data import Timeframe
+from crypto_trading_bot.research.executor import JobActiveError
 from crypto_trading_bot.research.service import (
     DEFAULT_ARTIFACTS_DIR,
     ResearchWorkflowService,
@@ -638,6 +639,7 @@ def create_app(
 
     @app.post(
         "/api/research/workflows/{run_id}/steps/{step_id}/run",
+        status_code=202,
         dependencies=[Depends(require_auth)],
     )
     def research_run_step(run_id: str, step_id: str) -> dict[str, Any]:
@@ -647,18 +649,64 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"unknown step: {step_id}") from exc
         _research_run_or_404(run_id)  # 404 first if the run is missing
         try:
-            run = research.run_step(run_id, step)
+            # Enqueue for the background worker - returns 202 immediately; the long step runs off
+            # the request. A blocked step, or a run with an active job, is rejected (409).
+            job = research.enqueue_step(run_id, step)
         except StepBlockedError as exc:
-            # A blocked/locked step cannot be run - reject loudly; no hidden auto-promotion.
             raise HTTPException(status_code=409, detail=exc.reason) from exc
-        return run.to_dict()
+        except JobActiveError as exc:
+            raise HTTPException(status_code=409, detail="another job is already active") from exc
+        return {"accepted": True, "job_id": job.job_id, "status": job.status.value}
+
+    @app.get("/api/research/workflows/{run_id}/jobs", dependencies=[Depends(require_auth)])
+    def research_jobs(run_id: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        return {"run_id": run_id, "jobs": [j.to_dict() for j in research.list_jobs(run_id)]}
+
+    @app.get(
+        "/api/research/workflows/{run_id}/jobs/{job_id}", dependencies=[Depends(require_auth)]
+    )
+    def research_job(run_id: str, job_id: str) -> dict[str, Any]:
+        job = research.get_job(job_id)
+        if job is None or job.run_id != run_id:
+            raise HTTPException(status_code=404, detail=f"job not found: {job_id}")
+        return job.to_dict()
+
+    @app.post(
+        "/api/research/workflows/{run_id}/jobs/{job_id}/cancel",
+        dependencies=[Depends(require_auth)],
+    )
+    def research_cancel_job(run_id: str, job_id: str) -> dict[str, Any]:
+        try:
+            return research.cancel_job(run_id, job_id).to_dict()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"job not found: {job_id}") from exc
 
     @app.get("/api/research/workflows/{run_id}/artifacts", dependencies=[Depends(require_auth)])
     def research_artifacts(run_id: str) -> dict[str, Any]:
         run = _research_run_or_404(run_id)
-        return {
-            "run_id": run_id, "artifacts": run.artifacts, "base_dir": str(DEFAULT_ARTIFACTS_DIR),
+        # Build metadata (step_id, job_id, size) without exposing arbitrary file paths.
+        latest_job_for_step = {
+            j.step_id: j.job_id for j in reversed(research.list_jobs(run_id))
         }
+        items: list[dict[str, Any]] = []
+        steps_list: list[dict[str, Any]] = run.to_dict()["steps"]
+        for step in steps_list:
+            for fname in step["artifacts"]:
+                rel = f"{run_id}/{fname}"
+                path = research.artifacts_dir / run_id / fname
+                items.append(
+                    {
+                        "name": fname,
+                        "type": fname.rsplit(".", 1)[-1] if "." in fname else "file",
+                        "relative_path": rel,
+                        "step_id": step["step"],
+                        "job_id": latest_job_for_step.get(step["step"]),
+                        "created_at": step["last_run_at"],
+                        "size_bytes": path.stat().st_size if path.is_file() else None,
+                    }
+                )
+        return {"run_id": run_id, "artifacts": items, "base_dir": str(DEFAULT_ARTIFACTS_DIR)}
 
     @app.get("/api/research/workflows/{run_id}/gates", dependencies=[Depends(require_auth)])
     def research_gates(run_id: str) -> dict[str, Any]:

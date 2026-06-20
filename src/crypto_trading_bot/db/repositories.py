@@ -31,6 +31,7 @@ from crypto_trading_bot.db.models import (
     Order,
     PerformanceSnapshot,
     Position,
+    ResearchWorkflowJob,
     ResearchWorkflowRun,
     RiskDecision,
     StrategyDecision,
@@ -357,6 +358,58 @@ class ResearchWorkflowRunRepository(BaseRepository[ResearchWorkflowRun]):
                 ResearchWorkflowRun.bot_instance_id == bot_instance_id,
                 ResearchWorkflowRun.run_id == run_id,
             )
+        )
+
+
+class ResearchWorkflowJobRepository(BaseRepository[ResearchWorkflowJob]):
+    """Durable background jobs for research workflow steps (P2C)."""
+
+    model = ResearchWorkflowJob
+
+    _ACTIVE = ("QUEUED", "RUNNING", "CANCEL_REQUESTED")
+
+    def by_job_id(self, job_id: str, *, bot_instance_id: str) -> ResearchWorkflowJob | None:
+        return self.session.scalar(
+            select(ResearchWorkflowJob).where(
+                ResearchWorkflowJob.bot_instance_id == bot_instance_id,
+                ResearchWorkflowJob.job_id == job_id,
+            )
+        )
+
+    def for_run(self, *, bot_instance_id: str, run_id: str) -> list[ResearchWorkflowJob]:
+        return list(
+            self.session.scalars(
+                select(ResearchWorkflowJob)
+                .where(
+                    ResearchWorkflowJob.bot_instance_id == bot_instance_id,
+                    ResearchWorkflowJob.run_id == run_id,
+                )
+                .order_by(ResearchWorkflowJob.created_at.desc())
+            ).all()
+        )
+
+    def active_for_run(
+        self, *, bot_instance_id: str, run_id: str
+    ) -> ResearchWorkflowJob | None:
+        return self.session.scalar(
+            select(ResearchWorkflowJob).where(
+                ResearchWorkflowJob.bot_instance_id == bot_instance_id,
+                ResearchWorkflowJob.run_id == run_id,
+                ResearchWorkflowJob.status.in_(self._ACTIVE),
+            )
+        )
+
+    def queued(self, *, bot_instance_id: str) -> list[ResearchWorkflowJob]:
+        """Queued jobs oldest-first (for a standalone worker that polls the DB)."""
+        return list(
+            self.session.scalars(
+                select(ResearchWorkflowJob)
+                .where(
+                    ResearchWorkflowJob.bot_instance_id == bot_instance_id,
+                    ResearchWorkflowJob.status == "QUEUED",
+                )
+                .order_by(ResearchWorkflowJob.created_at.asc())
+            ).all()
         )
 
 

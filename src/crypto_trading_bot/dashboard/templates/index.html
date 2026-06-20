@@ -475,15 +475,24 @@ async function loadPage(page){
   try{ await LOADERS[page]?.(); }catch(e){ console.error(page,e); }
 }
 
-// --- Research Workflow (P2B) -------------------------------------------------
-let WF_RUN=null;
+// --- Research Workflow (P2B/P2C) --------------------------------------------
+let WF_RUN=null; let WF_POLL=null;
 async function loadWorkflow(){
   try{
     const j=await get('/api/research/workflows');
     if(!WF_RUN && j.workflows.length) WF_RUN=j.workflows[0].run_id;
-    if(WF_RUN){ wfRender(await get('/api/research/workflows/'+WF_RUN)); }
+    if(WF_RUN){ await wfRefresh(); }
     else { $('wf-steps').querySelector('tbody').innerHTML='<tr><td colspan="7" class="muted">No workflow yet — click “New workflow”.</td></tr>'; $('wf-gates').textContent=''; }
   }catch(e){ console.error(e); }
+}
+async function wfRefresh(){
+  const run=await get('/api/research/workflows/'+WF_RUN);
+  const jobs=(await get('/api/research/workflows/'+WF_RUN+'/jobs')).jobs||[];
+  const active=jobs.find(j=>['QUEUED','RUNNING','CANCEL_REQUESTED'].includes(j.status));
+  wfRender(run, active);
+  // Poll while a job is active so progress/heartbeat update live; stop when idle.
+  if(active && !WF_POLL){ WF_POLL=setInterval(()=>{ if(CURRENT==='workflow') wfRefresh(); else {clearInterval(WF_POLL);WF_POLL=null;} },1500); }
+  if(!active && WF_POLL){ clearInterval(WF_POLL); WF_POLL=null; }
 }
 async function wfCreate(){
   const u=encodeURIComponent($('wf-universe').value||'50');
@@ -491,16 +500,28 @@ async function wfCreate(){
   let url='/api/research/workflows?universe_size='+u;
   if(inp) url+='&input_data_path='+encodeURIComponent(inp);
   const r=await fetch(url,{method:'POST'}); const j=await r.json();
-  if(r.ok){ WF_RUN=j.run_id; $('wf-status').textContent='created '+j.run_id.slice(0,8); wfRender(j); }
+  if(r.ok){ WF_RUN=j.run_id; $('wf-status').textContent='created '+j.run_id.slice(0,8); wfRefresh(); }
 }
 async function wfRunStep(stepId){
-  $('wf-status').textContent='running '+stepId+'…';
+  $('wf-status').textContent='enqueuing '+stepId+'…';
   const r=await fetch('/api/research/workflows/'+WF_RUN+'/steps/'+stepId+'/run',{method:'POST'});
   const j=await r.json();
-  if(r.ok){ $('wf-status').textContent=stepId+' done'; wfRender(j); }
-  else { $('wf-status').innerHTML='<span class="neg">'+stepId+' blocked: '+(j.detail||r.status)+'</span>'; }
+  if(r.status===202){ $('wf-status').textContent=stepId+' queued ('+j.job_id.slice(0,8)+')'; wfRefresh(); }
+  else { $('wf-status').innerHTML='<span class="neg">'+stepId+': '+(j.detail||r.status)+'</span>'; }
 }
-function wfRender(run){
+async function wfCancel(jobId){
+  await fetch('/api/research/workflows/'+WF_RUN+'/jobs/'+jobId+'/cancel',{method:'POST'});
+  $('wf-status').textContent='cancel requested'; wfRefresh();
+}
+function wfRender(run, active){
+  if(active){
+    const pct=active.progress_percent||0;
+    $('wf-status').innerHTML='<b>'+active.step_id+'</b> '+active.status+' — '
+      +'<span style="display:inline-block;width:140px;height:8px;background:var(--panel2);border-radius:4px;vertical-align:middle"><span style="display:inline-block;width:'+pct+'%;height:8px;background:var(--accent);border-radius:4px"></span></span> '
+      +pct+'% '+(active.progress_message||'')
+      +(['QUEUED','RUNNING'].includes(active.status)?' <button class="danger" onclick="wfCancel(\''+active.job_id+'\')">Cancel</button>':'')
+      +(active.heartbeat_at?' <span class="muted">hb '+tstamp(active.heartbeat_at)+'</span>':'');
+  }
   const g=run.gate_results||{};
   $('wf-gates').innerHTML='Gates: '+[
     ['universe',g.selected_universe_size], ['candidates',g.total_candidates],
@@ -510,14 +531,17 @@ function wfRender(run){
   ].filter(x=>x[1]!==undefined).map(x=>x[0]+'=<b>'+x[1]+'</b>').join(' · ')
    + (g.ml_blockers&&g.ml_blockers.length?' · blockers: '+g.ml_blockers.join(', '):'');
   const tb=$('wf-steps').querySelector('tbody'); tb.innerHTML='';
+  const jobActive=!!active;  // while any job is active, no other Run is allowed
   for(const s of run.steps){
     const tr=document.createElement('tr');
-    const stCls=s.status==='PASSED'?'pos':(s.status==='FAILED'?'neg':(s.status==='STALE'?'neg':'muted'));
+    const stCls=s.status==='PASSED'?'pos':(['FAILED','STALE','CANCELLED'].includes(s.status)?'neg':'muted');
     const artLinks=(s.artifacts||[]).map(a=>'<span class="muted">'+a+'</span>').join(', ');
-    const canRun=s.enabled && s.implemented;
+    const rerun=['PASSED','FAILED','CANCELLED','STALE'].includes(s.status);
+    const canRun=s.enabled && s.implemented && !jobActive;
+    const label=active&&active.step_id===s.step?'Running…':(rerun?'Rerun':s.action_label);
     const btn=canRun
-      ? '<button onclick="wfRunStep(\''+s.step+'\')">'+s.action_label+'</button>'
-      : '<button disabled title="'+(s.blocked_reason||(s.implemented?'':'later phase'))+'">'+(s.implemented?'Locked':'Locked (later)')+'</button>';
+      ? '<button onclick="wfRunStep(\''+s.step+'\')">'+label+'</button>'
+      : '<button disabled title="'+(jobActive?'another job active':(s.blocked_reason||(s.implemented?'':'later phase')))+'">'+(s.implemented?(jobActive?'Wait':'Locked'):'Locked (later)')+'</button>';
     tr.innerHTML='<td>'+s.step+'</td>'
       +'<td class="'+stCls+'">'+s.status+'</td>'
       +'<td class="muted">'+(s.blocked_reason||'')+'</td>'

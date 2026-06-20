@@ -565,6 +565,30 @@ class ResearchWorkflowRun(RecordBase):
     state: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
 
 
+class ResearchWorkflowJob(RecordBase):
+    """A durable background job for one research workflow step (P2C).
+
+    Long steps run off the HTTP request through a background worker; this row carries the job's
+    status, progress, heartbeat, cancel flag, and (on completion) its artifacts/gate results in the
+    ``state`` JSON. Research-only - a job never places an order.
+    """
+
+    __tablename__ = "research_workflow_jobs"
+
+    job_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    step_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="QUEUED", index=True)
+    progress_percent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    worker_id: Mapped[str | None] = mapped_column(String(64))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    error_message: Mapped[str | None] = mapped_column(String(1024))
+    state: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
+
+
 # Composite index examples for common query patterns (instance + symbol).
 Index("ix_orders_instance_symbol", Order.bot_instance_id, Order.symbol)
 Index("ix_closed_trades_instance_symbol", ClosedTrade.bot_instance_id, ClosedTrade.symbol)
