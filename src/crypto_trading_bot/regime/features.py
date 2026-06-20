@@ -1,0 +1,159 @@
+"""Deterministic regime features from closed candles (RegimeRouterV2 inputs, CLAUDE.md §10).
+
+These are statistical descriptors of price behaviour - slope, efficiency, volatility, range
+structure, wickiness - each reduced to a ``[0, 1]`` (or signed) value the router blends into regime
+scores. Everything uses **past/current** candles only; nothing looks ahead. Computation is in
+``float`` (these are not money values); the router converts the final scores to ``Decimal`` at the
+boundary for the candidate components.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from crypto_trading_bot.domain.market_data import Kline
+
+
+def closes(candles: Sequence[Kline]) -> list[float]:
+    return [float(c.close) for c in candles]
+
+
+def ema(values: Sequence[float], period: int) -> float:
+    """Exponential moving average of the last values (returns the final EMA)."""
+    if not values:
+        return 0.0
+    k = 2.0 / (period + 1)
+    e = values[0]
+    for v in values[1:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
+def true_ranges(candles: Sequence[Kline]) -> list[float]:
+    out: list[float] = []
+    prev_close: float | None = None
+    for c in candles:
+        hi, lo, close = float(c.high), float(c.low), float(c.close)
+        if prev_close is None:
+            out.append(hi - lo)
+        else:
+            out.append(max(hi - lo, abs(hi - prev_close), abs(lo - prev_close)))
+        prev_close = close
+    return out
+
+
+def atr(candles: Sequence[Kline], period: int) -> float:
+    tr = true_ranges(candles)
+    if not tr:
+        return 0.0
+    window = tr[-period:]
+    return sum(window) / len(window)
+
+
+def efficiency_ratio(candles: Sequence[Kline], period: int) -> float:
+    """Kaufman efficiency ratio over the last ``period`` bars, in ``[0, 1]`` (1 = pure trend)."""
+    cs = closes(candles)
+    if len(cs) <= period:
+        return 0.0
+    window = cs[-(period + 1):]
+    net = abs(window[-1] - window[0])
+    path = sum(abs(window[i] - window[i - 1]) for i in range(1, len(window)))
+    return 0.0 if path == 0 else max(0.0, min(1.0, net / path))
+
+
+def slope_norm(candles: Sequence[Kline], period: int) -> float:
+    """EMA-based slope over ``period`` bars, normalised by ATR, squashed to roughly ``[-1, 1]``."""
+    cs = closes(candles)
+    if len(cs) <= period:
+        return 0.0
+    e_now = ema(cs[-period:], period)
+    e_prev = ema(cs[-2 * period: -period] or cs[:1], period)
+    a = atr(candles, period)
+    if a <= 0:
+        return 0.0
+    raw = (e_now - e_prev) / (a * period)
+    return max(-1.0, min(1.0, raw))
+
+
+def above_ema_fraction(candles: Sequence[Kline], period: int) -> float:
+    """Fraction of the last ``period`` closes that sit above the trailing EMA, in ``[0, 1]``."""
+    cs = closes(candles)
+    if len(cs) < period:
+        return 0.5
+    window = cs[-period:]
+    e = ema(cs, period)
+    return sum(1 for v in window if v > e) / len(window)
+
+
+def structure_score(candles: Sequence[Kline], period: int) -> float:
+    """Higher-high/higher-low (up) minus lower-low/lower-high (down) tendency, in ``[-1, 1]``."""
+    cs = closes(candles)
+    if len(cs) <= period:
+        return 0.0
+    window = cs[-(period + 1):]
+    ups = sum(1 for i in range(1, len(window)) if window[i] > window[i - 1])
+    downs = (len(window) - 1) - ups
+    total = ups + downs
+    return 0.0 if total == 0 else (ups - downs) / total
+
+
+def wick_body_ratio(candles: Sequence[Kline], period: int) -> float:
+    """Mean (upper+lower wick)/body over the last ``period`` bars (0 = marubozu, large = doji)."""
+    window = candles[-period:]
+    ratios: list[float] = []
+    for c in window:
+        hi, lo, op, close = float(c.high), float(c.low), float(c.open), float(c.close)
+        body = abs(close - op)
+        wick = (hi - lo) - body
+        if hi - lo <= 0:
+            continue
+        ratios.append(wick / body if body > 0 else 5.0)
+    return 0.0 if not ratios else sum(ratios) / len(ratios)
+
+
+def donchian(candles: Sequence[Kline], period: int) -> tuple[float, float]:
+    window = candles[-period:]
+    return max(float(c.high) for c in window), min(float(c.low) for c in window)
+
+
+def range_position(price: float, hi: float, lo: float) -> float:
+    """Where ``price`` sits within ``[lo, hi]``, in ``[0, 1]`` (0.5 = mid)."""
+    if hi <= lo:
+        return 0.5
+    return max(0.0, min(1.0, (price - lo) / (hi - lo)))
+
+
+def close_location_value(candle: Kline) -> float:
+    """Close position within the bar's range, in ``[0, 1]`` (1 = closed at the high)."""
+    hi, lo, close = float(candle.high), float(candle.low), float(candle.close)
+    if hi <= lo:
+        return 0.5
+    return max(0.0, min(1.0, (close - lo) / (hi - lo)))
+
+
+def compression_percentile(candles: Sequence[Kline], period: int, lookback: int) -> float:
+    """Current ``period``-bar range width vs its own ``lookback`` history, in ``[0, 1]``.
+
+    Low = compressed (the current range is narrow relative to history) - the pre-breakout state.
+    """
+    if len(candles) < period + 2:
+        return 0.5
+    widths: list[float] = []
+    for end in range(period, len(candles) + 1):
+        win = candles[end - period: end]
+        widths.append(max(float(c.high) for c in win) - min(float(c.low) for c in win))
+    if len(widths) < 2:
+        return 0.5
+    recent = widths[-1]
+    hist = widths[-(lookback + 1): -1] or widths[:-1]
+    below = sum(1 for w in hist if w < recent)
+    return max(0.0, min(1.0, below / len(hist)))
+
+
+def body_strength(candle: Kline) -> float:
+    """Body as a fraction of the bar's range, in ``[0, 1]`` (1 = full-bodied)."""
+    hi, lo = float(candle.high), float(candle.low)
+    op, close = float(candle.open), float(candle.close)
+    if hi <= lo:
+        return 0.0
+    return max(0.0, min(1.0, abs(close - op) / (hi - lo)))

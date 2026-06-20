@@ -1,0 +1,105 @@
+"""Alpha module contract: regime-gated candidate generators that produce a real setup_quality.
+
+An alpha module looks at one symbol in one regime and decides whether its specific setup is present,
+returning an :class:`AlphaResult` with a deterministic ``setup_quality`` in ``[0, 1]`` (plus
+trigger quality, planned RR, and the trade geometry). It is **regime-gated**: a module returns
+``None`` when the active regime is not one it trades, so the router/runner can try the next module.
+When the regime matches but the data is insufficient or a hard condition fails, it returns a result
+with ``hard_gate_passed=False`` and a ``rejection_reason`` - never a silent pass.
+
+Nothing here places orders or bypasses risk; modules only score and propose. ``setup_quality`` is a
+fixed-weight blend (no PnL fitting), so two identical inputs always yield the same number.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Protocol, runtime_checkable
+
+from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.regime.router_v2 import ProductionRegime
+from crypto_trading_bot.strategies.base import SignalType
+
+_ZERO = Decimal("0")
+_ONE = Decimal("1")
+
+
+def clamp01(value: Decimal) -> Decimal:
+    if value < _ZERO:
+        return _ZERO
+    if value > _ONE:
+        return _ONE
+    return value
+
+
+def rr_quality(rr: Decimal) -> Decimal:
+    """Map a planned reward:risk to ``[0, 1]`` (rr 1 -> 0, rr 4 -> 1). Fixed, not fitted."""
+    return clamp01((rr - _ONE) / Decimal("3"))
+
+
+@dataclass(frozen=True)
+class AlphaContext:
+    """Decision-time inputs for an alpha module (all from candles closed by the decision bar)."""
+
+    symbol: str
+    active_regime: ProductionRegime
+    regime_confidence: Decimal
+    direction: SignalType
+    entry: Decimal
+    stop: Decimal
+    target: Decimal | None
+    candles: Sequence[Kline]  # the symbol's history up to (and including) the decision bar
+    relative_strength_rank_1h: Decimal = Decimal("0.5")
+    relative_strength_rank_4h: Decimal = Decimal("0.5")
+    volume_rank: Decimal = Decimal("0.5")
+
+    @property
+    def planned_rr(self) -> Decimal:
+        risk = abs(self.entry - self.stop)
+        if risk <= 0 or self.target is None:
+            return _ZERO
+        return abs(self.target - self.entry) / risk
+
+
+@dataclass(frozen=True)
+class AlphaResult:
+    """An alpha module's verdict on a candidate setup."""
+
+    strategy_module: str
+    direction: SignalType
+    setup_quality: Decimal
+    trigger_quality: Decimal
+    rr_planned: Decimal
+    entry_planned: Decimal
+    stop_planned: Decimal
+    tp_planned: Decimal | None
+    hard_gate_passed: bool
+    rejection_reason: str | None = None
+
+
+@runtime_checkable
+class AlphaModule(Protocol):
+    """A regime-gated setup detector. ``allowed_regimes`` lists the regimes it may trade."""
+
+    name: str
+    allowed_regimes: frozenset[ProductionRegime]
+
+    def evaluate(self, ctx: AlphaContext) -> AlphaResult | None:
+        """Return a scored result, ``None`` (regime/direction not ours), or a hard-gate failure."""
+        ...
+
+
+def evaluate_setup(modules: Sequence[AlphaModule], ctx: AlphaContext) -> AlphaResult | None:
+    """Run the first module whose ``allowed_regimes`` contains the active regime.
+
+    Returns that module's result (which may itself be a hard-gate failure), or ``None`` if no module
+    trades the active regime at all (so the caller treats setup data as unavailable).
+    """
+    for module in modules:
+        if ctx.active_regime in module.allowed_regimes:
+            result = module.evaluate(ctx)
+            if result is not None:
+                return result
+    return None

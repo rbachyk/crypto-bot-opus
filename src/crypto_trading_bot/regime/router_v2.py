@@ -1,0 +1,414 @@
+"""RegimeRouterV2 - stable, score-based, multi-timeframe regime routing (CLAUDE.md §10).
+
+The old detector returns one hard label with no confidence and can flip every candle. This router
+fixes both problems:
+
+* it scores **five** production regimes (``trend_up``, ``trend_down``, ``range``,
+  ``breakout_expansion``, ``no_trade_chop``) from 15m + 1h features, each in ``[0, 1]``;
+* it only *changes* the active regime through **hysteresis** (a candidate must score ``>= 0.67`` in
+  3 of the last 5 evaluations), a **minimum dwell** (6 bars), and a **transition** buffer (2 bars
+  of no new entries) when moving between materially different regimes;
+* it applies **hard no-trade overrides** (insufficient history, extreme wickiness, chaotic
+  volatility, conflicting timeframes, too many flips, gaps) that force ``no_trade_chop`` at once.
+
+Stateful per symbol and **no-lookahead**: an evaluation at ``t`` uses only candles closed by ``t``.
+``transition`` is an internal *state*, not a regime - during it, entries are blocked but the active
+regime label is preserved. Scores are computed in ``float`` and exposed as ``Decimal`` for the
+candidate components.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+
+from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.regime import features as feat
+
+# ------------------------------------------------------------------ thresholds
+ENTER_THRESHOLD = 0.67
+EXIT_THRESHOLD = 0.45
+CONFIRMATION_WINDOW = 5
+CONFIRMATION_REQUIRED = 3
+MIN_DWELL_BARS = 6
+TRANSITION_BARS = 2
+
+MIN_15M_BARS = 80
+MIN_1H_BARS = 80
+MAX_REGIME_FLIPS_1H = 3
+EXTREME_WICK_BODY_RATIO = 2.5
+EXTREME_VOLATILITY_PERCENTILE = 0.95
+
+_TREND_PERIOD = 20
+_RANGE_PERIOD = 20
+_COMPRESSION_LOOKBACK = 50
+_VOL_LOOKBACK = 60
+
+
+class ProductionRegime(StrEnum):
+    """The five regimes a strategy may be gated to. ``transition`` is a state, not a regime."""
+
+    trend_up = "trend_up"
+    trend_down = "trend_down"
+    range = "range"
+    breakout_expansion = "breakout_expansion"
+    no_trade_chop = "no_trade_chop"
+
+
+_TRADEABLE = frozenset(
+    {
+        ProductionRegime.trend_up,
+        ProductionRegime.trend_down,
+        ProductionRegime.range,
+        ProductionRegime.breakout_expansion,
+    }
+)
+
+
+@dataclass(frozen=True)
+class RegimeScores:
+    """Raw ``[0, 1]`` scores for the five regimes (trend split into up/down internally)."""
+
+    trend_up: float
+    trend_down: float
+    range: float
+    breakout: float
+    chop: float
+
+    def best(self) -> tuple[ProductionRegime, float]:
+        options = (
+            (ProductionRegime.trend_up, self.trend_up),
+            (ProductionRegime.trend_down, self.trend_down),
+            (ProductionRegime.range, self.range),
+            (ProductionRegime.breakout_expansion, self.breakout),
+            (ProductionRegime.no_trade_chop, self.chop),
+        )
+        return max(options, key=lambda kv: (kv[1], kv[0].value))
+
+    def score_of(self, regime: ProductionRegime) -> float:
+        return {
+            ProductionRegime.trend_up: self.trend_up,
+            ProductionRegime.trend_down: self.trend_down,
+            ProductionRegime.range: self.range,
+            ProductionRegime.breakout_expansion: self.breakout,
+            ProductionRegime.no_trade_chop: self.chop,
+        }[regime]
+
+
+@dataclass(frozen=True)
+class RegimeDecision:
+    """The router's output for one symbol at one timestamp."""
+
+    symbol: str
+    timestamp: datetime
+    active_regime: ProductionRegime
+    candidate_regime: ProductionRegime
+    regime_confidence: Decimal
+    trend_score: Decimal
+    trend_up_score: Decimal
+    trend_down_score: Decimal
+    range_score: Decimal
+    breakout_score: Decimal
+    chop_score: Decimal
+    transition_state: bool
+    no_trade_reason: str | None
+    regime_dwell_bars: int
+    regime_flip_count_1h: int
+
+    @property
+    def blocks_entry(self) -> bool:
+        """Entries are blocked in a no-trade regime or during a transition."""
+        return self.transition_state or self.active_regime == ProductionRegime.no_trade_chop
+
+
+@dataclass
+class _SymbolState:
+    active: ProductionRegime = ProductionRegime.no_trade_chop
+    dwell: int = 0
+    confirm: deque[tuple[ProductionRegime, float]] = field(
+        default_factory=lambda: deque(maxlen=CONFIRMATION_WINDOW)
+    )
+    flips: deque[datetime] = field(default_factory=deque)
+    transition_target: ProductionRegime | None = None
+    transition_remaining: int = 0
+
+
+def _d(value: float) -> Decimal:
+    return Decimal(str(round(value, 6)))
+
+
+class RegimeRouterV2:
+    """Per-symbol stateful regime router. Call :meth:`update` once per closed 15m decision bar."""
+
+    def __init__(self) -> None:
+        self._states: dict[str, _SymbolState] = {}
+
+    def state_for(self, symbol: str) -> _SymbolState:
+        return self._states.setdefault(symbol, _SymbolState())
+
+    # --------------------------------------------------------------- scoring
+    def score(
+        self, candles_15m: Sequence[Kline], candles_1h: Sequence[Kline], flip_count_1h: int
+    ) -> RegimeScores:
+        slope15 = feat.slope_norm(candles_15m, _TREND_PERIOD)
+        slope1h = feat.slope_norm(candles_1h, _TREND_PERIOD)
+        er = feat.efficiency_ratio(candles_15m, _TREND_PERIOD)
+        above = feat.above_ema_fraction(candles_15m, _TREND_PERIOD)
+        struct = feat.structure_score(candles_15m, _TREND_PERIOD)
+
+        up = max(0.0, slope15)
+        down = max(0.0, -slope15)
+        up1h = max(0.0, slope1h)
+        down1h = max(0.0, -slope1h)
+        trend_up = 0.30 * up + 0.25 * up1h + 0.20 * er + 0.15 * above + 0.10 * max(0.0, struct)
+        trend_down = (
+            0.30 * down + 0.25 * down1h + 0.20 * er + 0.15 * (1 - above) + 0.10 * max(0.0, -struct)
+        )
+
+        vol_exp = self._vol_expansion(candles_15m)
+        wick = min(1.0, feat.wick_body_ratio(candles_15m, _TREND_PERIOD) / EXTREME_WICK_BODY_RATIO)
+        trend_strength = max(trend_up, trend_down)
+        # A clean range is bounded, low-efficiency, non-trending, non-expanding AND non-wicky.
+        range_score = (
+            0.30 * (1 - er)
+            + 0.25 * (1 - trend_strength)
+            + 0.25 * (1 - vol_exp)
+            + 0.20 * (1 - wick)
+        )
+
+        breakout = self._breakout_score(candles_15m, vol_exp)
+
+        flips_frac = min(1.0, flip_count_1h / max(1, MAX_REGIME_FLIPS_1H))
+        conflict = self._timeframe_conflict(slope15, slope1h)
+        chop = 0.30 * (1 - er) + 0.30 * wick + 0.15 * flips_frac + 0.25 * conflict
+
+        return RegimeScores(
+            trend_up=_clip(trend_up),
+            trend_down=_clip(trend_down),
+            range=_clip(range_score),
+            breakout=_clip(breakout),
+            chop=_clip(chop),
+        )
+
+    @staticmethod
+    def _vol_expansion(candles: Sequence[Kline]) -> float:
+        fast = feat.atr(candles, 5)
+        slow = feat.atr(candles, 20)
+        if slow <= 0:
+            return 0.0
+        return _clip((fast / slow) - 1.0)
+
+    @staticmethod
+    def _breakout_score(candles: Sequence[Kline], vol_exp: float) -> float:
+        if len(candles) < _RANGE_PERIOD + 3:
+            return 0.0
+        prior = candles[:-1]
+        prior_compression = 1 - feat.compression_percentile(
+            prior, _RANGE_PERIOD, _COMPRESSION_LOOKBACK
+        )
+        last = candles[-1]
+        body = feat.body_strength(last)
+        clv = feat.close_location_value(last)
+        directional_close = max(clv, 1 - clv)
+        hi, lo = feat.donchian(candles[-(_RANGE_PERIOD + 1): -1], _RANGE_PERIOD)
+        broke = 1.0 if (float(last.close) > hi or float(last.close) < lo) else 0.0
+        return (
+            0.25 * prior_compression
+            + 0.25 * vol_exp
+            + 0.20 * body
+            + 0.15 * directional_close
+            + 0.15 * broke
+        )
+
+    @staticmethod
+    def _timeframe_conflict(slope15: float, slope1h: float) -> float:
+        if slope15 == 0 or slope1h == 0:
+            return 0.0
+        if (slope15 > 0) == (slope1h > 0):
+            return 0.0
+        return _clip((abs(slope15) + abs(slope1h)) / 2)
+
+    # --------------------------------------------------------------- update
+    def update(
+        self,
+        symbol: str,
+        timestamp: datetime,
+        candles_15m: Sequence[Kline],
+        candles_1h: Sequence[Kline],
+        candles_5m: Sequence[Kline] | None = None,
+    ) -> RegimeDecision:
+        st = self.state_for(symbol)
+        flip_count = self._flip_count_1h(st, timestamp)
+
+        override = self._hard_override(candles_15m, candles_1h, flip_count)
+        scores = self.score(candles_15m, candles_1h, flip_count)
+
+        if override is not None:
+            changed = st.active != ProductionRegime.no_trade_chop
+            st.active = ProductionRegime.no_trade_chop
+            st.transition_target = None
+            st.transition_remaining = 0
+            if changed:
+                self._register_flip(st, timestamp)
+                st.dwell = 0
+            else:
+                st.dwell += 1
+            zero_conf = ("insufficient_history", "gap_or_missing_recent_candles")
+            confidence = 0.0 if override in zero_conf else scores.chop
+            return self._decision(
+                symbol, timestamp, st, scores, False, override, flip_count, confidence
+            )
+
+        candidate_regime, candidate_score = scores.best()
+        st.confirm.append((candidate_regime, candidate_score))
+
+        # In transition: count down, then commit to the pending target regime.
+        if st.transition_remaining > 0:
+            st.transition_remaining -= 1
+            if st.transition_remaining <= 0 and st.transition_target is not None:
+                st.active = st.transition_target
+                st.transition_target = None
+                self._register_flip(st, timestamp)
+                st.dwell = 0
+                committed = scores.score_of(st.active)
+                return self._decision(
+                    symbol, timestamp, st, scores, False, None, flip_count, committed
+                )
+            st.dwell += 1
+            return self._decision(
+                symbol, timestamp, st, scores, True, "regime_transition", flip_count,
+                scores.score_of(st.active),
+            )
+
+        st.dwell += 1
+        confirmed = self._confirmed_regime(st)
+        active_score = scores.score_of(st.active)
+        transition = False
+        reason: str | None = None
+
+        if st.active in _TRADEABLE:
+            if confirmed is not None and confirmed != st.active and st.dwell >= MIN_DWELL_BARS:
+                # Material switch between tradeable regimes goes through a transition buffer.
+                st.transition_target = confirmed
+                st.transition_remaining = TRANSITION_BARS
+                transition = True
+                reason = "regime_transition"
+            elif active_score < EXIT_THRESHOLD:
+                st.active = ProductionRegime.no_trade_chop
+                self._register_flip(st, timestamp)
+                st.dwell = 0
+                reason = "low_regime_score"
+        else:  # currently no_trade_chop: a confirmed tradeable regime enters directly.
+            if confirmed is not None and confirmed in _TRADEABLE:
+                st.active = confirmed
+                self._register_flip(st, timestamp)
+                st.dwell = 0
+
+        confidence = scores.score_of(st.active)
+        if st.active == ProductionRegime.no_trade_chop and reason is None:
+            reason = "low_regime_score"
+        return self._decision(
+            symbol, timestamp, st, scores, transition, reason, flip_count, confidence
+        )
+
+    # --------------------------------------------------------------- helpers
+    def _hard_override(
+        self, candles_15m: Sequence[Kline], candles_1h: Sequence[Kline], flip_count: int
+    ) -> str | None:
+        if len(candles_15m) < MIN_15M_BARS or len(candles_1h) < MIN_1H_BARS:
+            return "insufficient_history"
+        if self._has_recent_gap(candles_15m):
+            return "gap_or_missing_recent_candles"
+        if flip_count > MAX_REGIME_FLIPS_1H:
+            return "too_many_regime_flips"
+        if feat.wick_body_ratio(candles_15m, 10) >= EXTREME_WICK_BODY_RATIO:
+            return "extreme_wickiness"
+        if self._atr_percentile(candles_15m) >= EXTREME_VOLATILITY_PERCENTILE:
+            return "extreme_chaotic_volatility"
+        if self._timeframe_conflict(
+            feat.slope_norm(candles_15m, _TREND_PERIOD), feat.slope_norm(candles_1h, _TREND_PERIOD)
+        ) >= 0.6:
+            return "conflicting_timeframes"
+        return None
+
+    @staticmethod
+    def _has_recent_gap(candles: Sequence[Kline]) -> bool:
+        recent = candles[-12:]
+        if len(recent) < 3:
+            return False
+        spacings = [
+            (recent[i].open_time - recent[i - 1].open_time).total_seconds()
+            for i in range(1, len(recent))
+        ]
+        modal = min(spacings)
+        return any(s > modal * 1.5 for s in spacings) if modal > 0 else False
+
+    @staticmethod
+    def _atr_percentile(candles: Sequence[Kline]) -> float:
+        # Normalise true range by price so a rising market is not mistaken for rising volatility.
+        trs = feat.true_ranges(candles)
+        norm = [tr / float(c.close) for tr, c in zip(trs, candles, strict=False) if c.close > 0]
+        if len(norm) < 10:
+            return 0.0
+        recent = sum(norm[-5:]) / 5
+        hist = norm[-_VOL_LOOKBACK:]
+        below = sum(1 for v in hist if v < recent)
+        return below / len(hist)
+
+    def _confirmed_regime(self, st: _SymbolState) -> ProductionRegime | None:
+        if len(st.confirm) < CONFIRMATION_REQUIRED:
+            return None
+        cand, _ = st.confirm[-1]
+        hits = sum(1 for r, s in st.confirm if r == cand and s >= ENTER_THRESHOLD)
+        return cand if hits >= CONFIRMATION_REQUIRED else None
+
+    def _register_flip(self, st: _SymbolState, timestamp: datetime) -> None:
+        st.flips.append(timestamp)
+        self._trim_flips(st, timestamp)
+
+    @staticmethod
+    def _trim_flips(st: _SymbolState, now: datetime) -> None:
+        cutoff = now - timedelta(hours=1)
+        while st.flips and st.flips[0] < cutoff:
+            st.flips.popleft()
+
+    def _flip_count_1h(self, st: _SymbolState, now: datetime) -> int:
+        self._trim_flips(st, now)
+        return len(st.flips)
+
+    def _decision(
+        self,
+        symbol: str,
+        timestamp: datetime,
+        st: _SymbolState,
+        scores: RegimeScores,
+        transition: bool,
+        reason: str | None,
+        flip_count: int,
+        confidence: float,
+    ) -> RegimeDecision:
+        return RegimeDecision(
+            symbol=symbol,
+            timestamp=timestamp,
+            active_regime=st.active,
+            candidate_regime=scores.best()[0],
+            regime_confidence=_d(_clip(confidence)),
+            trend_score=_d(max(scores.trend_up, scores.trend_down)),
+            trend_up_score=_d(scores.trend_up),
+            trend_down_score=_d(scores.trend_down),
+            range_score=_d(scores.range),
+            breakout_score=_d(scores.breakout),
+            chop_score=_d(scores.chop),
+            transition_state=transition,
+            no_trade_reason=reason,
+            regime_dwell_bars=st.dwell,
+            regime_flip_count_1h=flip_count,
+        )
+
+
+def _clip(value: float) -> float:
+    return max(0.0, min(1.0, value))

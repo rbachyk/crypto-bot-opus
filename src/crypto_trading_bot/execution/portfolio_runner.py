@@ -36,6 +36,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+from crypto_trading_bot.alpha.base import AlphaContext, AlphaModule, evaluate_setup
 from crypto_trading_bot.backtest.models import BacktestTrade, ExitReason
 from crypto_trading_bot.backtest.timestamp_replay import TimestampReplay
 from crypto_trading_bot.db.base import new_id
@@ -57,10 +58,15 @@ from crypto_trading_bot.portfolio.risk_manager import (
     PortfolioRiskManager,
     PortfolioState,
 )
+from crypto_trading_bot.regime.router_v2 import ProductionRegime, RegimeDecision, RegimeRouterV2
 from crypto_trading_bot.risk.models import AccountState, MarketConditions, TradeProposal
 from crypto_trading_bot.safety.ownership import build_client_order_id
-from crypto_trading_bot.signals.candidates import CandidateSignal, rank_and_select
-from crypto_trading_bot.strategies.base import Signal, Strategy
+from crypto_trading_bot.signals.candidates import (
+    CandidateSignal,
+    SelectionStatus,
+    rank_and_select,
+)
+from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
 
 _ZERO = Decimal("0")
 _HALF = Decimal("0.5")
@@ -160,6 +166,8 @@ class PortfolioPaperRunner:
         enforce_score_thresholds: bool = False,
         candidate_sink: CandidateSink | None = None,
         market_context_symbols: Sequence[str] = DEFAULT_MARKET_SYMBOLS,
+        regime_router: RegimeRouterV2 | None = None,
+        alpha_modules: Sequence[AlphaModule] | None = None,
     ) -> None:
         self.manager = manager
         self.strategies = strategies
@@ -172,6 +180,8 @@ class PortfolioPaperRunner:
         self.enforce_score_thresholds = enforce_score_thresholds
         self.candidate_sink = candidate_sink
         self.market_context_symbols = tuple(market_context_symbols)
+        self.regime_router = regime_router
+        self.alpha_modules = tuple(alpha_modules) if alpha_modules is not None else None
         self.brokers: dict[str, SimulatedBroker] = {
             symbol: SimulatedBroker(max_holding_bars=max_holding_bars) for symbol in strategies
         }
@@ -286,6 +296,14 @@ class PortfolioPaperRunner:
         }
         bias = market_bias(market_windows, timeframe=tf, symbols=self.market_context_symbols)
 
+        # Advance the regime router for EVERY active symbol once per bar (state continuity), even
+        # those holding a position, so dwell/confirmation/flip counters never skip a decision bar.
+        regimes: dict[str, RegimeDecision] = {}
+        if self.regime_router is not None:
+            for symbol in sorted(active_windows):
+                hist = active_windows[symbol]
+                regimes[symbol] = self.regime_router.update(symbol, t, hist, hist)
+
         candidates: list[CandidateSignal] = []
         signal_by_id: dict[str, tuple[str, Signal]] = {}
         for symbol in replay.symbols:
@@ -298,12 +316,21 @@ class PortfolioPaperRunner:
             signal = strat.evaluate(history)
             if not signal.is_entry or signal.stop_loss is None:
                 continue
-            candidate = self._to_candidate(
-                symbol, signal, history[-1], strat, universe.get(symbol), bias
+            candidate, block_reason = self._evaluate_candidate(
+                symbol, signal, history, strat, universe.get(symbol), bias, regimes.get(symbol)
             )
+            result.candidates_generated += 1
+            # Regime no-trade / transition / setup rejections never reach ranking; they are recorded
+            # (for diagnostics) and blocked here with their precise reason (gates beat scoring).
+            if block_reason is not None:
+                candidate.selection_status = SelectionStatus.rejected_hard_gate.value
+                candidate.hard_rejection_reason = block_reason
+                if self.candidate_sink is not None:
+                    self.candidate_sink.record(candidate)
+                result.candidates_hard_rejected += 1
+                continue
             candidates.append(candidate)
             signal_by_id[candidate.candidate_id] = (symbol, signal)
-            result.candidates_generated += 1
 
         if not candidates:
             return
@@ -335,27 +362,41 @@ class PortfolioPaperRunner:
             )
             recent_entry_times.append(t)
 
-    def _to_candidate(
+    def _evaluate_candidate(
         self,
         symbol: str,
         signal: Signal,
-        candle: Kline,
+        history: Sequence[Kline],
         strat: Strategy,
         scores: UniverseScores | None,
         bias: Decimal | None,
-    ) -> CandidateSignal:
-        """Build a decision-time candidate with real cross-sectional component scores.
+        regime: RegimeDecision | None,
+    ) -> tuple[CandidateSignal, str | None]:
+        """Build a decision-time candidate with real regime + setup components, plus a block reason.
 
-        Components come from the universe scores + trade direction; ``regime_confidence`` and
-        ``setup_quality`` stay neutral (filled by the regime router / alpha modules in P1B). A
-        missing universe score (symbol absent from the snapshot) falls back to neutral 0.5.
+        ``regime_confidence`` comes from the regime router; ``setup_quality`` from the matching
+        alpha module. A no-trade / transition regime, or a failed/absent setup, returns a non-null
+        block reason - the candidate is still built (for diagnostics) but must not reach ranking.
+        When no router/alpha modules are configured, both stay neutral (pre-P1B behaviour).
         """
+        candle = history[-1]
         entry = candle.close
         planned_rr = _planned_rr(signal, entry)
         rr_score = _clamp01((planned_rr - _ONE) / _THREE) if planned_rr is not None else _HALF
         us = scores if scores is not None else UniverseScores(symbol=symbol)
+
+        regime_conf = regime.regime_confidence if regime is not None else _HALF
+        block_reason, setup_quality, trigger_quality = self._setup_quality(
+            symbol, signal, history, us, regime, planned_rr
+        )
+
         components = to_components(
-            us, signal.type, rr_score=rr_score, market_bias_value=bias
+            us,
+            signal.type,
+            rr_score=rr_score,
+            market_bias_value=bias,
+            regime_confidence=regime_conf,
+            setup_quality=setup_quality,
         )
         risk_pct = abs(entry - signal.stop_loss) / entry if signal.stop_loss and entry > 0 else None
         snapshot: dict[str, float | None] = dict(signal.features)
@@ -365,9 +406,11 @@ class PortfolioPaperRunner:
             volatility=float(components.volatility),
             market_alignment=float(components.market_alignment),
             rr=float(components.rr),
+            setup_quality=float(setup_quality),
+            trigger_quality=None if trigger_quality is None else float(trigger_quality),
             market_bias=None if bias is None else float(bias),
         )
-        return CandidateSignal(
+        candidate = CandidateSignal(
             candidate_id=new_id(),
             timestamp=candle.open_time,
             symbol=symbol,
@@ -378,8 +421,10 @@ class PortfolioPaperRunner:
             take_profit=signal.take_profit,
             planned_rr=planned_rr,
             risk_distance_pct=risk_pct,
-            active_regime=signal.regime,
-            regime_confidence=None,  # filled by the regime router (P1B)
+            active_regime=regime.active_regime.value if regime is not None else signal.regime,
+            regime_confidence=regime.regime_confidence if regime is not None else None,
+            regime_scores=_regime_scores_dict(regime),
+            is_transitioning=regime.transition_state if regime is not None else False,
             components=components,
             feature_snapshot=snapshot,
             relative_strength_rank_1h=us.rs_rank_pos_1h,
@@ -388,6 +433,42 @@ class PortfolioPaperRunner:
             liquidity_rank=us.liquidity_rank_pos,
             volatility_percentile=us.volatility_score,
         )
+        return candidate, block_reason
+
+    def _setup_quality(
+        self,
+        symbol: str,
+        signal: Signal,
+        history: Sequence[Kline],
+        us: UniverseScores,
+        regime: RegimeDecision | None,
+        planned_rr: Decimal | None,
+    ) -> tuple[str | None, Decimal, Decimal | None]:
+        """Resolve (block_reason, setup_quality, trigger_quality) from regime + alpha modules."""
+        # A no-trade / transition regime blocks entry outright; no setup applies.
+        if regime is not None and regime.blocks_entry:
+            return (regime.no_trade_reason or "regime_transition"), _ZERO, None
+        if self.alpha_modules is None or signal.stop_loss is None:
+            return None, _HALF, None  # pre-P1B: neutral setup_quality, no block
+        ctx = AlphaContext(
+            symbol=symbol,
+            active_regime=regime.active_regime if regime is not None else ProductionRegime.range,
+            regime_confidence=regime.regime_confidence if regime is not None else _HALF,
+            direction=signal.type,
+            entry=history[-1].close,
+            stop=signal.stop_loss,
+            target=signal.take_profit,
+            candles=history,
+            relative_strength_rank_1h=_directional_rank(us.return_rank_1h, signal.type),
+            relative_strength_rank_4h=_directional_rank(us.return_rank_4h, signal.type),
+            volume_rank=us.volume_rank,
+        )
+        result = evaluate_setup(self.alpha_modules, ctx)
+        if result is None:
+            return "insufficient_setup_data", _ZERO, None
+        if not result.hard_gate_passed:
+            return (result.rejection_reason or "setup_rejected"), result.setup_quality, None
+        return None, result.setup_quality, result.trigger_quality
 
     def _try_open(
         self,
@@ -553,6 +634,24 @@ def _clamp01(value: Decimal) -> Decimal:
     if value > _ONE:
         return _ONE
     return value
+
+
+def _directional_rank(rank: Decimal, direction: SignalType) -> Decimal:
+    """Direction-aware relative-strength rank: longs reward leaders, shorts reward laggards."""
+    return rank if direction == SignalType.long else _ONE - rank
+
+
+def _regime_scores_dict(regime: RegimeDecision | None) -> dict[str, str]:
+    """The five regime scores as a string dict for candidate persistence (empty if no router)."""
+    if regime is None:
+        return {}
+    return {
+        "trend_up": str(regime.trend_up_score),
+        "trend_down": str(regime.trend_down_score),
+        "range": str(regime.range_score),
+        "breakout_expansion": str(regime.breakout_score),
+        "no_trade_chop": str(regime.chop_score),
+    }
 
 
 def _infer_timeframe(candles_by_symbol: dict[str, list[Kline]]) -> Timeframe:

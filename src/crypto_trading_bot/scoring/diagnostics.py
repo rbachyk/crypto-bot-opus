@@ -44,6 +44,11 @@ class ScoreReport:
     rejections_by_reason: dict[str, int] = field(default_factory=dict)
     rules_above_gate: int = 0
     final_above_gate: int = 0
+    # P1B: regime + setup distributions.
+    by_regime: dict[str, int] = field(default_factory=dict)
+    selected_by_regime: dict[str, int] = field(default_factory=dict)
+    setup_quality_buckets: dict[str, int] = field(default_factory=dict)
+    regime_confidence_buckets: dict[str, int] = field(default_factory=dict)
 
     @property
     def pct_rules_above_gate(self) -> float:
@@ -59,6 +64,10 @@ class ScoreReport:
             "by_bucket": dict(self.by_bucket),
             "selected_by_bucket": dict(self.selected_by_bucket),
             "rejections_by_reason": dict(self.rejections_by_reason),
+            "by_regime": dict(self.by_regime),
+            "selected_by_regime": dict(self.selected_by_regime),
+            "setup_quality_buckets": dict(self.setup_quality_buckets),
+            "regime_confidence_buckets": dict(self.regime_confidence_buckets),
             "rules_gate": str(RULES_GATE),
             "final_gate": str(FINAL_GATE),
             "rules_above_gate": self.rules_above_gate,
@@ -70,14 +79,20 @@ class ScoreReport:
 
 def score_bucket_report(candidates: Iterable[CandidateSignal]) -> ScoreReport:
     """Build a :class:`ScoreReport` over candidates (bucketed by ``final_score``)."""
-    report = ScoreReport(by_bucket={b[0]: 0 for b in _BUCKETS}, selected_by_bucket={})
+    report = ScoreReport(
+        by_bucket={b[0]: 0 for b in _BUCKETS},
+        selected_by_bucket={},
+        setup_quality_buckets={b[0]: 0 for b in _BUCKETS},
+        regime_confidence_buckets={b[0]: 0 for b in _BUCKETS},
+    )
     for c in candidates:
         report.total += 1
         final = c.final_score if c.final_score is not None else Decimal("0")
         rules = c.rules_score if c.rules_score is not None else Decimal("0")
+        selected = c.selection_status == SelectionStatus.selected.value
         label = _bucket(final)
         report.by_bucket[label] = report.by_bucket.get(label, 0) + 1
-        if c.selection_status == SelectionStatus.selected.value:
+        if selected:
             report.selected_by_bucket[label] = report.selected_by_bucket.get(label, 0) + 1
         if rules >= RULES_GATE:
             report.rules_above_gate += 1
@@ -86,4 +101,14 @@ def score_bucket_report(candidates: Iterable[CandidateSignal]) -> ScoreReport:
         if c.selection_status.startswith("rejected"):
             reason = c.hard_rejection_reason or c.selection_status
             report.rejections_by_reason[reason] = report.rejections_by_reason.get(reason, 0) + 1
+
+        regime = c.active_regime or "unknown"
+        report.by_regime[regime] = report.by_regime.get(regime, 0) + 1
+        if selected:
+            report.selected_by_regime[regime] = report.selected_by_regime.get(regime, 0) + 1
+        sq = _bucket(c.components.setup_quality)
+        report.setup_quality_buckets[sq] = report.setup_quality_buckets.get(sq, 0) + 1
+        if c.regime_confidence is not None:
+            rc = _bucket(c.regime_confidence)
+            report.regime_confidence_buckets[rc] = report.regime_confidence_buckets.get(rc, 0) + 1
     return report
