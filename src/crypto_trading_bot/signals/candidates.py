@@ -83,6 +83,14 @@ class CandidateSignal:
     market_context: dict[str, str] = field(default_factory=dict)
     feature_snapshot: dict[str, float | None] = field(default_factory=dict)
 
+    # Cross-sectional feature positions/percentiles over the active universe (decision-time).
+    # 1-based ranks (1 = best); ``None`` when the feature was unavailable.
+    relative_strength_rank_1h: int | None = None
+    relative_strength_rank_4h: int | None = None
+    volume_rank: int | None = None
+    liquidity_rank: int | None = None
+    volatility_percentile: Decimal | None = None
+
     # Scoring inputs.
     components: ScoreComponents = field(default_factory=ScoreComponents)
     penalties: Penalties = field(default_factory=Penalties)
@@ -95,8 +103,7 @@ class CandidateSignal:
     warmup_complete: bool = True
     is_transitioning: bool = False
 
-    # Ranking aux (lower liquidity_rank = more liquid; used as a tie-break).
-    liquidity_rank: int = 0
+    # ``liquidity_rank`` above (1 = most liquid) is also the liquidity tie-break in ranking.
 
     # Computed score outputs (filled by score_candidate).
     rules_score_components: dict[str, str] = field(default_factory=dict)
@@ -220,8 +227,9 @@ def _sort_key(candidate: CandidateSignal) -> tuple[Decimal, int, Decimal, str, s
     """Canonical tie-break (CLAUDE.md §11): final DESC, liquidity ASC, conf DESC, symbol/id ASC."""
     final = candidate.final_score if candidate.final_score is not None else Decimal("0")
     conf = candidate.regime_confidence if candidate.regime_confidence is not None else Decimal("0")
-    # DESC fields are negated; liquidity_rank and the string fields sort ASC naturally.
-    return (-final, candidate.liquidity_rank, -conf, candidate.symbol, candidate.candidate_id)
+    # Unknown liquidity rank sorts last; DESC fields are negated, strings sort ASC naturally.
+    liq = candidate.liquidity_rank if candidate.liquidity_rank is not None else 1_000_000
+    return (-final, liq, -conf, candidate.symbol, candidate.candidate_id)
 
 
 def rank_and_select(

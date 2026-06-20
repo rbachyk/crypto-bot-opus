@@ -533,6 +533,7 @@ class CandidateEvent(RecordBase):
 
     # Selection bookkeeping.
     selection_status: Mapped[str | None] = mapped_column(String(32), index=True)
+    selected_for_execution: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     hard_rejection_reason: Mapped[str | None] = mapped_column(String(40))
     feature_snapshot: Mapped[dict | None] = mapped_column(JSON_TYPE)
 

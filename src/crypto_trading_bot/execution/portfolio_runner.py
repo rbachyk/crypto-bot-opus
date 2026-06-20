@@ -30,19 +30,28 @@ is unit-tested as such). Turn it on via ``enforce_score_thresholds=True``.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from crypto_trading_bot.backtest.models import BacktestTrade
+from crypto_trading_bot.backtest.models import BacktestTrade, ExitReason
 from crypto_trading_bot.backtest.timestamp_replay import TimestampReplay
 from crypto_trading_bot.db.base import new_id
 from crypto_trading_bot.domain.enums import PositionSide, TradingMode
-from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.domain.market_data import Kline, Timeframe
 from crypto_trading_bot.execution.broker import SimulatedBroker
+from crypto_trading_bot.execution.candidate_recorder import CandidateSink
 from crypto_trading_bot.execution.models import ClosedEconomics, OrderIntent, SimPosition
+from crypto_trading_bot.features.cross_sectional import (
+    DEFAULT_MARKET_SYMBOLS,
+    UniverseScores,
+    compute_universe_scores,
+    market_bias,
+    to_components,
+)
+from crypto_trading_bot.ml.candidate_dataset import CandidateOutcome
 from crypto_trading_bot.portfolio.risk_manager import (
     OpenPositionRisk,
     PortfolioRiskManager,
@@ -50,11 +59,11 @@ from crypto_trading_bot.portfolio.risk_manager import (
 )
 from crypto_trading_bot.risk.models import AccountState, MarketConditions, TradeProposal
 from crypto_trading_bot.safety.ownership import build_client_order_id
-from crypto_trading_bot.scoring.rules_score import ScoreComponents
 from crypto_trading_bot.signals.candidates import CandidateSignal, rank_and_select
 from crypto_trading_bot.strategies.base import Signal, Strategy
 
 _ZERO = Decimal("0")
+_HALF = Decimal("0.5")
 _ONE = Decimal("1")
 _THREE = Decimal("3")
 
@@ -96,6 +105,7 @@ class _PendingEntry:
     symbol: str
     signal: Signal
     decision_time: datetime
+    candidate_id: str
 
 
 @dataclass
@@ -148,6 +158,8 @@ class PortfolioPaperRunner:
         max_new_positions_per_decision_cycle: int = 1,
         max_new_positions_per_15m: int = 2,
         enforce_score_thresholds: bool = False,
+        candidate_sink: CandidateSink | None = None,
+        market_context_symbols: Sequence[str] = DEFAULT_MARKET_SYMBOLS,
     ) -> None:
         self.manager = manager
         self.strategies = strategies
@@ -158,10 +170,16 @@ class PortfolioPaperRunner:
         self.max_per_cycle = max_new_positions_per_decision_cycle
         self.max_per_15m = max_new_positions_per_15m
         self.enforce_score_thresholds = enforce_score_thresholds
+        self.candidate_sink = candidate_sink
+        self.market_context_symbols = tuple(market_context_symbols)
         self.brokers: dict[str, SimulatedBroker] = {
             symbol: SimulatedBroker(max_holding_bars=max_holding_bars) for symbol in strategies
         }
         self._equity = starting_equity
+        # Per open position: candidate_id, running [MFE_R, MAE_R], and (entry_ref, risk/unit, long).
+        self._open_candidate: dict[str, str] = {}
+        self._excursion: dict[str, list[Decimal]] = {}
+        self._entry_geom: dict[str, tuple[Decimal, Decimal, bool]] = {}
 
     def run(
         self,
@@ -184,6 +202,10 @@ class PortfolioPaperRunner:
         pending: dict[str, _PendingEntry] = {}
         # Decision timestamps that produced a pending entry, for the rolling 15-minute cap.
         recent_entry_times: deque[datetime] = deque()
+        self._open_candidate.clear()
+        self._excursion.clear()
+        self._entry_geom.clear()
+        tf = _infer_timeframe(candles_by_symbol)
 
         for idx, t in enumerate(timeline):
             if idx % step_every == 0:
@@ -205,7 +227,7 @@ class PortfolioPaperRunner:
                 del pending[symbol]
                 if self.brokers[symbol].has_position():
                     continue
-                if self._try_open(symbol, entry.signal, candle, result):
+                if self._try_open(symbol, entry.signal, candle, result, entry.candidate_id):
                     touched.add(symbol)
 
             # B) Resolve exits on this candle, then C) move winners to breakeven.
@@ -214,6 +236,7 @@ class PortfolioPaperRunner:
                 candle = replay.candle_at(symbol, t)
                 if candle is None or not broker.has_position():
                     continue
+                self._update_excursion(symbol, candle)  # track MFE/MAE while held (incl. exit bar)
                 resolution = broker.resolve_exit(candle, idx)
                 if resolution is not None:
                     pos = broker.position
@@ -224,6 +247,7 @@ class PortfolioPaperRunner:
                     touched.add(symbol)
                     if pos is not None:
                         result.trades.append(self._to_trade(symbol, pos, closed, candle))
+                    self._emit_outcome(symbol, closed)
                 elif apply_breakeven_stop(
                     broker.position, candle.close, trigger_r=self.be_trigger_r  # type: ignore[arg-type]
                 ):
@@ -231,7 +255,7 @@ class PortfolioPaperRunner:
 
             # D) Collect candidates from flat active symbols, rank, and queue the top one(s).
             self._collect_and_queue(
-                replay, t, touched, pending, recent_entry_times, result
+                replay, t, tf, touched, pending, recent_entry_times, result
             )
 
         result.bars = n
@@ -243,11 +267,25 @@ class PortfolioPaperRunner:
         self,
         replay: TimestampReplay,
         t: datetime,
+        tf: Timeframe,
         touched: set[str],
         pending: dict[str, _PendingEntry],
         recent_entry_times: deque[datetime],
         result: PortfolioRunResult,
     ) -> None:
+        # Cross-sectional scores are computed over the WHOLE active universe (not only the symbols
+        # with a signal), so relative strength / volume / liquidity ranks are true cross-sections.
+        active_windows = {
+            s: replay.history_until(s, t) for s in replay.symbols if replay.is_active(s, t)
+        }
+        universe = compute_universe_scores(active_windows, timeframe=tf)
+        market_windows = {
+            s: replay.history_until(s, t)
+            for s in self.market_context_symbols
+            if replay.candle_at(s, t) is not None
+        }
+        bias = market_bias(market_windows, timeframe=tf, symbols=self.market_context_symbols)
+
         candidates: list[CandidateSignal] = []
         signal_by_id: dict[str, tuple[str, Signal]] = {}
         for symbol in replay.symbols:
@@ -260,7 +298,9 @@ class PortfolioPaperRunner:
             signal = strat.evaluate(history)
             if not signal.is_entry or signal.stop_loss is None:
                 continue
-            candidate = self._to_candidate(symbol, signal, history[-1], strat)
+            candidate = self._to_candidate(
+                symbol, signal, history[-1], strat, universe.get(symbol), bias
+            )
             candidates.append(candidate)
             signal_by_id[candidate.candidate_id] = (symbol, signal)
             result.candidates_generated += 1
@@ -284,27 +324,49 @@ class PortfolioPaperRunner:
         result.candidates_hard_rejected += sum(
             1 for c in selection.rejected if c.hard_rejection_reason is not None
         )
+        # Persist EVERY generated candidate (selected, rejected, skipped) at decision time.
+        if self.candidate_sink is not None:
+            for candidate in (*selection.selected, *selection.rejected, *selection.skipped):
+                self.candidate_sink.record(candidate)
         for candidate in selection.selected:
             symbol, signal = signal_by_id[candidate.candidate_id]
-            pending[symbol] = _PendingEntry(symbol=symbol, signal=signal, decision_time=t)
+            pending[symbol] = _PendingEntry(
+                symbol=symbol, signal=signal, decision_time=t, candidate_id=candidate.candidate_id
+            )
             recent_entry_times.append(t)
 
     def _to_candidate(
-        self, symbol: str, signal: Signal, candle: Kline, strat: Strategy
+        self,
+        symbol: str,
+        signal: Signal,
+        candle: Kline,
+        strat: Strategy,
+        scores: UniverseScores | None,
+        bias: Decimal | None,
     ) -> CandidateSignal:
-        """Build a decision-time candidate.
+        """Build a decision-time candidate with real cross-sectional component scores.
 
-        Component scores are best-effort until the cross-sectional feature pipeline lands; ``rr`` is
-        derived from the planned RR so ranking already carries some signal."""
+        Components come from the universe scores + trade direction; ``regime_confidence`` and
+        ``setup_quality`` stay neutral (filled by the regime router / alpha modules in P1B). A
+        missing universe score (symbol absent from the snapshot) falls back to neutral 0.5.
+        """
         entry = candle.close
         planned_rr = _planned_rr(signal, entry)
-        rr_component = _clamp01((planned_rr - _ONE) / _THREE) if planned_rr is not None else None
-        components = ScoreComponents(
-            rr=rr_component if rr_component is not None else Decimal("0.5"),
+        rr_score = _clamp01((planned_rr - _ONE) / _THREE) if planned_rr is not None else _HALF
+        us = scores if scores is not None else UniverseScores(symbol=symbol)
+        components = to_components(
+            us, signal.type, rr_score=rr_score, market_bias_value=bias
         )
-        risk_pct = None
-        if signal.stop_loss is not None and entry > 0:
-            risk_pct = abs(entry - signal.stop_loss) / entry
+        risk_pct = abs(entry - signal.stop_loss) / entry if signal.stop_loss and entry > 0 else None
+        snapshot: dict[str, float | None] = dict(signal.features)
+        snapshot.update(
+            relative_strength=float(components.relative_strength),
+            liquidity=float(components.liquidity),
+            volatility=float(components.volatility),
+            market_alignment=float(components.market_alignment),
+            rr=float(components.rr),
+            market_bias=None if bias is None else float(bias),
+        )
         return CandidateSignal(
             candidate_id=new_id(),
             timestamp=candle.open_time,
@@ -317,12 +379,23 @@ class PortfolioPaperRunner:
             planned_rr=planned_rr,
             risk_distance_pct=risk_pct,
             active_regime=signal.regime,
+            regime_confidence=None,  # filled by the regime router (P1B)
             components=components,
-            feature_snapshot=dict(signal.features),
+            feature_snapshot=snapshot,
+            relative_strength_rank_1h=us.rs_rank_pos_1h,
+            relative_strength_rank_4h=us.rs_rank_pos_4h,
+            volume_rank=us.volume_rank_pos,
+            liquidity_rank=us.liquidity_rank_pos,
+            volatility_percentile=us.volatility_score,
         )
 
     def _try_open(
-        self, symbol: str, signal: Signal, candle: Kline, result: PortfolioRunResult
+        self,
+        symbol: str,
+        signal: Signal,
+        candle: Kline,
+        result: PortfolioRunResult,
+        candidate_id: str,
     ) -> bool:
         """Submit the (next-bar) entry to portfolio risk and open it if approved. Returns opened."""
         proposal = TradeProposal.from_signal(
@@ -340,15 +413,51 @@ class PortfolioPaperRunner:
         )
         if decision.approved and decision.decision.approved_quantity is not None:
             intent = self._intent(symbol, signal, candle, decision.decision.approved_quantity)
-            self.brokers[symbol].open_position(
-                intent, bar_index=0, when=candle.open_time
-            )
+            pos = self.brokers[symbol].open_position(intent, bar_index=0, when=candle.open_time)
             result.opened += 1
+            # Track this position back to its candidate so the outcome labels its row on close.
+            self._open_candidate[symbol] = candidate_id
+            self._excursion[symbol] = [_ZERO, _ZERO]
+            self._entry_geom[symbol] = (
+                pos.entry_ref, pos.risk_per_unit, pos.side == PositionSide.long
+            )
             return True
         result.rejected += 1
         reason = decision.decision.reason.value if decision.decision.reason else "unknown"
         result.rejections_by_reason[reason] = result.rejections_by_reason.get(reason, 0) + 1
         return False
+
+    def _update_excursion(self, symbol: str, candle: Kline) -> None:
+        geom = self._entry_geom.get(symbol)
+        if geom is None:
+            return
+        entry, rpu, is_long = geom
+        if rpu <= 0:
+            return
+        if is_long:
+            favourable, adverse = (candle.high - entry) / rpu, (candle.low - entry) / rpu
+        else:
+            favourable, adverse = (entry - candle.low) / rpu, (entry - candle.high) / rpu
+        mfe, mae = self._excursion[symbol]
+        self._excursion[symbol] = [max(mfe, favourable), min(mae, adverse)]
+
+    def _emit_outcome(self, symbol: str, closed: ClosedEconomics) -> None:
+        candidate_id = self._open_candidate.pop(symbol, None)
+        mfe, mae = self._excursion.pop(symbol, [_ZERO, _ZERO])
+        self._entry_geom.pop(symbol, None)
+        if candidate_id is None or self.candidate_sink is None:
+            return
+        self.candidate_sink.update_outcome(
+            candidate_id,
+            CandidateOutcome(
+                realized_R=closed.r_multiple,
+                MFE_R=mfe,
+                MAE_R=mae,
+                hit_stop_first=closed.exit_reason == ExitReason.stop_loss,
+                positive_R=closed.r_multiple > 0,
+                time_to_exit_bars=closed.bars_held,
+            ),
+        )
 
     # -------------------------------------------------------------- helpers
     def _portfolio_state(self) -> PortfolioState:
@@ -444,3 +553,11 @@ def _clamp01(value: Decimal) -> Decimal:
     if value > _ONE:
         return _ONE
     return value
+
+
+def _infer_timeframe(candles_by_symbol: dict[str, list[Kline]]) -> Timeframe:
+    """The basket's candle timeframe (used to size the 1h/4h cross-sectional windows)."""
+    for candles in candles_by_symbol.values():
+        if candles:
+            return candles[0].timeframe
+    return Timeframe.m5  # empty basket: harmless default (no features are computed anyway)

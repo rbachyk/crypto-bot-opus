@@ -8,6 +8,7 @@ password, or the mainnet acknowledgement phrase.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import Any, Generic, TypeVar
 
 from sqlalchemy import func, select
@@ -19,6 +20,7 @@ from crypto_trading_bot.db.models import (
     AccountSnapshot,
     AuditEvent,
     BotControlState,
+    CandidateEvent,
     CarryReport,
     CarryRun,
     ClosedTrade,
@@ -338,6 +340,58 @@ class StrategyExperimentRepository(BaseRepository[StrategyExperiment]):
         for row in rows:
             self.session.delete(row)
         return len(rows)
+
+
+class CandidateEventRepository(BaseRepository[CandidateEvent]):
+    """One row per generated candidate signal (executed, rejected, or skipped)."""
+
+    model = CandidateEvent
+
+    def by_candidate_id(
+        self, candidate_id: str, *, bot_instance_id: str
+    ) -> CandidateEvent | None:
+        return self.session.scalar(
+            select(CandidateEvent).where(
+                CandidateEvent.bot_instance_id == bot_instance_id,
+                CandidateEvent.candidate_id == candidate_id,
+            )
+        )
+
+    def for_session(self, *, bot_instance_id: str, session_id: str) -> list[CandidateEvent]:
+        return list(
+            self.session.scalars(
+                select(CandidateEvent).where(
+                    CandidateEvent.bot_instance_id == bot_instance_id,
+                    CandidateEvent.session_id == session_id,
+                )
+            ).all()
+        )
+
+    def set_outcome(
+        self,
+        candidate_id: str,
+        *,
+        bot_instance_id: str,
+        outcome_r: Decimal,
+        mfe_r: Decimal,
+        mae_r: Decimal,
+        hit_stop_first: bool,
+        positive_r: bool,
+        time_to_exit: int,
+    ) -> CandidateEvent | None:
+        """Attach independently-realised outcome labels to a previously-recorded candidate row."""
+        row = self.by_candidate_id(candidate_id, bot_instance_id=bot_instance_id)
+        if row is None:
+            return None
+        return self.update(
+            row,
+            outcome_R=outcome_r,
+            MFE_R=mfe_r,
+            MAE_R=mae_r,
+            hit_stop_first=hit_stop_first,
+            positive_R=positive_r,
+            time_to_exit=time_to_exit,
+        )
 
 
 class TradingSessionRepository(BaseRepository[TradingSession]):
