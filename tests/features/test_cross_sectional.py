@@ -100,6 +100,20 @@ def test_market_alignment_score_is_direction_aware() -> None:
     assert market_alignment_score(None, SignalType.long) == D("0.5")
 
 
+def test_relative_strength_uses_supplied_closed_1h_4h_returns() -> None:
+    # Identical decision-stream windows would tie the ranks; supplying TRUE closed 1h/4h returns
+    # (P1C multi-timeframe) drives the relative-strength ranking instead.
+    flat = {s: _series(s, 100, 0.0) for s in ("AUSDT", "BUSDT")}
+    scores = compute_universe_scores(
+        flat, timeframe=Timeframe.h1,
+        returns_1h={"AUSDT": D("0.05"), "BUSDT": D("-0.02")},
+        returns_4h={"AUSDT": D("0.08"), "BUSDT": D("-0.03")},
+    )
+    assert scores["AUSDT"].return_rank_1h > scores["BUSDT"].return_rank_1h
+    assert scores["AUSDT"].return_rank_4h > scores["BUSDT"].return_rank_4h
+    assert scores["AUSDT"].rs_rank_pos_1h == 1  # leader is rank 1
+
+
 def test_missing_feature_falls_back_to_one_half() -> None:
     # A single-symbol universe with too little history -> every rank is the neutral 0.5.
     scores = compute_universe_scores({"AAAUSDT": _series("AAAUSDT", 100, 0.5, n=2)},

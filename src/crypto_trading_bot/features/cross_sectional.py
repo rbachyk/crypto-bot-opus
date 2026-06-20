@@ -83,6 +83,11 @@ def _return_over(candles: Sequence[Kline], bars: int) -> Decimal | None:
     return (candles[-1].close / past) - _ONE
 
 
+def last_bar_return(candles: Sequence[Kline]) -> Decimal | None:
+    """Return over the last closed candle of a stream (e.g. the latest 1h or 4h bar), or None."""
+    return _return_over(candles, 1)
+
+
 def _quote_volume(candle: Kline) -> Decimal:
     """Quote (USDT) volume for a candle: ``turnover`` if present, else ``volume * close`` proxy."""
     if candle.turnover is not None:
@@ -162,25 +167,36 @@ def _volatility_score(percentile: Decimal) -> Decimal:
 
 
 def compute_universe_scores(
-    active_windows: Mapping[str, Sequence[Kline]], *, timeframe: Timeframe
+    active_windows: Mapping[str, Sequence[Kline]],
+    *,
+    timeframe: Timeframe,
+    returns_1h: Mapping[str, Decimal] | None = None,
+    returns_4h: Mapping[str, Decimal] | None = None,
 ) -> dict[str, UniverseScores]:
-    """Cross-sectional ``[0, 1]`` scores for every symbol in the active-universe snapshot."""
+    """Cross-sectional ``[0, 1]`` scores for every symbol in the active-universe snapshot.
+
+    ``returns_1h`` / ``returns_4h`` let the caller supply relative-strength returns from the
+    **true** closed 1h / 4h streams (P1C multi-timeframe). When omitted, returns fall back to
+    bar-windows over the decision stream (the single-stream behaviour).
+    """
     bars_1h = bars_for_window(timeframe, _WINDOW_1H_MS)
     bars_4h = bars_for_window(timeframe, _WINDOW_4H_MS)
 
-    ret_1h: dict[str, Decimal] = {}
-    ret_4h: dict[str, Decimal] = {}
+    ret_1h: dict[str, Decimal] = dict(returns_1h) if returns_1h is not None else {}
+    ret_4h: dict[str, Decimal] = dict(returns_4h) if returns_4h is not None else {}
     qvol: dict[str, Decimal] = {}
     atr: dict[str, Decimal] = {}
     liq_raw: dict[str, Decimal] = {}
 
     for sym, candles in active_windows.items():
-        r1 = _return_over(candles, bars_1h)
-        if r1 is not None:
-            ret_1h[sym] = r1
-        r4 = _return_over(candles, bars_4h)
-        if r4 is not None:
-            ret_4h[sym] = r4
+        if returns_1h is None:
+            r1 = _return_over(candles, bars_1h)
+            if r1 is not None:
+                ret_1h[sym] = r1
+        if returns_4h is None:
+            r4 = _return_over(candles, bars_4h)
+            if r4 is not None:
+                ret_4h[sym] = r4
         qv = _quote_volume_over(candles, bars_1h)
         if qv is not None:
             qvol[sym] = qv

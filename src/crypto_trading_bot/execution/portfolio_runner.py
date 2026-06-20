@@ -30,7 +30,7 @@ is unit-tested as such). Turn it on via ``enforce_score_thresholds=True``.
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -39,6 +39,7 @@ from typing import Any
 from crypto_trading_bot.alpha.base import AlphaContext, AlphaModule, evaluate_setup
 from crypto_trading_bot.backtest.models import BacktestTrade, ExitReason
 from crypto_trading_bot.backtest.timestamp_replay import TimestampReplay
+from crypto_trading_bot.data.timeframes import SymbolTimeframes, build_timeframes
 from crypto_trading_bot.db.base import new_id
 from crypto_trading_bot.domain.enums import PositionSide, TradingMode
 from crypto_trading_bot.domain.market_data import Kline, Timeframe
@@ -49,6 +50,7 @@ from crypto_trading_bot.features.cross_sectional import (
     DEFAULT_MARKET_SYMBOLS,
     UniverseScores,
     compute_universe_scores,
+    last_bar_return,
     market_bias,
     to_components,
 )
@@ -168,6 +170,7 @@ class PortfolioPaperRunner:
         market_context_symbols: Sequence[str] = DEFAULT_MARKET_SYMBOLS,
         regime_router: RegimeRouterV2 | None = None,
         alpha_modules: Sequence[AlphaModule] | None = None,
+        allow_single_stream_timeframe_proxy: bool = False,
     ) -> None:
         self.manager = manager
         self.strategies = strategies
@@ -182,6 +185,7 @@ class PortfolioPaperRunner:
         self.market_context_symbols = tuple(market_context_symbols)
         self.regime_router = regime_router
         self.alpha_modules = tuple(alpha_modules) if alpha_modules is not None else None
+        self.allow_single_stream_timeframe_proxy = allow_single_stream_timeframe_proxy
         self.brokers: dict[str, SimulatedBroker] = {
             symbol: SimulatedBroker(max_holding_bars=max_holding_bars) for symbol in strategies
         }
@@ -190,8 +194,50 @@ class PortfolioPaperRunner:
         self._open_candidate: dict[str, str] = {}
         self._excursion: dict[str, list[Decimal]] = {}
         self._entry_geom: dict[str, tuple[Decimal, Decimal, bool]] = {}
+        # True multi-timeframe frames per symbol (set by run_multi_timeframe); None = single stream.
+        self._frames: dict[str, SymbolTimeframes] | None = None
+
+    def run_multi_timeframe(
+        self,
+        candles_1m_by_symbol: Mapping[str, Sequence[Kline]],
+        *,
+        progress_cb: ProgressCallback | None = None,
+        stats_cb: StatsCallback | None = None,
+    ) -> PortfolioRunResult:
+        """Run from **1m base candles**, building true 5m/15m/1h/4h streams (CLAUDE.md §6-§7, P1C).
+
+        The decision loop runs on the resampled 5m stream (next-bar fills on 5m); the regime router
+        gets true closed 15m/1h, the alpha modules the 5m setup stream, and cross-sectional ranks
+        the true closed 1h/4h returns. This is the no-proxy path.
+        """
+        self._frames = build_timeframes(candles_1m_by_symbol)
+        decision = {s: list(f.decision_5m) for s, f in self._frames.items()}
+        try:
+            return self._run(decision, progress_cb=progress_cb, stats_cb=stats_cb)
+        finally:
+            self._frames = None
 
     def run(
+        self,
+        candles_by_symbol: dict[str, list[Kline]],
+        *,
+        progress_cb: ProgressCallback | None = None,
+        stats_cb: StatsCallback | None = None,
+    ) -> PortfolioRunResult:
+        # A regime router needs true multi-timeframe input; refuse to silently proxy a single stream
+        # as both 15m and 1h unless the caller explicitly opts in (CLAUDE.md §5, P1C).
+        if (
+            self.regime_router is not None
+            and not self.allow_single_stream_timeframe_proxy
+        ):
+            raise ValueError(
+                "regime_router requires multi-timeframe input: call run_multi_timeframe() with 1m "
+                "candles, or set allow_single_stream_timeframe_proxy=True to use the legacy proxy."
+            )
+        self._frames = None
+        return self._run(candles_by_symbol, progress_cb=progress_cb, stats_cb=stats_cb)
+
+    def _run(
         self,
         candles_by_symbol: dict[str, list[Kline]],
         *,
@@ -215,6 +261,10 @@ class PortfolioPaperRunner:
         self._open_candidate.clear()
         self._excursion.clear()
         self._entry_geom.clear()
+        # Regime is evaluated per closed 15m bar; cache the last decision + its 15m close per symbol
+        # so the router advances once per 15m (preserving its hysteresis/dwell semantics).
+        self._last_regime: dict[str, RegimeDecision] = {}
+        self._last_regime_close: dict[str, datetime] = {}
         tf = _infer_timeframe(candles_by_symbol)
 
         for idx, t in enumerate(timeline):
@@ -288,7 +338,11 @@ class PortfolioPaperRunner:
         active_windows = {
             s: replay.history_until(s, t) for s in replay.symbols if replay.is_active(s, t)
         }
-        universe = compute_universe_scores(active_windows, timeframe=tf)
+        # In multi-timeframe mode, relative-strength ranks use the TRUE closed 1h / 4h returns.
+        returns_1h, returns_4h = self._context_returns(replay, t, active_windows)
+        universe = compute_universe_scores(
+            active_windows, timeframe=tf, returns_1h=returns_1h, returns_4h=returns_4h
+        )
         market_windows = {
             s: replay.history_until(s, t)
             for s in self.market_context_symbols
@@ -296,13 +350,13 @@ class PortfolioPaperRunner:
         }
         bias = market_bias(market_windows, timeframe=tf, symbols=self.market_context_symbols)
 
-        # Advance the regime router for EVERY active symbol once per bar (state continuity), even
-        # those holding a position, so dwell/confirmation/flip counters never skip a decision bar.
+        # Advance the regime router for EVERY active symbol (state continuity), even those holding a
+        # position. In multi-timeframe mode it consumes the true 15m / 1h streams and only re-runs
+        # when a new 15m bar has closed.
         regimes: dict[str, RegimeDecision] = {}
         if self.regime_router is not None:
             for symbol in sorted(active_windows):
-                hist = active_windows[symbol]
-                regimes[symbol] = self.regime_router.update(symbol, t, hist, hist)
+                regimes[symbol] = self._regime_decision(replay, symbol, t, active_windows[symbol])
 
         candidates: list[CandidateSignal] = []
         signal_by_id: dict[str, tuple[str, Signal]] = {}
@@ -316,8 +370,10 @@ class PortfolioPaperRunner:
             signal = strat.evaluate(history)
             if not signal.is_entry or signal.stop_loss is None:
                 continue
+            warmup_ok = self._warmup_ok(replay, symbol, t)
             candidate, block_reason = self._evaluate_candidate(
-                symbol, signal, history, strat, universe.get(symbol), bias, regimes.get(symbol)
+                symbol, signal, history, strat, universe.get(symbol), bias,
+                regimes.get(symbol), warmup_ok,
             )
             result.candidates_generated += 1
             # Regime no-trade / transition / setup rejections never reach ranking; they are recorded
@@ -362,6 +418,68 @@ class PortfolioPaperRunner:
             )
             recent_entry_times.append(t)
 
+    # ------------------------------------------------- multi-timeframe helpers
+    def _cutoff(self, replay: TimestampReplay, symbol: str, t: datetime) -> datetime:
+        """The decision candle's close at ``t`` (higher-timeframe candles must close by then)."""
+        candle = replay.candle_at(symbol, t)
+        return candle.close_time if candle is not None else t
+
+    def _context_returns(
+        self, replay: TimestampReplay, t: datetime, active_windows: Mapping[str, Sequence[Kline]]
+    ) -> tuple[dict[str, Decimal] | None, dict[str, Decimal] | None]:
+        """True closed 1h / 4h relative-strength returns per symbol (multi-timeframe mode only)."""
+        if self._frames is None:
+            return None, None
+        returns_1h: dict[str, Decimal] = {}
+        returns_4h: dict[str, Decimal] = {}
+        for symbol in active_windows:
+            frames = self._frames.get(symbol)
+            if frames is None:
+                continue
+            cut = self._cutoff(replay, symbol, t)
+            r1 = last_bar_return(frames.context_1h_until(cut))
+            if r1 is not None:
+                returns_1h[symbol] = r1
+            r4 = last_bar_return(frames.context_4h_until(cut))
+            if r4 is not None:
+                returns_4h[symbol] = r4
+        return returns_1h, returns_4h
+
+    def _regime_decision(
+        self, replay: TimestampReplay, symbol: str, t: datetime, decision_history: Sequence[Kline]
+    ) -> RegimeDecision:
+        """Get the symbol's regime, re-running the router only when a new 15m bar has closed."""
+        assert self.regime_router is not None
+        if self._frames is None:  # single-stream proxy: 15m == 1h == the decision stream
+            return self.regime_router.update(symbol, t, decision_history, decision_history)
+        frames = self._frames[symbol]
+        cut = self._cutoff(replay, symbol, t)
+        c15 = frames.regime_15m_until(cut)
+        latest_15m_close = c15[-1].close_time if c15 else None
+        last = self._last_regime.get(symbol)
+        if (
+            last is not None
+            and latest_15m_close is not None
+            and self._last_regime_close.get(symbol) == latest_15m_close
+        ):
+            return last  # no new 15m bar since the last evaluation -> reuse it
+        decision = self.regime_router.update(symbol, t, c15, frames.context_1h_until(cut))
+        self._last_regime[symbol] = decision
+        if latest_15m_close is not None:
+            self._last_regime_close[symbol] = latest_15m_close
+        return decision
+
+    def _warmup_ok(self, replay: TimestampReplay, symbol: str, t: datetime) -> bool:
+        """Whether the symbol has enough multi-timeframe warmup for the regime/feature pipeline.
+
+        Only enforced in multi-timeframe mode *with* a regime router (the warmup minimums exist to
+        feed the regime/cross-sectional layer). Without a router, the strategy's own warmup governs.
+        """
+        if self._frames is None or self.regime_router is None:
+            return True
+        frames = self._frames.get(symbol)
+        return frames is not None and frames.has_warmup(self._cutoff(replay, symbol, t))
+
     def _evaluate_candidate(
         self,
         symbol: str,
@@ -371,13 +489,14 @@ class PortfolioPaperRunner:
         scores: UniverseScores | None,
         bias: Decimal | None,
         regime: RegimeDecision | None,
+        warmup_ok: bool,
     ) -> tuple[CandidateSignal, str | None]:
         """Build a decision-time candidate with real regime + setup components, plus a block reason.
 
         ``regime_confidence`` comes from the regime router; ``setup_quality`` from the matching
-        alpha module. A no-trade / transition regime, or a failed/absent setup, returns a non-null
-        block reason - the candidate is still built (for diagnostics) but must not reach ranking.
-        When no router/alpha modules are configured, both stay neutral (pre-P1B behaviour).
+        alpha module. Insufficient multi-timeframe warmup, a no-trade / transition regime, or a
+        failed/absent setup returns a non-null block reason - the candidate is still built (for
+        diagnostics) but must not reach ranking. With no router/alpha modules, both stay neutral.
         """
         candle = history[-1]
         entry = candle.close
@@ -386,9 +505,13 @@ class PortfolioPaperRunner:
         us = scores if scores is not None else UniverseScores(symbol=symbol)
 
         regime_conf = regime.regime_confidence if regime is not None else _HALF
-        block_reason, setup_quality, trigger_quality = self._setup_quality(
-            symbol, signal, history, us, regime, planned_rr
-        )
+        if not warmup_ok:
+            block_reason: str | None = "insufficient_history"
+            setup_quality, trigger_quality = _ZERO, None
+        else:
+            block_reason, setup_quality, trigger_quality = self._setup_quality(
+                symbol, signal, history, us, regime, planned_rr
+            )
 
         components = to_components(
             us,

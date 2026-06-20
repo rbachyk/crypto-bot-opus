@@ -95,6 +95,7 @@ def _run(*, enforce: bool = False, n: int = 150) -> tuple[ListCandidateSink, obj
         trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
         enforce_score_thresholds=enforce,
+        allow_single_stream_timeframe_proxy=True,  # these P1B tests use the single-stream proxy
     )
     universe = {
         "AAALEADUSDT": _leader("AAALEADUSDT", n),

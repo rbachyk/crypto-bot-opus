@@ -8,10 +8,19 @@ outcomes; it only counts scores, buckets, selections, and rejection reasons.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+from crypto_trading_bot.data.timeframes import (
+    MIN_1H_BARS,
+    MIN_4H_BARS,
+    MIN_5M_BARS,
+    MIN_15M_BARS,
+    SymbolTimeframes,
+    missing_bucket_count,
+)
+from crypto_trading_bot.domain.market_data import Timeframe
 from crypto_trading_bot.scoring.hybrid_score import RULES_GATE
 from crypto_trading_bot.signals.candidates import CandidateSignal, SelectionStatus
 
@@ -112,3 +121,38 @@ def score_bucket_report(candidates: Iterable[CandidateSignal]) -> ScoreReport:
             rc = _bucket(c.regime_confidence)
             report.regime_confidence_buckets[rc] = report.regime_confidence_buckets.get(rc, 0) + 1
     return report
+
+
+def timeframe_data_quality(
+    frames_by_symbol: Mapping[str, SymbolTimeframes], *, decision_time: object | None = None
+) -> dict[str, object]:
+    """Multi-timeframe data-quality diagnostic for a set of resampled symbols (CLAUDE.md §7, P1C).
+
+    Reports how many symbols have enough warmup, how many are blocked by insufficient history, and
+    how many higher-timeframe buckets are missing (gaps). ``decision_time`` (if given) is the cutoff
+    used for the warmup check; otherwise each symbol's own last 1m close is used.
+    """
+    sufficient: list[str] = []
+    blocked: list[str] = []
+    missing = {"5m": 0, "15m": 0, "1h": 0, "4h": 0}
+    for symbol, f in frames_by_symbol.items():
+        cutoff = decision_time if decision_time is not None else (
+            f.base_1m[-1].close_time if f.base_1m else None
+        )
+        warm = bool(cutoff is not None and f.has_warmup(cutoff))  # type: ignore[arg-type]
+        (sufficient if warm else blocked).append(symbol)
+        missing["5m"] += missing_bucket_count(f.decision_5m, bucket_ms=Timeframe.m5.milliseconds)
+        missing["15m"] += missing_bucket_count(f.regime_15m, bucket_ms=Timeframe.m15.milliseconds)
+        missing["1h"] += missing_bucket_count(f.context_1h, bucket_ms=Timeframe.h1.milliseconds)
+        missing["4h"] += missing_bucket_count(f.context_4h, bucket_ms=4 * 3_600_000)
+    return {
+        "symbols_with_sufficient_warmup": sorted(sufficient),
+        "symbols_blocked_by_insufficient_history": sorted(blocked),
+        "warmup_minimums": {
+            "5m": MIN_5M_BARS, "15m": MIN_15M_BARS, "1h": MIN_1H_BARS, "4h": MIN_4H_BARS,
+        },
+        "missing_5m_buckets": missing["5m"],
+        "missing_15m_buckets": missing["15m"],
+        "missing_1h_buckets": missing["1h"],
+        "missing_4h_buckets": missing["4h"],
+    }

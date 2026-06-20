@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from crypto_trading_bot.alpha import PRODUCTION_MODULES
+from crypto_trading_bot.data.timeframes import build_timeframes
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
@@ -26,7 +27,7 @@ from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
-from crypto_trading_bot.scoring.diagnostics import score_bucket_report
+from crypto_trading_bot.scoring.diagnostics import score_bucket_report, timeframe_data_quality
 from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
 
 D = Decimal
@@ -45,20 +46,20 @@ class _AlwaysLong(Strategy):
         return Signal(SignalType.long, stop_loss=price * D("0.98"), take_profit=price * D("1.04"))
 
 
-def _series(symbol: str, base: float, drift_pct: float, n: int) -> list[Kline]:
-    # 15m candles with a per-bar percentage drift, so the regime router can form a view.
+def _series_1m(symbol: str, base: float, drift_pct: float, n: int) -> list[Kline]:
+    # 1m base candles with a per-bar percentage drift; the runner resamples to 5m/15m/1h/4h.
     out: list[Kline] = []
     p = base
     for i in range(n):
         nxt = p * (1 + drift_pct)
-        t = _T0 + timedelta(minutes=15 * i)
+        t = _T0 + timedelta(minutes=i)
         out.append(
             Kline(
-                exchange=Exchange.bybit, symbol=symbol, timeframe=Timeframe.m15,
-                open_time=t, close_time=t + timedelta(minutes=15),
-                open=D(str(round(p, 4))), high=D(str(round(max(p, nxt) * 1.0008, 4))),
-                low=D(str(round(min(p, nxt) * 0.9992, 4))), close=D(str(round(nxt, 4))),
-                volume=D(str(5 + i)),
+                exchange=Exchange.bybit, symbol=symbol, timeframe=Timeframe.m1,
+                open_time=t, close_time=t + timedelta(minutes=1),
+                open=D(str(round(p, 4))), high=D(str(round(max(p, nxt) * 1.0003, 4))),
+                low=D(str(round(min(p, nxt) * 0.9997, 4))), close=D(str(round(nxt, 4))),
+                volume=D(str(5 + i % 7)), turnover=D("100"),
             )
         )
         p = nxt
@@ -66,13 +67,14 @@ def _series(symbol: str, base: float, drift_pct: float, n: int) -> list[Kline]:
 
 
 def main() -> int:
-    # A spread of trends so cross-sectional ranks differentiate the universe.
+    # 1m base candles with a spread of trends; the multi-timeframe pipeline resamples them.
+    bars = 2400
     universe = {
-        "AAAUSDT": _series("AAAUSDT", 100, 0.005, 130),   # strong leader
-        "BBBUSDT": _series("BBBUSDT", 100, 0.002, 130),
-        "CCCUSDT": _series("CCCUSDT", 100, 0.0, 130),
-        "DDDUSDT": _series("DDDUSDT", 100, -0.002, 130),
-        "EEEUSDT": _series("EEEUSDT", 100, -0.004, 130),  # laggard
+        "AAAUSDT": _series_1m("AAAUSDT", 100, 0.0006, bars),   # strong leader
+        "BBBUSDT": _series_1m("BBBUSDT", 100, 0.0002, bars),
+        "CCCUSDT": _series_1m("CCCUSDT", 100, 0.0, bars),
+        "DDDUSDT": _series_1m("DDDUSDT", 100, -0.0002, bars),
+        "EEEUSDT": _series_1m("EEEUSDT", 100, -0.0005, bars),  # laggard
     }
     symbols = list(universe)
     reg = build_symbol_registry(symbols=symbols)
@@ -97,12 +99,15 @@ def main() -> int:
         regime_router=RegimeRouterV2(),  # P1B: real regime_confidence + setup_quality
         alpha_modules=PRODUCTION_MODULES,
     )
-    runner.run(universe)
-    report = score_bucket_report(sink.recorded)
-    print(json.dumps(report.to_dict(), indent=2))
+    runner.run_multi_timeframe(universe)  # P1C: true 5m/15m/1h/4h streams (no proxy)
+
+    frames = build_timeframes(universe)
+    report = score_bucket_report(sink.recorded).to_dict()
+    report["timeframe_data_quality"] = timeframe_data_quality(frames)
+    print(json.dumps(report, indent=2))
     print(
-        f"\n{report.total} candidates | rules>=0.62: {report.pct_rules_above_gate:.1f}% | "
-        f"final>=0.66: {report.pct_final_above_gate:.1f}%  (diagnostic only)",
+        f"\n{report['total']} candidates | rules>=0.62: {report['pct_rules_above_gate']}% | "
+        f"final>=0.66: {report['pct_final_above_gate']}%  (diagnostic only)",
         file=sys.stderr,
     )
     return 0
