@@ -16,7 +16,21 @@ from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.research import workflow as wf
 from crypto_trading_bot.research.executor import ResearchJobExecutor
 from crypto_trading_bot.research.jobs import WorkflowJob
+from crypto_trading_bot.research.reaper import (
+    DEFAULT_STALE_AFTER_SECONDS,
+    ReapResult,
+    ResearchReaper,
+)
 from crypto_trading_bot.research.steps import StepContext, StepResult, execute
+from crypto_trading_bot.research.validation import (
+    DEFAULT_HISTORICAL_ROOT,
+    ArtifactPreview,
+    PreflightResult,
+    build_preview,
+    preflight_checks,
+    safe_artifact_path,
+    validate_create,
+)
 from crypto_trading_bot.research.workflow import StepStatus, WorkflowRun, WorkflowStep
 
 DEFAULT_ARTIFACTS_DIR = Path("data/research_runs")
@@ -42,14 +56,21 @@ class ResearchWorkflowService:
         artifacts_dir: Path = DEFAULT_ARTIFACTS_DIR,
         context: StepContext | None = None,
         inline_jobs: bool = False,
+        historical_root: Path = DEFAULT_HISTORICAL_ROOT,
+        stale_after_seconds: int = DEFAULT_STALE_AFTER_SECONDS,
     ) -> None:
         self.database = database
         self.instance = bot_instance_id
         self.artifacts_dir = artifacts_dir
+        self.historical_root = historical_root
         self.context = context or StepContext(artifacts_dir=artifacts_dir)
         self.executor = ResearchJobExecutor(
             database, self, context=self.context, bot_instance_id=bot_instance_id,
             inline=inline_jobs,
+        )
+        self.reaper = ResearchReaper(
+            database, self, bot_instance_id=bot_instance_id,
+            stale_after_seconds=stale_after_seconds,
         )
 
     # ------------------------------------------------------------- persistence
@@ -94,12 +115,32 @@ class ResearchWorkflowService:
         end_date: str | None = None,
         universe_size: int = 50,
     ) -> WorkflowRun:
+        """Create a run after validating inputs (no arbitrary paths; fixed 50-symbol universe)."""
+        validate_create(
+            input_data_path=input_data_path, start_date=start_date, end_date=end_date,
+            universe_size=universe_size, allowed_root=self.historical_root,
+        )
         run = wf.new_run(
             new_id(), utcnow(), input_data_path=input_data_path, start_date=start_date,
             end_date=end_date, universe_size=universe_size,
         )
         self._persist(run, create=True)
         return run
+
+    def preflight(
+        self,
+        *,
+        input_data_path: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        universe_size: int = 50,
+    ) -> PreflightResult:
+        """Readiness checks shown in the dashboard before a run is created/started."""
+        return preflight_checks(
+            input_data_path=input_data_path, start_date=start_date, end_date=end_date,
+            universe_size=universe_size, allowed_root=self.historical_root,
+            artifacts_dir=self.artifacts_dir,
+        )
 
     def run_step(self, run_id: str, step: WorkflowStep) -> WorkflowRun:
         """Run one step **synchronously** (CLI/fallback + tests). Never auto-promotes.
@@ -120,18 +161,26 @@ class ResearchWorkflowService:
         return self.apply_result(run_id, step, result, status)
 
     def apply_result(
-        self, run_id: str, step: WorkflowStep, result: StepResult, status: StepStatus
+        self,
+        run_id: str,
+        step: WorkflowStep,
+        result: StepResult,
+        status: StepStatus,
+        *,
+        job_id: str | None = None,
     ) -> WorkflowRun:
         """Write a step's result into the workflow state and recompute locks (no auto-promotion).
 
         A successful (re)run marks any downstream step that had passed as STALE - its evidence now
-        predates fresh artifacts and must be re-run.
+        predates fresh artifacts and must be re-run - and supersedes the previous artifact records
+        for this step (P2D), recording which job produced the new ones.
         """
         run = self.get(run_id)
         if run is None:
             raise KeyError(run_id)
+        now = utcnow()
         state = run.steps[step]
-        state.last_run_at = utcnow()
+        state.last_run_at = now
         state.summary = result.summary
         state.artifacts = list(result.artifacts.values())
         state.params_hash = run.params_hash()
@@ -139,6 +188,9 @@ class ResearchWorkflowService:
         if status == StepStatus.passed:
             run.artifacts.update(
                 {name: f"{run.run_id}/{fname}" for name, fname in result.artifacts.items()}
+            )
+            wf.record_artifacts(
+                run, step, result.artifacts, job_id=job_id, created_at=now.isoformat()
             )
             run.gate_results.update(result.gate_results)
             if step == WorkflowStep.universe_selection and result.selected_symbols:
@@ -168,6 +220,81 @@ class ResearchWorkflowService:
 
     def active_job(self, run_id: str) -> WorkflowJob | None:
         return self.executor.active_job(run_id)
+
+    # --------------------------------------------------------------- reaper (P2D)
+    def reap_stale_jobs(self, *, stale_after_seconds: int | None = None) -> ReapResult:
+        return self.reaper.reap(stale_after_seconds=stale_after_seconds)
+
+    def reaper_status(self) -> dict[str, object]:
+        return self.reaper.status()
+
+    # ------------------------------------------------------ artifacts/preview (P2D)
+    def artifact_records(self, run_id: str) -> list[dict[str, object]]:
+        """Artifact records (current + superseded) with on-disk size, for the dashboard."""
+        run = self.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        items: list[dict[str, object]] = []
+        for rec in run.artifact_records:
+            d = rec.to_dict()
+            path = self.artifacts_dir / run_id / rec.name
+            d["type"] = rec.name.rsplit(".", 1)[-1] if "." in rec.name else "file"
+            d["size_bytes"] = path.stat().st_size if path.is_file() else None
+            items.append(d)
+        return items
+
+    def artifact_metadata(self, run_id: str, name: str) -> dict[str, object]:
+        """Safe metadata for one artifact (path-validated; never exposes the absolute path)."""
+        run = self.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        path = safe_artifact_path(self.artifacts_dir, run_id, name)
+        if not path.is_file():
+            raise FileNotFoundError(name)
+        rec = next((r for r in run.artifact_records if r.name == name and r.current), None)
+        if rec is None:
+            rec = next((r for r in run.artifact_records if r.name == name), None)
+        return {
+            "name": name,
+            "type": name.rsplit(".", 1)[-1] if "." in name else "file",
+            "relative_path": f"{run_id}/{name}",
+            "size_bytes": path.stat().st_size,
+            "step_id": rec.step_id if rec else None,
+            "created_by_job_id": rec.created_by_job_id if rec else None,
+            "current": rec.current if rec else None,
+            "superseded": rec.superseded if rec else None,
+        }
+
+    def artifact_preview(self, run_id: str, name: str) -> ArtifactPreview:
+        """Bounded, path-safe preview of an artifact (JSON summary / CSV head / text)."""
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        path = safe_artifact_path(self.artifacts_dir, run_id, name)
+        if not path.is_file():
+            raise FileNotFoundError(name)
+        return build_preview(path, name)
+
+    # ----------------------------------------------------- resumable list (P2D)
+    def list_run_summaries(self, *, limit: int = 100) -> list[dict[str, object]]:
+        """Compact list for the resume screen: status, current step, active job, ml_ready."""
+        out: list[dict[str, object]] = []
+        for run in self.list_runs(limit=limit):
+            active = self.executor.active_job(run.run_id)
+            blockers = run.gate_results.get("ml_blockers", [])
+            out.append(
+                {
+                    "run_id": run.run_id,
+                    "status": run.status.value,
+                    "current_step": run.current_step,
+                    "created_at": run.created_at.isoformat(),
+                    "updated_at": run.updated_at.isoformat(),
+                    "ml_ready": bool(run.gate_results.get("ml_ready", False)),
+                    "blockers_count": len(blockers) if isinstance(blockers, list) else 0,
+                    "active_job": active.to_dict() if active else None,
+                    "completed_steps": run.completed_steps,
+                }
+            )
+        return out
 
     def set_params(
         self,

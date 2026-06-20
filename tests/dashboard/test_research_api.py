@@ -54,9 +54,11 @@ def ctx(tmp_path: Path) -> Iterator[Ctx]:
     db = Database(url)
     settings = make_settings(dashboard_auth_password="secret")
     sctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
+    hist = tmp_path / "historical"
+    hist.mkdir()
     research = ResearchWorkflowService(
         db, bot_instance_id=settings.bot_instance_id, artifacts_dir=tmp_path / "runs",
-        context=sctx, inline_jobs=True,
+        context=sctx, inline_jobs=True, historical_root=hist,
     )
     app = create_app(settings, database=db, research_service=research)
     try:
@@ -121,7 +123,9 @@ def test_jobs_and_artifacts_and_gates_endpoints(ctx: Ctx) -> None:
     assert jobs and jobs[0]["status"] == "PASSED" and jobs[0]["progress_percent"] == 100
     arts = ctx.get(f"/api/research/workflows/{run_id}/artifacts")["artifacts"]
     quality = next(a for a in arts if a["name"] == "historical_quality_report.json")
-    assert quality["step_id"] == "DATA_VALIDATION" and quality["job_id"] and quality["size_bytes"]
+    assert quality["step_id"] == "DATA_VALIDATION"
+    assert quality["created_by_job_id"] and quality["size_bytes"]
+    assert quality["current"] is True and quality["superseded"] is False
     gates = ctx.get(f"/api/research/workflows/{run_id}/gates")["summary"]
     assert "ml_ready" in gates
 
@@ -146,3 +150,77 @@ def test_ml_readiness_via_api_not_ready_keeps_ml_training_locked(ctx: Ctx) -> No
     run = ctx.get(f"/api/research/workflows/{run_id}")
     ml = {s["step"]: s for s in run["steps"]}["ML_TRAINING"]
     assert ml["enabled"] is False and ml["blocked_reason"] == "requires_ml_ready_true"
+
+
+# --- P2D: preflight, validation, reaper, preview, resume ---------------------
+
+
+def test_preflight_endpoint_reports_checks(ctx: Ctx) -> None:
+    body = ctx.get("/api/research/preflight?universe_size=50")
+    assert body["passed"] is True
+    names = {c["name"] for c in body["checks"]}
+    assert {"input_path_valid", "universe_size_fixed_50", "no_live_exchange_calls"} <= names
+
+
+def test_preflight_endpoint_flags_bad_universe(ctx: Ctx) -> None:
+    body = ctx.get("/api/research/preflight?universe_size=10")
+    assert body["passed"] is False
+    check = next(c for c in body["checks"] if c["name"] == "universe_size_fixed_50")
+    assert check["passed"] is False
+
+
+def test_create_rejects_universe_not_50(ctx: Ctx) -> None:
+    r = ctx.client.post("/api/research/workflows?universe_size=10", auth=AUTH)
+    assert r.status_code == 400 and "universe_size" in r.json()["detail"]
+
+
+def test_create_rejects_arbitrary_path(ctx: Ctx) -> None:
+    r = ctx.client.post(
+        "/api/research/workflows?input_data_path=/etc", auth=AUTH
+    )
+    assert r.status_code == 400
+
+
+def test_reap_stale_endpoint_returns_count(ctx: Ctx) -> None:
+    body = ctx.client.post("/api/research/jobs/reap-stale", auth=AUTH).json()
+    assert "stale_jobs_count" in body and body["reaped_count"] == 0
+    # The list endpoint surfaces reaper status for the dashboard.
+    reaper = ctx.get("/api/research/workflows")["reaper"]
+    assert "stale_jobs_count" in reaper
+
+
+def test_workflow_list_summary_exposes_active_job(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.enqueue(run_id, "DATA_VALIDATION")  # queued, active
+    summary = next(
+        r for r in ctx.get("/api/research/workflows")["workflows"] if r["run_id"] == run_id
+    )
+    assert summary["active_job"]["status"] == "QUEUED"
+    assert "ml_ready" in summary and "current_step" in summary
+
+
+def test_artifact_preview_endpoint_returns_json(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.run(run_id, "DATA_VALIDATION")
+    body = ctx.get(
+        f"/api/research/workflows/{run_id}/artifacts/historical_quality_report.json/preview"
+    )
+    assert body["type"] == "json" and isinstance(body["content"], dict)
+
+
+def test_artifact_preview_endpoint_rejects_traversal(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.run(run_id, "DATA_VALIDATION")
+    r = ctx.client.get(
+        f"/api/research/workflows/{run_id}/artifacts/..%2Fsecret.json/preview", auth=AUTH
+    )
+    assert r.status_code in (400, 404)
+
+
+def test_artifact_metadata_endpoint(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.run(run_id, "DATA_VALIDATION")
+    body = ctx.get(
+        f"/api/research/workflows/{run_id}/artifacts/historical_quality_report.json/metadata"
+    )
+    assert body["step_id"] == "DATA_VALIDATION" and body["current"] is True

@@ -132,6 +132,35 @@ class StepState:
 
 
 @dataclass
+class ArtifactRecord:
+    """One produced artifact, tracking which job created it and whether it is still current (P2D).
+
+    A successful re-run of a step writes a fresh artifact; the previous record for the same
+    (step, name) is marked ``superseded`` / ``current=False`` so the dashboard can show history
+    without ever losing track of which file is the live one.
+    """
+
+    name: str
+    relative_path: str
+    step_id: str
+    created_by_job_id: str | None = None
+    created_at: str | None = None  # iso-8601
+    current: bool = True
+    superseded: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "relative_path": self.relative_path,
+            "step_id": self.step_id,
+            "created_by_job_id": self.created_by_job_id,
+            "created_at": self.created_at,
+            "current": self.current,
+            "superseded": self.superseded,
+        }
+
+
+@dataclass
 class WorkflowRun:
     """One research workflow run: its params, per-step state, artifacts, and gate results."""
 
@@ -146,7 +175,8 @@ class WorkflowRun:
     universe_size: int = 50
     selected_symbols: list[str] = field(default_factory=list)
     steps: dict[WorkflowStep, StepState] = field(default_factory=dict)
-    artifacts: dict[str, str] = field(default_factory=dict)  # name -> relative path
+    artifacts: dict[str, str] = field(default_factory=dict)  # name -> relative path (current)
+    artifact_records: list[ArtifactRecord] = field(default_factory=list)
     gate_results: dict[str, object] = field(default_factory=dict)
     error_message: str | None = None
 
@@ -185,6 +215,7 @@ class WorkflowRun:
             "failed_steps": self.failed_steps,
             "steps": [self.steps[s].to_dict() for s in ORDER],
             "artifacts": dict(self.artifacts),
+            "artifact_records": [r.to_dict() for r in self.artifact_records],
             "gate_results": dict(self.gate_results),
             "error_message": self.error_message,
         }
@@ -205,6 +236,7 @@ def dump(run: WorkflowRun) -> dict[str, object]:
         "selected_symbols": run.selected_symbols,
         "gate_results": run.gate_results,
         "artifacts": run.artifacts,
+        "artifact_records": [r.to_dict() for r in run.artifact_records],
         "error_message": run.error_message,
         "steps": {
             s.value: {
@@ -234,6 +266,18 @@ def load(data: Mapping[str, Any]) -> WorkflowRun:
         selected_symbols=list(data.get("selected_symbols", [])),
         gate_results=dict(data.get("gate_results", {})),
         artifacts=dict(data.get("artifacts", {})),
+        artifact_records=[
+            ArtifactRecord(
+                name=str(r["name"]),
+                relative_path=str(r["relative_path"]),
+                step_id=str(r["step_id"]),
+                created_by_job_id=r.get("created_by_job_id"),
+                created_at=r.get("created_at"),
+                current=bool(r.get("current", True)),
+                superseded=bool(r.get("superseded", False)),
+            )
+            for r in data.get("artifact_records", [])
+        ],
         error_message=data.get("error_message"),
     )
     raw_steps: dict = dict(data.get("steps", {}))
@@ -284,6 +328,34 @@ def blocked_reason(
     if step == WorkflowStep.mainnet_gate and not manual_approval:
         return "requires_manual_approval"
     return None
+
+
+def record_artifacts(
+    run: WorkflowRun,
+    step: WorkflowStep,
+    artifacts: Mapping[str, str],
+    *,
+    job_id: str | None,
+    created_at: str,
+) -> None:
+    """Append current artifact records for a successful step, superseding prior ones (P2D).
+
+    ``artifacts`` maps logical name -> filename. Any existing *current* record for the same
+    (step, filename) is flipped to ``superseded`` / ``current=False`` before the new record is
+    appended, so the dashboard always sees exactly one current record per artifact.
+    """
+    for fname in artifacts.values():
+        rel = f"{run.run_id}/{fname}"
+        for existing in run.artifact_records:
+            if existing.step_id == step.value and existing.name == fname and existing.current:
+                existing.current = False
+                existing.superseded = True
+        run.artifact_records.append(
+            ArtifactRecord(
+                name=fname, relative_path=rel, step_id=step.value,
+                created_by_job_id=job_id, created_at=created_at, current=True, superseded=False,
+            )
+        )
 
 
 def mark_downstream_stale(run: WorkflowRun, step: WorkflowStep) -> None:

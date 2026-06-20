@@ -191,7 +191,7 @@ class ResearchJobExecutor:
             self._finish_failed(job, step, f"{type(exc).__name__}: {exc}")
 
     def _finish_passed(self, job: WorkflowJob, step: WorkflowStep, result: StepResult) -> None:
-        self.service.apply_result(job.run_id, step, result, StepStatus.passed)
+        self.service.apply_result(job.run_id, step, result, StepStatus.passed, job_id=job.job_id)
         job.status = JobStatus.passed
         job.progress_percent = 100
         job.progress_message = "done"
@@ -238,6 +238,35 @@ class ResearchJobExecutor:
             job.status = JobStatus.cancel_requested
             self._save_job(job)
         return self._load_job(job_id) or job
+
+    def mark_stale(self, job: WorkflowJob) -> WorkflowJob:
+        """Mark a job (and its step) STALE - never PASSED - for the heartbeat reaper (P2D)."""
+        step = WorkflowStep(job.step_id)
+        self.service.apply_result(
+            job.run_id, step, StepResult(passed=False, error="job_heartbeat_stale"),
+            StepStatus.stale,
+        )
+        job.status = JobStatus.stale
+        job.cancel_requested = True
+        job.progress_message = "stale: heartbeat expired"
+        job.error_message = "job_heartbeat_stale"
+        job.finished_at = utcnow()
+        self._save_job(job)
+        self._write_job_result(job)
+        return job
+
+    def running_or_cancel_requested(self) -> list[WorkflowJob]:
+        with self.database.session() as session:
+            rows = ResearchWorkflowJobRepository(session).running_or_cancel_requested(
+                bot_instance_id=self.instance
+            )
+            return [jb.load(dict(r.state)) for r in rows]
+
+    def count_stale(self) -> int:
+        with self.database.session() as session:
+            return ResearchWorkflowJobRepository(session).count_by_status(
+                JobStatus.stale.value, bot_instance_id=self.instance
+            )
 
     def request_cancel_flag(self, job_id: str) -> None:
         """Set just the cancel flag (used by tests to simulate a cancel arriving mid-run)."""

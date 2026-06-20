@@ -38,6 +38,7 @@ from crypto_trading_bot.research.service import (
     StepBlockedError,
 )
 from crypto_trading_bot.research.steps import StepContext
+from crypto_trading_bot.research.validation import WorkflowInputError
 from crypto_trading_bot.research.workflow import WorkflowStep
 from crypto_trading_bot.strategies.factory import (
     STRATEGY_FAMILIES,
@@ -611,9 +612,26 @@ def create_app(
     @app.get("/api/research/workflows", dependencies=[Depends(require_auth)])
     def research_list() -> dict[str, Any]:
         return {
-            "workflows": [r.to_dict() for r in research.list_runs()],
+            "workflows": research.list_run_summaries(),
+            "reaper": research.reaper_status(),
             "note": "research-only - no demo/mainnet trading is started from these steps",
         }
+
+    @app.get("/api/research/preflight", dependencies=[Depends(require_auth)])
+    def research_preflight(
+        input_data_path: str | None = Query(None),
+        start: str | None = Query(None),
+        end: str | None = Query(None),
+        universe_size: int = Query(50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return research.preflight(
+            input_data_path=input_data_path, start_date=start, end_date=end,
+            universe_size=universe_size,
+        ).to_dict()
+
+    @app.post("/api/research/jobs/reap-stale", dependencies=[Depends(require_auth)])
+    def research_reap(stale_after_seconds: int | None = Query(None, ge=1)) -> dict[str, Any]:
+        return research.reap_stale_jobs(stale_after_seconds=stale_after_seconds).to_dict()
 
     @app.post("/api/research/workflows", dependencies=[Depends(require_auth)])
     def research_create(
@@ -622,10 +640,13 @@ def create_app(
         end_date: str | None = Query(None),
         universe_size: int = Query(50, ge=1, le=200),
     ) -> dict[str, Any]:
-        run = research.create_run(
-            input_data_path=input_data_path, start_date=start_date,
-            end_date=end_date, universe_size=universe_size,
-        )
+        try:
+            run = research.create_run(
+                input_data_path=input_data_path, start_date=start_date,
+                end_date=end_date, universe_size=universe_size,
+            )
+        except WorkflowInputError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return run.to_dict()
 
     @app.get("/api/research/workflows/{run_id}", dependencies=[Depends(require_auth)])
@@ -684,29 +705,41 @@ def create_app(
 
     @app.get("/api/research/workflows/{run_id}/artifacts", dependencies=[Depends(require_auth)])
     def research_artifacts(run_id: str) -> dict[str, Any]:
-        run = _research_run_or_404(run_id)
-        # Build metadata (step_id, job_id, size) without exposing arbitrary file paths.
-        latest_job_for_step = {
-            j.step_id: j.job_id for j in reversed(research.list_jobs(run_id))
+        _research_run_or_404(run_id)
+        # Records track current vs superseded across reruns; never exposes an absolute path.
+        return {
+            "run_id": run_id,
+            "artifacts": research.artifact_records(run_id),
+            "base_dir": str(DEFAULT_ARTIFACTS_DIR),
         }
-        items: list[dict[str, Any]] = []
-        steps_list: list[dict[str, Any]] = run.to_dict()["steps"]
-        for step in steps_list:
-            for fname in step["artifacts"]:
-                rel = f"{run_id}/{fname}"
-                path = research.artifacts_dir / run_id / fname
-                items.append(
-                    {
-                        "name": fname,
-                        "type": fname.rsplit(".", 1)[-1] if "." in fname else "file",
-                        "relative_path": rel,
-                        "step_id": step["step"],
-                        "job_id": latest_job_for_step.get(step["step"]),
-                        "created_at": step["last_run_at"],
-                        "size_bytes": path.stat().st_size if path.is_file() else None,
-                    }
-                )
-        return {"run_id": run_id, "artifacts": items, "base_dir": str(DEFAULT_ARTIFACTS_DIR)}
+
+    @app.get(
+        "/api/research/workflows/{run_id}/artifacts/{artifact_name}/metadata",
+        dependencies=[Depends(require_auth)],
+    )
+    def research_artifact_metadata(run_id: str, artifact_name: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        try:
+            return research.artifact_metadata(run_id, artifact_name)
+        except WorkflowInputError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"artifact not found: {artifact_name}") \
+                from exc
+
+    @app.get(
+        "/api/research/workflows/{run_id}/artifacts/{artifact_name}/preview",
+        dependencies=[Depends(require_auth)],
+    )
+    def research_artifact_preview(run_id: str, artifact_name: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        try:
+            return research.artifact_preview(run_id, artifact_name).to_dict()
+        except WorkflowInputError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"artifact not found: {artifact_name}") \
+                from exc
 
     @app.get("/api/research/workflows/{run_id}/gates", dependencies=[Depends(require_auth)])
     def research_gates(run_id: str) -> dict[str, Any]:

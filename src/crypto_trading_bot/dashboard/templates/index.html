@@ -227,18 +227,31 @@
       <div class="panel">
         <h2>Research Workflow <span class="note">(research-only — no demo/mainnet trading is started from these steps)</span></h2>
         <div class="controls">
-          <button class="primary" onclick="wfCreate()">New workflow</button>
           <span class="muted">Universe</span>
           <input id="wf-universe" type="number" value="50" min="1" max="200" size="3" style="width:4em"/>
           <span class="muted">Input dir (optional, real CSV)</span>
-          <input id="wf-input" placeholder="data/historical (blank = synthetic)" size="26"/>
+          <input id="wf-input" placeholder="data/historical/… (blank = synthetic)" size="24"/>
+          <span class="muted">Range</span>
+          <input id="wf-start" placeholder="start (YYYY-MM-DD)" size="14"/>
+          <input id="wf-end" placeholder="end (YYYY-MM-DD)" size="14"/>
+          <button onclick="wfPreflight()">Preflight</button>
+          <button class="primary" onclick="wfCreate()">New workflow</button>
           <span id="wf-status" class="muted"></span>
         </div>
+        <div class="controls">
+          <span class="muted">Resume</span>
+          <select id="wf-runs" onchange="if(this.value)wfOpen(this.value)"><option value="">— recent runs —</option></select>
+          <button onclick="wfReap()">Reap stale jobs</button>
+          <span id="wf-reaper" class="muted"></span>
+        </div>
+        <div id="wf-preflight" class="muted" style="margin-top:6px"></div>
         <div class="note">Demo &amp; Mainnet are locked until all evidence gates pass. Steps run only on explicit click; the next step never auto-runs.</div>
         <div id="wf-gates" class="muted" style="margin-top:8px"></div>
         <table id="wf-steps"><thead><tr>
           <th>step</th><th>status</th><th>blocked reason</th><th>last run</th><th>summary</th><th>artifacts</th><th>action</th>
         </tr></thead><tbody></tbody></table>
+        <div id="wf-artifacts" class="muted" style="margin-top:8px"></div>
+        <pre id="wf-preview" class="muted" style="max-height:220px;overflow:auto;display:none"></pre>
       </div>
     </section>
 
@@ -475,32 +488,75 @@ async function loadPage(page){
   try{ await LOADERS[page]?.(); }catch(e){ console.error(page,e); }
 }
 
-// --- Research Workflow (P2B/P2C) --------------------------------------------
+// --- Research Workflow (P2B/P2C/P2D) ----------------------------------------
 let WF_RUN=null; let WF_POLL=null;
+function wfStartPoll(){ if(WF_POLL) return; WF_POLL=setInterval(()=>{ if(CURRENT==='workflow') wfRefresh(); else wfStopPoll(); },5000); }  // P2D: poll every 5s
+function wfStopPoll(){ if(WF_POLL){ clearInterval(WF_POLL); WF_POLL=null; } }
 async function loadWorkflow(){
   try{
     const j=await get('/api/research/workflows');
+    wfRenderRuns(j.workflows||[]); wfRenderReaper(j.reaper||{});
     if(!WF_RUN && j.workflows.length) WF_RUN=j.workflows[0].run_id;
     if(WF_RUN){ await wfRefresh(); }
     else { $('wf-steps').querySelector('tbody').innerHTML='<tr><td colspan="7" class="muted">No workflow yet — click “New workflow”.</td></tr>'; $('wf-gates').textContent=''; }
+    wfStartPoll();
   }catch(e){ console.error(e); }
 }
+function wfRenderRuns(runs){
+  const sel=$('wf-runs');
+  sel.innerHTML='<option value="">— recent runs —</option>'+runs.map(r=>{
+    const aj=r.active_job?(' • '+r.active_job.status):'';
+    return '<option value="'+r.run_id+'"'+(r.run_id===WF_RUN?' selected':'')+'>'+r.run_id.slice(0,8)+' · '+r.status+' · '+(r.current_step||'—')+(r.ml_ready?' · ml_ready':'')+aj+'</option>';
+  }).join('');
+}
+function wfRenderReaper(rp){
+  $('wf-reaper').textContent=(rp.stale_jobs_count!=null)?('stale jobs: '+rp.stale_jobs_count+(rp.last_reaper_run_at?' · last reap '+tstamp(rp.last_reaper_run_at):' · not run yet')):'';
+}
+async function wfOpen(runId){ WF_RUN=runId; await wfRefresh(); }
 async function wfRefresh(){
   const run=await get('/api/research/workflows/'+WF_RUN);
   const jobs=(await get('/api/research/workflows/'+WF_RUN+'/jobs')).jobs||[];
+  const arts=(await get('/api/research/workflows/'+WF_RUN+'/artifacts')).artifacts||[];
   const active=jobs.find(j=>['QUEUED','RUNNING','CANCEL_REQUESTED'].includes(j.status));
-  wfRender(run, active);
-  // Poll while a job is active so progress/heartbeat update live; stop when idle.
-  if(active && !WF_POLL){ WF_POLL=setInterval(()=>{ if(CURRENT==='workflow') wfRefresh(); else {clearInterval(WF_POLL);WF_POLL=null;} },1500); }
-  if(!active && WF_POLL){ clearInterval(WF_POLL); WF_POLL=null; }
+  wfRender(run, active); wfRenderArtifacts(arts);
+}
+async function wfPreflight(){
+  const u=encodeURIComponent($('wf-universe').value||'50');
+  let url='/api/research/preflight?universe_size='+u;
+  const inp=$('wf-input').value.trim(); if(inp) url+='&input_data_path='+encodeURIComponent(inp);
+  const s=$('wf-start').value.trim(), e=$('wf-end').value.trim();
+  if(s) url+='&start='+encodeURIComponent(s); if(e) url+='&end='+encodeURIComponent(e);
+  const pf=await get(url);
+  $('wf-preflight').innerHTML='Preflight '+(pf.passed?'<span class="pos">ready</span>':'<span class="neg">not ready</span>')+': '
+    +pf.checks.map(c=>(c.passed?'✓':'✗')+' '+c.name).join(' · ');
 }
 async function wfCreate(){
   const u=encodeURIComponent($('wf-universe').value||'50');
   const inp=$('wf-input').value.trim();
+  const s=$('wf-start').value.trim(), e=$('wf-end').value.trim();
   let url='/api/research/workflows?universe_size='+u;
   if(inp) url+='&input_data_path='+encodeURIComponent(inp);
+  if(s) url+='&start_date='+encodeURIComponent(s); if(e) url+='&end_date='+encodeURIComponent(e);
   const r=await fetch(url,{method:'POST'}); const j=await r.json();
-  if(r.ok){ WF_RUN=j.run_id; $('wf-status').textContent='created '+j.run_id.slice(0,8); wfRefresh(); }
+  if(r.ok){ WF_RUN=j.run_id; $('wf-status').textContent='created '+j.run_id.slice(0,8); loadWorkflow(); }
+  else { $('wf-status').innerHTML='<span class="neg">create rejected: '+(j.detail||r.status)+'</span>'; }
+}
+async function wfReap(){
+  const r=await fetch('/api/research/jobs/reap-stale',{method:'POST'}); const j=await r.json();
+  $('wf-status').textContent='reaped '+j.reaped_count+' stale job(s)'; loadWorkflow();
+}
+function wfRenderArtifacts(arts){
+  const el=$('wf-artifacts');
+  if(!arts.length){ el.innerHTML=''; return; }
+  el.innerHTML='Artifacts: '+arts.map(a=>{
+    const tag=a.current?'':' <span class="muted">(superseded)</span>';
+    return '<a href="#" onclick="wfPreview(\''+a.name+'\');return false">'+a.name+'</a>'+tag;
+  }).join(' · ');
+}
+async function wfPreview(name){
+  const pre=$('wf-preview'); pre.style.display='block';
+  const p=await get('/api/research/workflows/'+WF_RUN+'/artifacts/'+encodeURIComponent(name)+'/preview');
+  pre.textContent=name+' ['+p.type+', '+p.size_bytes+' bytes'+(p.truncated?', truncated':'')+']\n'+JSON.stringify(p.content,null,2).slice(0,4000);
 }
 async function wfRunStep(stepId){
   $('wf-status').textContent='enqueuing '+stepId+'…';

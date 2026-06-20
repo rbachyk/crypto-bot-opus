@@ -412,6 +412,31 @@ class ResearchWorkflowJobRepository(BaseRepository[ResearchWorkflowJob]):
             ).all()
         )
 
+    def running_or_cancel_requested(
+        self, *, bot_instance_id: str
+    ) -> list[ResearchWorkflowJob]:
+        """Jobs a reaper must inspect: started but not finished (heartbeat may have expired)."""
+        return list(
+            self.session.scalars(
+                select(ResearchWorkflowJob).where(
+                    ResearchWorkflowJob.bot_instance_id == bot_instance_id,
+                    ResearchWorkflowJob.status.in_(("RUNNING", "CANCEL_REQUESTED")),
+                )
+            ).all()
+        )
+
+    def count_by_status(self, status: str, *, bot_instance_id: str) -> int:
+        return len(
+            list(
+                self.session.scalars(
+                    select(ResearchWorkflowJob).where(
+                        ResearchWorkflowJob.bot_instance_id == bot_instance_id,
+                        ResearchWorkflowJob.status == status,
+                    )
+                ).all()
+            )
+        )
+
 
 class CandidateEventRepository(BaseRepository[CandidateEvent]):
     """One row per generated candidate signal (executed, rejected, or skipped)."""
