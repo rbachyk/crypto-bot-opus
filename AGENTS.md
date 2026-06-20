@@ -1,170 +1,250 @@
-# AGENTS.md — crypto-trading-bot (Opus implementation)
+# AGENTS.md — crypto-trading-bot-opus
 
-This file is for any AI agent (or human) picking up work on this repository.
+This file is for any AI agent or human continuing work on this repository.
 
-## Source of truth for rules and roadmap
+## Authority
 
-**`CLAUDE.md` is authoritative** for: the product goal, the non-negotiable safety rules,
-instance-isolation requirements, the Phase 0–20 roadmap, the strategy-validation gates (A–E),
-and the working protocol. Read it first. Nothing in this file overrides it.
+`CLAUDE.md` is the authoritative product/specification document. This file is the operational handoff: current state, non-negotiable invariants, and the exact next work sequence.
 
-Key invariants (summary — see `CLAUDE.md` for the full list):
-
-- Mainnet is disabled by default and requires every hard gate. Safe modes only:
-  `backtest`, `paper`, `shadow`, `bybit_demo`.
-- The deterministic risk engine is the **sole** entry authority. Strategy proposes, risk approves,
-  execution executes. ML may only filter candidates; it can never place trades or bypass risk.
-- No strategy is enabled for demo/live until it passes the validation gates. A good backtest is
-  *evidence for a human review*, never an automatic enablement.
-- Instance is `opus`: `ORDER_CLIENT_ID_PREFIX=CBOT_OPUS`, API `8003`, dashboard `8503`. Foreign
-  prefixes (`CBOT_CODEX`, `CBOT_CLAUDE`) must be rejected. Never commit secrets.
-- Package is `crypto_trading_bot` (not `_opus`). Use `Decimal` for all money/price/qty/PnL/risk.
-
-## Conventions
-
-- Python 3.11, `uv`, `ruff`, `mypy` (strict), `pytest`. Run `uv run ruff check`,
-  `uv run mypy src`, and `uv run pytest` before committing.
-- Commit directly to `main` (this is a solo research repo); end commit messages with
-  `Co-Authored-By: Claude Opus 4.8 <noreply@anthropic.com>`.
-- Postgres in prod (NUMERIC via a custom `DecimalType`), SQLite for tests. Migrations live in
-  `migrations/versions/` — on deploy, **build and run the `migrate` image as well as `dashboard`**.
-- There are unrelated `trading-bot-*` Docker containers on the host (a different project). Do not
-  touch them. This project's compose stack is `crypto_bot_opus`.
-- The dashboard is the control surface: experiments, backtests, carry runs, and the demo loop are
-  all meant to be triggered as background jobs from the UI.
+Nothing in this file may weaken `CLAUDE.md`.
 
 ---
 
-# Current Implementation State
+## Project identity
 
-> **Snapshot date: 2026-06-20.** This section is a 100%-honest inventory of what exists, what does
-> not, and where the implementation deliberately diverges from the original `CLAUDE.md`
-> specification. It is the part to update whenever the real state changes.
+- Repository: `crypto-trading-bot-opus`
+- Product: `crypto-trading-bot`
+- Python package: `crypto_trading_bot`
+- Instance: `opus`
+- `BOT_INSTANCE_ID=opus`
+- `BOT_NAME=crypto-trading-bot-opus`
+- `ORDER_CLIENT_ID_PREFIX=CBOT_OPUS`
+- `API_PORT=8003`
+- `DASHBOARD_PORT=8503`
+- `PUBLIC_DASHBOARD_URL=https://crypto-bot-opus.datonum.com`
 
-## Headline status (read this first)
+Do not rename the product or package to include `opus`.
 
-- **The platform is built and tested; no profitable strategy has been found.** ~800 tests pass;
-  ruff + mypy clean. The infrastructure through demo execution is complete.
-- **Nothing is promoted to demo/live.** Every directional strategy/suite tested to date is
-  **net-negative out-of-sample** after conservative costs (latest 12-suite run on full BTC/ETH/SOL
-  history: **0/12 passed** the OOS gate, profit factor ~0.81). The funding/basis **carry** edge is
-  real but **marginal** (~4.7%/yr on capital after financing; flips negative under a modest
-  risk-free-rate assumption) — not robust enough to risk capital.
-- Consequence: the demo runner, real-money path, ML filter, and multi-pair live trading exist as
-  **infrastructure ready for a validated strategy**, but are intentionally unused because no
-  strategy has cleared the gates. This is the spec working as designed (skeptical validation
-  killing false edges before any money is at risk), not missing functionality.
+---
 
-## Implemented (and tested)
+## Non-negotiable invariants
 
-**Phases 0–6 (historical baseline — pre-existing, verified intact):**
-- Typed settings + safety config; mainnet disabled by default with all hard gates
-  (`config/settings.py`). Instance isolation + `CBOT_OPUS` ownership checks (`safety/`).
-- Postgres schema + Alembic migrations `0001`–`0014`; repositories; `Decimal` precision; every
-  operational record tagged with `bot_instance_id` (`db/`).
-- Bybit historical loader + public market data, normalized klines, data-quality / stale-data
-  checks, deterministic replay (`data/`, `exchange/bybit/public.py`).
-- Backtest engine + baseline strategy interface + conservative cost/fill model + metrics
-  (`backtest/`, `analytics/metrics.py`).
-- Deterministic risk engine with reason codes, risk-at-stop sizing, min-order-size protection,
-  loss/drawdown limits, emergency stop (`risk/`).
-- Paper + shadow runners; operational recorder; no real orders in those modes (`execution/`).
+1. Mainnet trading is disabled by default.
+2. Safe modes are: `backtest`, `paper`, `shadow`, `bybit_demo`.
+3. Mainnet requires every hard gate in `CLAUDE.md`.
+4. Strategy proposes; scoring/routing ranks; risk approves; execution executes.
+5. The deterministic risk engine is the final entry authority.
+6. ML may score, filter, or adjust confidence only inside explicit bounds.
+7. ML must never place orders, bypass risk, self-train live, or modify live config.
+8. Every operational record must include `bot_instance_id`.
+9. Demo/live order ownership must accept only `CBOT_OPUS` client-order prefixes.
+10. Foreign prefixes such as `CBOT_CODEX` and `CBOT_CLAUDE` must be rejected.
+11. Use `Decimal` for money, price, quantity, PnL, fees, funding, and risk values.
+12. Never commit or package secrets.
+13. Never claim a strategy has edge unless out-of-sample reports prove it after conservative costs.
+14. Never weaken gates to make a strategy pass.
 
-**Phase 7 — Dashboard v1 (done):** FastAPI app with auth (`dashboard/`). All health/status/config,
-positions/orders/fills/trades/signals/decisions, performance (summary, equity curve, drawdown,
-daily, breakdowns, by-regime, by-symbol), logs, audit routes, plus authenticated control routes
-(pause/resume/emergency-stop/clear/flatten). Single-file Jinja UI with vendored ECharts; interactive
-analytics filterable by session/mode/symbol/strategy/period.
+---
 
-**Phase 8 — Bybit demo execution (done):** real authenticated demo client against
-`api-demo.bybit.com` (`exchange/bybit/demo.py`): place/cancel/reduce-only/SL/TP, reconciliation,
-duplicate-order prevention, `CBOT_OPUS` idempotency keys. Full demo runner
-(`execution/demo_runner.py`, `demo_session.py`, `demo_account_stream.py`) wired through
-strategy → risk → demo order, with a private-WS account stream recording fills/positions.
-Dry-run by default (`scripts/run_demo.py`).
+## Current honest state as of 2026-06-20
 
-**Phase 9 — VPS deployment (done):** Docker Compose (`dashboard`, `migrate`, `postgres`,
-`collector`), localhost-bound ports, healthchecks, restart policy, backup/restore scripts, and docs
-(`docs/deployment_vps.md`, `vps_caddy_cloudflare.md`, `incident_response.md`).
+### Built and useful
 
-**Phase 10 — Execution-aware advanced backtesting (done):** walk-forward, in-sample/out-of-sample
-split with a conservative **Gate A** (`backtest/gate_a.py`, `multi_symbol.py`), cost sensitivity,
-performance by regime/session/side/strategy version, feature + no-trade-reason logging.
+- Typed settings and mainnet safety gates.
+- Instance isolation and order prefix ownership checks.
+- PostgreSQL schema, Alembic migrations, repositories, and session/run isolation.
+- Bybit market-data loaders and public/private demo infrastructure.
+- Conservative single-symbol backtest engine.
+- Paper, shadow, and Bybit demo execution infrastructure.
+- Dashboard and experiment workflow.
+- Strategy registry and inspectable router.
+- Three directional strategy families exist but are not validated:
+  - volatility expansion breakout;
+  - regime trend continuation;
+  - VWAP/range mean reversion.
+- Portfolio risk manager and multi-symbol paper runner exist.
+- Offline ML scaffold exists.
 
-**Phase 11 — Regime detection (done):** rule-based detector using only past/current data, stored
-with every signal/decision/trade, no-trade regimes as first-class decisions, fixture tests
-(`features/regime.py`, `regime_stable.py`, `docs/regime_detection.md`).
+### Not validated
 
-**Phases 12–13 — Strategy candidates (implemented, NOT validated):**
-`VolatilityExpansionBreakoutStrategy` (`strategies/volatility_breakout.py`) and
-`RegimeTrendContinuationStrategy` (`strategies/trend_continuation.py`) — documented contracts,
-reason codes, tests, regime-gated, disabled for demo/live. **Both net-negative OOS so far.**
+- No directional strategy has validated positive expectancy.
+- No strategy is approved for demo/live.
+- ML is not production-ready.
+- Current regime detection is not sufficient for promotion.
+- Current multi-symbol ranking/allocation layer is not sufficient for promotion.
 
-**Phase 14 — Strategy registry + inspectable router (done):** `ValidationStatus` → allowed-modes
-policy (`strategies/registry.py`); a router that logs regime, candidates, eligible/rejected, chosen
-strategy, and refuses disabled/invalid/unvalidated strategies (`strategies/router.py`, `/router`
-route).
+### Critical correction required before further research
 
-**Phase 15 — Range mean-reversion VWAP challenger (done, disabled by default):**
-`strategies/mean_reversion.py` — blocked outside range/low-trend regimes; no averaging-down /
-martingale / grid; tests prove it is blocked in trend/expansion regimes.
+The uploaded archive contained local `.env` files with real-looking secrets. Treat all included API keys/passwords as compromised. Rotate them and prevent future packaging of `.env*` files.
 
-**Phase 16 — Controlled ML trade-quality filter (offline only):** dataset builder, label/split,
-model, evaluation, registry, filter (`ml/`, `scripts/train_ml_filter.py`). **Offline-only:** it is
-**not** imported by any live/execution path, cannot place trades, and cannot go live without
-champion/challenger promotion. Unused pending a candidate-trade dataset from a validated strategy.
+---
 
-**Phase 17 — Multi-pair (paper only):** `PortfolioPaperRunner` + centralized portfolio risk
-manager with a breakeven-aware open-risk budget (`execution/portfolio_runner.py`, `portfolio/`).
-Per-symbol config and kill-switch exist. Live multi-pair is not exercised (no validated strategy).
+## Immediate work order
 
-## Added beyond — or in contrast to — the original spec
+Work must proceed in this exact order.
 
-- **Funding / basis carry research direction (NOT in the original roadmap).** Adopted after every
-  directional OHLCV candidate failed Gate A (gross edge covered only 2–31% of the ~17 bps
-  round-trip cost wall). Full carry stack: `analytics/{funding_carry,basis_carry,carry_financing,
-  carry_validation}.py`, `strategies/carry.py`, `execution/carry*`, dashboard `/carry` routes, and
-  `docs/funding_carry.md`. **Verdict so far:** funding edge ≈7–13%/yr by window, but all-in (basis +
-  financing/cost-of-capital) ≈4.7%/yr on capital and **marginal** — fragile to the risk-free-rate
-  assumption — so not promoted.
-- **Alternative regime detectors beyond the MA-based one (extends Phase 11).** `adx` (ADX/DMI) and
-  `choppiness` (Choppiness Index + Donchian) non-MA detectors, selectable per run
-  (`features/regime_indicators.py`). Measured finding: the detector's **direction** axis is not
-  predictive; the **volatility** axis works; ~23.5% regime jitter.
-- **Run isolation via Trading Sessions (extends the data model).** Every run gets a `session_id`;
-  operational records and analytics are scoped per run/session/mode so data from different runs is
-  never mixed into one "lake" (`db/models.py TradingSession`, migrations `0012`/`0014`).
-- **Full experiment harness on the dashboard (extends Phase 7).** Run / sweep / screen-variants →
-  run-suites (anti-exponential screen-then-combine), a serial FIFO background worker with live
-  per-run + batch progress %, cooperative cancellation, **durable pause that survives redeploy**,
-  and self-healing recovery that re-queues orphaned jobs but leaves the worker paused
-  (`dashboard/experiment_jobs.py`, `docs/experiment_workflow.md`, `strategy_experiments.md`).
-- **Real Bybit WebSockets (implementation choice for Phase 3/8 live data).** Public WS + live
-  collector service, and an auth'd private WS (`exchange/bybit/{websocket,private_websocket,
-  signing}.py`, `data/live_collector.py`, `scripts/run_collector.py`).
-- **Configurable timeframe** for backtest / paper / live (no longer hardcoded to one TF).
-- **Backtest capital decoupled from the $100 assumption (in contrast to spec §1/§10).** Backtests
-  default to **$100,000** (configurable per run) because at $100 the exchange minimum order size
-  forces each position far above the intended per-trade risk, blows the account, trips the
-  drawdown limit, and stalls the run — distorting the *measurement*. **Real-money/demo trading
-  still uses the conservative $100 setting**; only measurement changed. See
-  `docs/experiment_workflow.md`.
+### Task 1 — Secret hygiene and export safety
 
-## NOT implemented (intentionally — gated on a validated strategy)
+Implement repository/export hygiene before any trading research.
 
-- **Phase 18–19 — Mainnet:** there is **no mainnet execution adapter**. Only the config-level hard
-  gates exist (and tests prove mainnet is blocked by default). Cannot proceed: no mainnet adapter,
-  the runner is paper/shadow/demo only, and — decisively — no strategy has positive validated
-  expectancy to justify real capital.
-- **Phase 20 — Production hardening:** partial. Backups, healthchecks, restart policy, and incident
-  docs exist; drift detection / automatic-pause-on-anomaly / alerting are not built.
-- **ML in the live loop:** offline training/eval only; never wired to execution (by design).
-- **Live/demo trading of any strategy:** nothing is enabled — no candidate has cleared Gate A → E.
+Acceptance:
 
-## What to do next (per the roadmap and the evidence)
+- `.env`, `.env.opus`, `.env.bak`, `.venv`, `.git`, caches, logs, backups, and `data/` are excluded from review/export archives.
+- A packaging/preflight script fails if non-placeholder secrets are found.
+- Documentation tells the operator to rotate leaked demo API keys and passwords.
 
-The bottleneck is **research, not plumbing**: find a strategy with positive expectancy after costs.
-Until then, do not build mainnet, do not enable any strategy for demo/live, and do not weaken the
-gates. Productive directions: diagnose *why* the suites lose (cost breakdown, per-regime
-break-even), new candidate strategies/features, or a fresh carry slice — all measured through the
-existing OOS gate before anything is promoted.
+### Task 2 — Fix multi-symbol no-lookahead timing
+
+Current multi-symbol paper/backtest flow must be corrected to match single-symbol backtest timing.
+
+Acceptance:
+
+- A signal generated from closed bar `i` is filled no earlier than bar `i+1` open.
+- No candidate can be evaluated and filled on the same candle.
+- Tests cover the timing contract.
+
+### Task 3 — Timestamp-aligned multi-symbol replay
+
+Replace index-aligned replay with event-time replay.
+
+Acceptance:
+
+- Symbols with different start dates do not misalign.
+- Missing candles are detected.
+- A symbol is inactive until it has sufficient warmup and passes liquidity eligibility.
+- Tests cover different symbol start dates and gaps.
+
+### Task 4 — Candidate event dataset
+
+Build candidate-level persistence and offline data generation.
+
+Acceptance:
+
+- Every strategy candidate is stored, even if rejected or not selected.
+- Each candidate has decision-time features only.
+- Each candidate has independently simulated labels: realized R, MFE R, MAE R, stop-first flag, positive-R flag.
+
+### Task 5 — Rules scoring and ranked allocation
+
+Replace first-valid/priority-only selection with ranked candidates.
+
+Acceptance:
+
+- All symbols are scanned each decision cycle.
+- All candidates are scored.
+- The top risk-adjusted candidate is selected.
+- Portfolio risk manager still has final authority.
+
+### Task 6 — RegimeRouterV2
+
+Implement the new regime router defined in `CLAUDE.md`.
+
+Acceptance:
+
+- It emits regime scores, confidence, active regime, candidate regime, transition state, min dwell remaining, and no-trade reasons.
+- It uses hysteresis and minimum dwell.
+- It blocks entries during transition.
+- It is tested on synthetic fixtures and historical replay.
+
+### Task 7 — ML signal quality model
+
+Train ML only on candidate snapshots.
+
+Acceptance:
+
+- ML predicts expected R, probability of positive R, and probability of stop-first.
+- ML is evaluated with walk-forward splits.
+- Top-score bucket must outperform bottom-score bucket out-of-sample.
+
+### Task 8 — ML regime confidence model
+
+Add ML as bounded auxiliary regime confidence.
+
+Acceptance:
+
+- ML can adjust deterministic regime confidence by at most ±0.10.
+- ML cannot override no-trade, transition, stale-data, or risk gates.
+- ML cannot flip the active regime by itself.
+
+### Task 9 — Alpha modules
+
+Implement the exact alpha modules specified in `CLAUDE.md`.
+
+Acceptance:
+
+- Only modules 1–3 enter production research initially.
+- Modules 4–5 remain experimental and cannot be promoted until funding/OI coverage is sufficient.
+
+---
+
+## Exact research defaults
+
+These values are fixed. Do not choose alternatives unless the user explicitly changes them.
+
+- Trade universe size: `50` symbols.
+- Market context symbols: `BTCUSDT`, `ETHUSDT`.
+- Base candle timeframe: `1m`.
+- Decision timeframe: `5m` closed candles.
+- Regime timeframe: `5m`, with `15m` and `1h` context features.
+- Backtest history target: maximum available, minimum 365 days per eligible symbol.
+- Warmup after first valid candle: `7 days`.
+- Candidate decision cycle: every closed `5m` candle.
+- Max new positions per decision cycle: `1`.
+- Max new positions per rolling 15 minutes: `2`.
+- Max total at-risk positions: `1` until a strategy passes paper; then `2` maximum.
+- Max total open positions including breakeven positions: `5`.
+- Max total open risk: `1.5%` equity.
+- Max correlated same-direction risk: `1.0%` equity.
+- Per-trade risk for research/demo: `0.5%` equity.
+- Scoring threshold before ML: `rules_score >= 0.62`.
+- Final score threshold for execution candidate: `final_score >= 0.66`.
+
+---
+
+## Required quality commands
+
+Before committing code changes, run:
+
+```bash
+uv sync --extra dev
+uv run ruff check .
+uv run mypy src
+uv run pytest -m 'not slow'
+```
+
+If full tests are needed:
+
+```bash
+uv run pytest
+```
+
+If full tests time out or are too slow, report the exact point reached and add/adjust test markers; do not claim the full suite passed.
+
+---
+
+## Working protocol
+
+For every task:
+
+1. Read `CLAUDE.md`.
+2. Inspect current code before editing.
+3. Identify the exact phase/task above.
+4. Make a short implementation plan.
+5. Implement the smallest coherent slice.
+6. Add tests for safety and edge cases.
+7. Run quality commands.
+8. Update docs if behavior changed.
+9. Summarize changed files, tests run, failures, limitations, and next task.
+
+---
+
+## Forbidden shortcuts
+
+- Do not add mainnet execution.
+- Do not enable any strategy for demo/live by default.
+- Do not use today’s successful backtest as proof of edge.
+- Do not train ML on random candle rows as the primary model.
+- Do not train ML on executed trades only.
+- Do not use funding/OI as mandatory features until coverage is sufficient.
+- Do not optimize many parameters before fixing candidate logging and multi-symbol timing.
+- Do not package `.env*` files.

@@ -37,7 +37,12 @@ def _k(symbol: str, i: int, close: str) -> Kline:
 
 
 class _LongOnceWinner(Strategy):
-    """Enters long on bar 1 with a 1%-below stop and a 2%-above target (then stays flat)."""
+    """Long with a 1%-below stop / 2%-above target while price has not rallied past the start.
+
+    Re-proposes every bar until filled (so under max-1-new-per-cycle ranking the skipped symbol
+    still gets its turn on the next cycle), but once price has rallied past the opening bar - which
+    is exactly what a winning trade does - it stays flat, so there is no re-entry after the win.
+    """
 
     name = "stub_winner"
 
@@ -46,9 +51,9 @@ class _LongOnceWinner(Strategy):
         return 1
 
     def evaluate(self, history: Sequence[Kline]) -> Signal:
-        if len(history) != 1:  # only propose on the very first eligible bar
-            return Signal(SignalType.flat)
         price = history[-1].close
+        if price > history[0].close:  # already rallied past the start -> no new entry
+            return Signal(SignalType.flat)
         return Signal(SignalType.long, stop_loss=price * D("0.99"), take_profit=price * D("1.02"))
 
 
@@ -75,9 +80,12 @@ def _manager() -> PortfolioRiskManager:
 
 
 def test_combined_metrics_aggregates_two_symbols() -> None:
-    # Both symbols enter long on bar 1 and hit their +2% target → two winning trades combined.
-    eth = [_k("ETHUSDT", 0, "100"), _k("ETHUSDT", 1, "100"), _k("ETHUSDT", 2, "103")]
-    btc = [_k("BTCUSDT", 0, "200"), _k("BTCUSDT", 1, "200"), _k("BTCUSDT", 2, "206")]
+    # With max-1-new-per-cycle + next-bar fills: BTC opens on cycle 1, ETH on cycle 2; both hit
+    # their +2% target -> two winning trades combined.
+    eth = [_k("ETHUSDT", 0, "100"), _k("ETHUSDT", 1, "100"), _k("ETHUSDT", 2, "100"),
+           _k("ETHUSDT", 3, "103")]
+    btc = [_k("BTCUSDT", 0, "200"), _k("BTCUSDT", 1, "200"), _k("BTCUSDT", 2, "206"),
+           _k("BTCUSDT", 3, "206")]
     result = run_multi_symbol_backtest(
         manager=_manager(),
         strategies={"ETHUSDT": _LongOnceWinner(), "BTCUSDT": _LongOnceWinner()},

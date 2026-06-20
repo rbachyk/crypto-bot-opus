@@ -479,6 +479,73 @@ class BotControlState(RecordBase):
     __table_args__ = (UniqueConstraint("bot_instance_id", name="uq_bot_control_state_instance"),)
 
 
+class CandidateEvent(RecordBase):
+    """One generated candidate signal - executed, rejected, or skipped (CLAUDE.md §11-§12).
+
+    One row == one candidate, regardless of whether it was traded. This is the dataset the scoring
+    and ML layers must learn from: training only on executed trades is a biased subset that can
+    never learn which candidate among several simultaneous signals was best. Decision-time fields
+    are populated when the candidate is generated; the ``*_R`` / ``hit_stop_first`` / outcome
+    labels are filled later by *independent* simulation of each candidate and stay ``None`` until
+    then. Field names follow the spec verbatim (hence the ``_R`` suffixes).
+    """
+
+    __tablename__ = "candidate_events"
+
+    session_id: Mapped[str | None] = mapped_column(String(32), index=True)
+    candidate_id: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    timestamp: Mapped[datetime | None] = mapped_column(UTCDateTime(), index=True)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    strategy_module: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    direction: Mapped[str] = mapped_column(String(8), nullable=False)
+    trading_mode: Mapped[str | None] = mapped_column(String(16))
+
+    # Planned trade geometry (decision time).
+    entry_planned: Mapped[Decimal | None] = mapped_column(DecimalType())
+    stop_planned: Mapped[Decimal | None] = mapped_column(DecimalType())
+    tp_planned: Mapped[Decimal | None] = mapped_column(DecimalType())
+    risk_R: Mapped[Decimal | None] = mapped_column(DecimalType())
+    rr_planned: Mapped[Decimal | None] = mapped_column(DecimalType())
+
+    # Regime snapshot (decision time).
+    active_regime: Mapped[str | None] = mapped_column(String(32))
+    regime_confidence: Mapped[Decimal | None] = mapped_column(DecimalType())
+    trend_score: Mapped[Decimal | None] = mapped_column(DecimalType())
+    range_score: Mapped[Decimal | None] = mapped_column(DecimalType())
+    breakout_score: Mapped[Decimal | None] = mapped_column(DecimalType())
+    chop_score: Mapped[Decimal | None] = mapped_column(DecimalType())
+
+    # Cross-sectional / quality features (decision time; None until the feature pipeline lands).
+    relative_strength_rank_1h: Mapped[int | None] = mapped_column(Integer)
+    relative_strength_rank_4h: Mapped[int | None] = mapped_column(Integer)
+    volume_rank: Mapped[int | None] = mapped_column(Integer)
+    volatility_percentile: Mapped[Decimal | None] = mapped_column(DecimalType())
+    liquidity_rank: Mapped[int | None] = mapped_column(Integer)
+    setup_quality: Mapped[Decimal | None] = mapped_column(DecimalType())
+    trigger_quality: Mapped[Decimal | None] = mapped_column(DecimalType())
+
+    # Scores (decision time).
+    rules_score: Mapped[Decimal | None] = mapped_column(DecimalType())
+    ml_expected_R: Mapped[Decimal | None] = mapped_column(DecimalType())
+    ml_probability_positive_R: Mapped[Decimal | None] = mapped_column(DecimalType())
+    ml_probability_stop_first: Mapped[Decimal | None] = mapped_column(DecimalType())
+    hybrid_score: Mapped[Decimal | None] = mapped_column(DecimalType())
+
+    # Selection bookkeeping.
+    selection_status: Mapped[str | None] = mapped_column(String(32), index=True)
+    hard_rejection_reason: Mapped[str | None] = mapped_column(String(40))
+    feature_snapshot: Mapped[dict | None] = mapped_column(JSON_TYPE)
+
+    # Outcome labels (filled by independent simulation; None at generation time).
+    outcome_R: Mapped[Decimal | None] = mapped_column(DecimalType())
+    MFE_R: Mapped[Decimal | None] = mapped_column(DecimalType())
+    MAE_R: Mapped[Decimal | None] = mapped_column(DecimalType())
+    hit_stop_first: Mapped[bool | None] = mapped_column(Boolean)
+    positive_R: Mapped[bool | None] = mapped_column(Boolean)
+    time_to_exit: Mapped[int | None] = mapped_column(Integer)
+
+
 # Composite index examples for common query patterns (instance + symbol).
 Index("ix_orders_instance_symbol", Order.bot_instance_id, Order.symbol)
 Index("ix_closed_trades_instance_symbol", ClosedTrade.bot_instance_id, ClosedTrade.symbol)
+Index("ix_candidate_events_instance_symbol", CandidateEvent.bot_instance_id, CandidateEvent.symbol)

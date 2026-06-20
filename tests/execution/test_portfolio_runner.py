@@ -126,42 +126,69 @@ def _manager(*, at_risk_cap: int = 1) -> PortfolioRiskManager:
     )
 
 
+# Under ranked selection the alphabetically-first symbol wins the neutral tie-break, so the symbol
+# that runs +1R is named AAAUSDT (ranked first) and the static one ZZZUSDT. Next-bar timing means a
+# signal from a closed bar fills at the *following* bar's open, so prices/bar counts account for the
+# one-bar delay before the +1R breakeven trigger.
+
+
+def _aaa_manager(*, at_risk_cap: int = 1) -> PortfolioRiskManager:
+    reg = build_symbol_registry(symbols=["AAAUSDT", "ZZZUSDT"])
+    for sym in ("AAAUSDT", "ZZZUSDT"):
+        reg.upsert(
+            replace(
+                reg.get(sym), enabled=True, allowed_trading_modes=frozenset({TradingMode.backtest})
+            )
+        )
+    return PortfolioRiskManager(
+        reg,
+        engine=RiskEngine(RiskConfig(max_open_positions=9)),
+        config=PortfolioRiskConfig(
+            max_total_positions=at_risk_cap,
+            max_total_open_positions=9,
+            max_total_risk_pct=D("9"),
+            max_correlated_risk_pct=D("9"),
+        ),
+    )
+
+
 def test_breakeven_winner_frees_a_slot_for_the_second_pair() -> None:
-    # ETH opens first (at-risk) and blocks BTC under a 1-at-risk cap. ETH then runs +1R, its stop
-    # moves to breakeven (risk 0), and BTC finally opens — the budget freed end-to-end.
+    # AAA opens first (ranked first) and blocks ZZZ under a 1-at-risk cap. AAA then runs +1R, its
+    # stop moves to breakeven (risk 0), and ZZZ finally opens - the budget freed end-to-end.
     runner = PortfolioPaperRunner(
-        manager=_manager(at_risk_cap=1),
-        strategies={"ETHUSDT": _AlwaysLong(), "BTCUSDT": _AlwaysLong()},
+        manager=_aaa_manager(at_risk_cap=1),
+        strategies={"AAAUSDT": _AlwaysLong(), "ZZZUSDT": _AlwaysLong()},
         trading_mode=TradingMode.backtest,
         be_trigger_r=D("1"),
     )
-    # ETH rises 100 -> 102 (reaches +1R at 101); BTC stays flat at 100 (never moves).
-    eth = [_k("ETHUSDT", i, c) for i, c in enumerate(["100", "101", "102", "102"])]
-    btc = [_k("BTCUSDT", i, "100") for i in range(4)]
-    result = runner.run({"ETHUSDT": eth, "BTCUSDT": btc})
+    # AAA: signal at bar0 close(100) -> fills bar1 open(101), stop ~99.99 (rpu ~1.01); rises to 103
+    # so gain >= 1R triggers breakeven. ZZZ stays flat at 100 forever.
+    aaa = [_k("AAAUSDT", i, c) for i, c in enumerate(["100", "101", "102", "103", "103"])]
+    zzz = [_k("ZZZUSDT", i, "100") for i in range(5)]
+    result = runner.run({"AAAUSDT": aaa, "ZZZUSDT": zzz})
 
     assert result.opened == 2  # both eventually opened
     assert result.breakeven_moves >= 1
-    assert runner.brokers["ETHUSDT"].has_position()
-    assert runner.brokers["BTCUSDT"].has_position()
+    assert runner.brokers["AAAUSDT"].has_position()
+    assert runner.brokers["ZZZUSDT"].has_position()
 
 
 def test_without_breakeven_the_second_pair_stays_blocked() -> None:
-    # Same setup but ETH never moves (no BE) → it keeps the only at-risk slot → BTC never opens.
+    # Same setup but AAA never moves (no BE) -> it keeps the only at-risk slot -> ZZZ never opens.
     runner = PortfolioPaperRunner(
-        manager=_manager(at_risk_cap=1),
-        strategies={"ETHUSDT": _AlwaysLong(), "BTCUSDT": _AlwaysLong()},
+        manager=_aaa_manager(at_risk_cap=1),
+        strategies={"AAAUSDT": _AlwaysLong(), "ZZZUSDT": _AlwaysLong()},
         trading_mode=TradingMode.backtest,
         be_trigger_r=D("1"),
     )
-    eth = [_k("ETHUSDT", i, "100") for i in range(4)]  # flat → never reaches +1R
-    btc = [_k("BTCUSDT", i, "100") for i in range(4)]
-    result = runner.run({"ETHUSDT": eth, "BTCUSDT": btc})
+    aaa = [_k("AAAUSDT", i, "100") for i in range(5)]  # flat -> never reaches +1R
+    zzz = [_k("ZZZUSDT", i, "100") for i in range(5)]
+    result = runner.run({"AAAUSDT": aaa, "ZZZUSDT": zzz})
 
-    assert result.opened == 1  # only ETH
+    assert result.opened == 1  # only AAA
     assert result.breakeven_moves == 0
     assert result.rejections_by_reason.get("too_many_positions", 0) > 0
-    assert not runner.brokers["BTCUSDT"].has_position()
+    assert not runner.brokers["ZZZUSDT"].has_position()
 
 
 def test_higher_at_risk_cap_allows_both_without_breakeven() -> None:
@@ -170,7 +197,9 @@ def test_higher_at_risk_cap_allows_both_without_breakeven() -> None:
         strategies={"ETHUSDT": _AlwaysLong(), "BTCUSDT": _AlwaysLong()},
         trading_mode=TradingMode.backtest,
     )
-    eth = [_k("ETHUSDT", i, "100") for i in range(3)]
-    btc = [_k("BTCUSDT", i, "100") for i in range(3)]
+    # 5 bars: with max 1 new entry per decision cycle + next-bar fills, the two symbols open on
+    # successive cycles, so both are open by the end.
+    eth = [_k("ETHUSDT", i, "100") for i in range(5)]
+    btc = [_k("BTCUSDT", i, "100") for i in range(5)]
     result = runner.run({"ETHUSDT": eth, "BTCUSDT": btc})
     assert result.opened == 2

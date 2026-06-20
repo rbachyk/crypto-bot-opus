@@ -52,11 +52,25 @@ select = ["E", "F", "I", "B", "UP", "N", "SIM", "RUF"]
 # FastAPI uses `Depends()` in argument defaults as its idiomatic DI pattern.
 "src/crypto_trading_bot/dashboard/app.py" = ["B008"]
 "src/crypto_trading_bot/dashboard/auth.py" = ["B008"]
+# Candidate/ML field names use the spec's exact `_R` suffixes (e.g. `ml_expected_R`, `MFE_R`,
+# `realized_R_after_fees_slippage_funding`); keep them verbatim (CLAUDE.md §11-§12).
+"src/crypto_trading_bot/scoring/hybrid_score.py" = ["N815"]
+"src/crypto_trading_bot/signals/candidates.py" = ["N815"]
+"src/crypto_trading_bot/ml/candidate_dataset.py" = ["N815"]
+"src/crypto_trading_bot/db/models.py" = ["N815"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "src"]
 addopts = "-q"
+# Markers let `uv run pytest -m 'not slow'` run the fast critical suite (CLAUDE.md §18, C2-5).
+markers = [
+    "slow: end-to-end / large backtests that are too slow for the fast critical suite",
+    "unit: fast, isolated unit tests",
+    "integration: cross-module integration tests",
+    "dashboard: dashboard / FastAPI route tests",
+    "networkless: explicitly asserts no external network is used",
+]
 
 [tool.mypy]
 python_version = "3.11"

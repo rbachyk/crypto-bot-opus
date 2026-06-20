@@ -265,6 +265,7 @@ def test_experiment_run_rejects_bad_config(fresh_db: Database) -> None:
     assert bad_json.status_code == 400
 
 
+@pytest.mark.slow
 def test_experiment_sweep_fans_out(fresh_db: Database) -> None:
     client = _client(fresh_db)
     resp = client.post(
@@ -379,6 +380,7 @@ def test_suite_experiment_runs_via_executor(fresh_db: Database) -> None:
         assert exp.oos_passed in (True, False)
 
 
+@pytest.mark.slow
 def test_suites_run_route_fans_out(fresh_db: Database) -> None:
     client = _client(fresh_db)
     resp = client.post("/experiments/suites/run?symbols=BTCUSDT", auth=AUTH)
@@ -398,6 +400,7 @@ def test_suites_run_requires_auth(fresh_db: Database) -> None:
 # --- screen-then-combine (anti-exponential) ----------------------------------
 
 
+@pytest.mark.slow
 def test_variants_screen_route_fans_out_and_tags_each_run(fresh_db: Database) -> None:
     from crypto_trading_bot.strategies.suites import all_variants
 
@@ -415,6 +418,7 @@ def test_variants_screen_route_fans_out_and_tags_each_run(fresh_db: Database) ->
     assert all(r["family"] in {"trend", "range", "breakout"} for r in screened)
 
 
+@pytest.mark.slow
 def test_screen_keeps_suites_bounded(fresh_db: Database) -> None:
     client = _client(fresh_db)
     # No screens yet → no viable set, suites fall back to the per-family cap.
@@ -430,6 +434,7 @@ def test_screen_keeps_suites_bounded(fresh_db: Database) -> None:
     assert len(after["suites"]) <= 2**3
 
 
+@pytest.mark.slow
 def test_suites_run_is_bounded_by_top(fresh_db: Database) -> None:
     client = _client(fresh_db)
     client.post("/experiments/variants/screen?symbols=BTCUSDT", auth=AUTH)
@@ -567,6 +572,7 @@ def test_pause_route_requires_auth(fresh_db: Database) -> None:
     assert _client(fresh_db).post("/experiments/pause").status_code == 401
 
 
+@pytest.mark.slow
 def test_paused_worker_holds_jobs_until_resumed(fresh_db: Database) -> None:
     settings = make_settings()
     inst = settings.bot_instance_id
@@ -587,6 +593,7 @@ def test_paused_worker_holds_jobs_until_resumed(fresh_db: Database) -> None:
     assert _status(fresh_db, inst, run_id) == "completed"  # ran to completion after resume
 
 
+@pytest.mark.slow
 def test_boot_restores_pause_and_holds_recovered_jobs(fresh_db: Database) -> None:
     from crypto_trading_bot.db.repositories import BotControlStateRepository
 
@@ -727,6 +734,7 @@ def test_default_fetch_caches_per_symbol_window(monkeypatch: pytest.MonkeyPatch)
     ej._kline_cache.clear()
 
 
+@pytest.mark.slow
 def test_serial_worker_runs_queued_jobs(fresh_db: Database) -> None:
     # The non-inline scheduler runs queued jobs through its background worker, in order.
     settings = make_settings()

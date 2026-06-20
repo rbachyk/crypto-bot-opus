@@ -3,19 +3,29 @@
 ENV_FILE ?= .env.opus
 COMPOSE  := docker compose --env-file $(ENV_FILE)
 
-.PHONY: help test lint typecheck check build up down ps logs migrate health backup restore gate-a tools
+.PHONY: help test test-fast test-slow lint typecheck check quality secret-scan build up down ps logs migrate health backup restore gate-a tools
 
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
 # --- local dev ---------------------------------------------------------------
-test:       ## run the test suite
-	pytest
+test:       ## run the full test suite
+	uv run pytest
+test-fast:  ## run the fast critical suite (excludes @pytest.mark.slow)
+	uv run pytest -m 'not slow'
+test-slow:  ## run only the slow tests
+	uv run pytest -m slow
 lint:       ## ruff lint
-	ruff check .
+	uv run ruff check .
 typecheck:  ## mypy
-	mypy src
-check: lint typecheck test  ## lint + types + tests
+	uv run mypy src
+quality:    ## ruff + mypy + fast tests (the pre-commit gate, CLAUDE.md §18)
+	uv run ruff check .
+	uv run mypy src
+	uv run pytest -m 'not slow'
+check: lint typecheck test  ## lint + types + full tests
+secret-scan: ## fail if real secrets are in packageable files (run before packaging an archive)
+	uv run python scripts/preflight_secret_scan.py
 
 # --- VPS deployment (docker compose) -----------------------------------------
 build:      ## build images

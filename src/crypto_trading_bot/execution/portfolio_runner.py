@@ -1,29 +1,44 @@
-"""Multi-pair paper runner — exercises the breakeven-aware open-risk budget end-to-end.
+"""Multi-symbol paper runner - timestamp-aligned, no-lookahead, ranked-candidate allocation.
 
-The single-symbol :class:`TradingRunner` calls the per-trade risk engine directly and holds one
-position, so it can never demonstrate the portfolio open-risk budget. This runner drives several
-symbols at once through the **centralized** :class:`PortfolioRiskManager`, holding one
-:class:`SimulatedBroker` per symbol, and — crucially — it manages **stop-to-breakeven**:
+This runner drives a *basket* of symbols through the **signal → scoring → portfolio risk →
+executor** path, holding one :class:`SimulatedBroker` per symbol and the centralized
+:class:`PortfolioRiskManager`. Three correctness properties define it (CLAUDE.md §8, §11):
 
-* each step it resolves exits, then moves a winning position's stop to breakeven once it has run
-  ``be_trigger_r`` R in its favour (via :func:`apply_breakeven_stop`);
-* it then rebuilds :class:`PortfolioState` from every open position's *current* stop using
-  :meth:`OpenPositionRisk.from_stop`, so a position trailed to BE reports **zero** remaining
-  risk and stops consuming the at-risk slot / risk budget;
-* new entries on flat symbols are gated by the portfolio manager against that live state.
+1. **No same-bar entry.** A signal computed from a *closed* candle at time ``t`` is stored as a
+   pending order and filled no earlier than that symbol's **next** candle open. A candidate can
+   never be both generated and filled on the same bar (the old runner entered at the signal bar's
+   close - optimistic lookahead).
+2. **Timestamp-aligned replay.** Symbols are replayed by event time via
+   :class:`~crypto_trading_bot.backtest.timestamp_replay.TimestampReplay`, not by array index, so
+   symbols with different launch dates or gaps are never silently misaligned, and a symbol is
+   inactive until it is past warmup.
+3. **Ranked allocation, not first-valid.** Each decision cycle, candidates from *all* flat active
+   symbols are collected, hard-gated, scored (:mod:`crypto_trading_bot.scoring`) and ranked; only
+   the top ``max_new_positions_per_decision_cycle`` are submitted (a rolling 15-minute cap also
+   applies). The portfolio risk manager keeps final authority at fill time.
 
-So a winner moved to breakeven frees room for another pair to open — the behaviour the
-open-risk budget was built for. Paper only: no real orders. Deterministic given its inputs.
+It also manages stop-to-breakeven so a winner trailed to BE reports zero remaining risk and frees
+the at-risk budget for another pair. Paper only: no real orders. Deterministic given its inputs.
+
+Threshold gating (``rules_score >= 0.62`` / ``final_score >= 0.66``) is **off by default here**
+because the cross-sectional feature pipeline that produces real component scores is built in a later
+phase; until then the ranking + per-cycle cap are the active behaviour change, and the standalone
+allocator in :mod:`crypto_trading_bot.signals.candidates` is what enforces the full thresholds (and
+is unit-tested as such). Turn it on via ``enforce_score_thresholds=True``.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 from crypto_trading_bot.backtest.models import BacktestTrade
+from crypto_trading_bot.backtest.timestamp_replay import TimestampReplay
+from crypto_trading_bot.db.base import new_id
 from crypto_trading_bot.domain.enums import PositionSide, TradingMode
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.broker import SimulatedBroker
@@ -35,9 +50,13 @@ from crypto_trading_bot.portfolio.risk_manager import (
 )
 from crypto_trading_bot.risk.models import AccountState, MarketConditions, TradeProposal
 from crypto_trading_bot.safety.ownership import build_client_order_id
-from crypto_trading_bot.strategies.base import Strategy
+from crypto_trading_bot.scoring.rules_score import ScoreComponents
+from crypto_trading_bot.signals.candidates import CandidateSignal, rank_and_select
+from crypto_trading_bot.strategies.base import Signal, Strategy
 
 _ZERO = Decimal("0")
+_ONE = Decimal("1")
+_THREE = Decimal("3")
 
 # Called with the fraction (0..1) of bars processed, to drive a live progress bar.
 ProgressCallback = Callable[[float], None]
@@ -51,7 +70,7 @@ def apply_breakeven_stop(
     """Move a winning position's stop to breakeven once it has run ``trigger_r`` R. Returns moved.
 
     The stop is only ever tightened to the entry (never loosened), and only when unrealized gain
-    reaches ``trigger_r * risk_per_unit``. After this the position is *out of risk* — its
+    reaches ``trigger_r * risk_per_unit``. After this the position is *out of risk* - its
     :meth:`OpenPositionRisk.from_stop` contribution becomes zero.
     """
     if position.risk_per_unit <= 0 or trigger_r <= 0:
@@ -71,6 +90,15 @@ def apply_breakeven_stop(
 
 
 @dataclass
+class _PendingEntry:
+    """A selected candidate waiting to fill at the symbol's next candle open (next-bar timing)."""
+
+    symbol: str
+    signal: Signal
+    decision_time: datetime
+
+
+@dataclass
 class PortfolioRunResult:
     symbols: list[str]
     bars: int = 0
@@ -79,6 +107,8 @@ class PortfolioRunResult:
     breakeven_moves: int = 0
     rejected: int = 0
     rejections_by_reason: dict[str, int] = field(default_factory=dict)
+    candidates_generated: int = 0
+    candidates_hard_rejected: int = 0
     starting_equity: Decimal = Decimal("100")
     ending_equity: Decimal = Decimal("100")
     realized_pnl: Decimal = _ZERO
@@ -94,6 +124,8 @@ class PortfolioRunResult:
             "breakeven_moves": self.breakeven_moves,
             "rejected": self.rejected,
             "rejections_by_reason": dict(self.rejections_by_reason),
+            "candidates_generated": self.candidates_generated,
+            "candidates_hard_rejected": self.candidates_hard_rejected,
             "starting_equity": str(self.starting_equity),
             "ending_equity": str(self.ending_equity),
             "realized_pnl": str(self.realized_pnl),
@@ -101,7 +133,7 @@ class PortfolioRunResult:
 
 
 class PortfolioPaperRunner:
-    """Drive aligned multi-symbol candle streams through the portfolio risk manager. Paper only."""
+    """Timestamp-aligned, no-lookahead, ranked multi-symbol paper runner. Paper only."""
 
     def __init__(
         self,
@@ -113,6 +145,9 @@ class PortfolioPaperRunner:
         be_trigger_r: Decimal = Decimal("1.0"),
         market: MarketConditions | None = None,
         max_holding_bars: int | None = None,
+        max_new_positions_per_decision_cycle: int = 1,
+        max_new_positions_per_15m: int = 2,
+        enforce_score_thresholds: bool = False,
     ) -> None:
         self.manager = manager
         self.strategies = strategies
@@ -120,6 +155,9 @@ class PortfolioPaperRunner:
         self.starting_equity = starting_equity
         self.be_trigger_r = be_trigger_r
         self.market = market or MarketConditions()
+        self.max_per_cycle = max_new_positions_per_decision_cycle
+        self.max_per_15m = max_new_positions_per_15m
+        self.enforce_score_thresholds = enforce_score_thresholds
         self.brokers: dict[str, SimulatedBroker] = {
             symbol: SimulatedBroker(max_holding_bars=max_holding_bars) for symbol in strategies
         }
@@ -133,87 +171,184 @@ class PortfolioPaperRunner:
         stats_cb: StatsCallback | None = None,
     ) -> PortfolioRunResult:
         symbols = list(candles_by_symbol)
-        n = min(len(candles_by_symbol[s]) for s in symbols)
+        warmup = {s: max(1, self.strategies[s].warmup) for s in symbols}
+        replay = TimestampReplay(candles_by_symbol, warmup_bars=warmup)
+        timeline = replay.timeline()
+        n = len(timeline)
         result = PortfolioRunResult(
             symbols=symbols,
             starting_equity=self.starting_equity,
             ending_equity=self.starting_equity,
         )
-        # Report progress at ~1% granularity (cheap; the callback throttles DB writes itself).
-        step = max(1, n // 100)
+        step_every = max(1, n // 100)
+        pending: dict[str, _PendingEntry] = {}
+        # Decision timestamps that produced a pending entry, for the rolling 15-minute cap.
+        recent_entry_times: deque[datetime] = deque()
 
-        for i in range(n):
-            if i % step == 0:
+        for idx, t in enumerate(timeline):
+            if idx % step_every == 0:
                 if progress_cb is not None:
-                    progress_cb(i / n)
-                if stats_cb is not None:  # live partial stats (closed trades so far + realized)
+                    progress_cb(idx / n)
+                if stats_cb is not None:
                     stats_cb(len(result.trades), result.realized_pnl)
-            # A) resolve exits, then move winners to breakeven.
+
+            touched: set[str] = set()  # symbols opened/closed this timestamp → skip new signals
+
+            # A) Fill pending entries at this candle's open (next-bar), gated by portfolio risk.
+            for symbol in symbols:
+                entry = pending.get(symbol)
+                if entry is None:
+                    continue
+                candle = replay.candle_at(symbol, t)
+                if candle is None or candle.open_time <= entry.decision_time:
+                    continue  # not yet at/after the decision symbol's next candle
+                del pending[symbol]
+                if self.brokers[symbol].has_position():
+                    continue
+                if self._try_open(symbol, entry.signal, candle, result):
+                    touched.add(symbol)
+
+            # B) Resolve exits on this candle, then C) move winners to breakeven.
             for symbol in symbols:
                 broker = self.brokers[symbol]
-                candle = candles_by_symbol[symbol][i]
-                if broker.has_position():
-                    resolution = broker.resolve_exit(candle, i)
-                    if resolution is not None:
-                        pos = broker.position
-                        closed = broker.close_position(resolution, bar_index=i)
-                        self._equity += closed.net_pnl
-                        result.realized_pnl += closed.net_pnl
-                        result.closed += 1
-                        if pos is not None:
-                            result.trades.append(self._to_trade(symbol, pos, closed, candle))
-                if (
-                    broker.has_position()
-                    and broker.position is not None
-                    and apply_breakeven_stop(
-                        broker.position, candle.close, trigger_r=self.be_trigger_r
-                    )
+                candle = replay.candle_at(symbol, t)
+                if candle is None or not broker.has_position():
+                    continue
+                resolution = broker.resolve_exit(candle, idx)
+                if resolution is not None:
+                    pos = broker.position
+                    closed = broker.close_position(resolution, bar_index=idx)
+                    self._equity += closed.net_pnl
+                    result.realized_pnl += closed.net_pnl
+                    result.closed += 1
+                    touched.add(symbol)
+                    if pos is not None:
+                        result.trades.append(self._to_trade(symbol, pos, closed, candle))
+                elif apply_breakeven_stop(
+                    broker.position, candle.close, trigger_r=self.be_trigger_r  # type: ignore[arg-type]
                 ):
                     result.breakeven_moves += 1
 
-            # B) entries for flat symbols, gated by the portfolio open-risk budget.
-            for symbol in symbols:
-                broker = self.brokers[symbol]
-                if broker.has_position():
-                    continue
-                candle = candles_by_symbol[symbol][i]
-                strat = self.strategies[symbol]
-                if (i + 1) < strat.warmup:
-                    continue
-                signal = strat.evaluate(candles_by_symbol[symbol][: i + 1])
-                if not signal.is_entry or signal.stop_loss is None:
-                    continue
-                proposal = TradeProposal.from_signal(
-                    signal,
-                    symbol=symbol,
-                    entry_price=candle.close,
-                    strategy_name=strat.name,
-                )
-                decision = self.manager.evaluate(
-                    proposal,
-                    account=self._account_state(),
-                    trading_mode=self.trading_mode,
-                    market=self.market,
-                    portfolio=self._portfolio_state(),
-                )
-                if decision.approved and decision.decision.approved_quantity is not None:
-                    intent = self._intent(
-                        symbol, signal, candle, decision.decision.approved_quantity, i
-                    )
-                    broker.open_position(intent, bar_index=i, when=candle.open_time)
-                    result.opened += 1
-                else:
-                    result.rejected += 1
-                    reason = (
-                        decision.decision.reason.value if decision.decision.reason else "unknown"
-                    )
-                    result.rejections_by_reason[reason] = (
-                        result.rejections_by_reason.get(reason, 0) + 1
-                    )
+            # D) Collect candidates from flat active symbols, rank, and queue the top one(s).
+            self._collect_and_queue(
+                replay, t, touched, pending, recent_entry_times, result
+            )
 
         result.bars = n
         result.ending_equity = self._equity
         return result
+
+    # ------------------------------------------------------- candidate cycle
+    def _collect_and_queue(
+        self,
+        replay: TimestampReplay,
+        t: datetime,
+        touched: set[str],
+        pending: dict[str, _PendingEntry],
+        recent_entry_times: deque[datetime],
+        result: PortfolioRunResult,
+    ) -> None:
+        candidates: list[CandidateSignal] = []
+        signal_by_id: dict[str, tuple[str, Signal]] = {}
+        for symbol in replay.symbols:
+            if symbol in touched or symbol in pending:
+                continue
+            if self.brokers[symbol].has_position() or not replay.is_active(symbol, t):
+                continue
+            history = replay.history_until(symbol, t)
+            strat = self.strategies[symbol]
+            signal = strat.evaluate(history)
+            if not signal.is_entry or signal.stop_loss is None:
+                continue
+            candidate = self._to_candidate(symbol, signal, history[-1], strat)
+            candidates.append(candidate)
+            signal_by_id[candidate.candidate_id] = (symbol, signal)
+            result.candidates_generated += 1
+
+        if not candidates:
+            return
+
+        # Rolling 15-minute cap: how many more new entries may be initiated at this decision time.
+        cutoff = t - timedelta(minutes=15)
+        while recent_entry_times and recent_entry_times[0] < cutoff:
+            recent_entry_times.popleft()
+        slots_15m = max(0, self.max_per_15m - len(recent_entry_times))
+        max_new = min(self.max_per_cycle, slots_15m)
+
+        selection = rank_and_select(
+            candidates,
+            max_new=max_new,
+            ml_available=False,
+            enforce_thresholds=self.enforce_score_thresholds,
+        )
+        result.candidates_hard_rejected += sum(
+            1 for c in selection.rejected if c.hard_rejection_reason is not None
+        )
+        for candidate in selection.selected:
+            symbol, signal = signal_by_id[candidate.candidate_id]
+            pending[symbol] = _PendingEntry(symbol=symbol, signal=signal, decision_time=t)
+            recent_entry_times.append(t)
+
+    def _to_candidate(
+        self, symbol: str, signal: Signal, candle: Kline, strat: Strategy
+    ) -> CandidateSignal:
+        """Build a decision-time candidate.
+
+        Component scores are best-effort until the cross-sectional feature pipeline lands; ``rr`` is
+        derived from the planned RR so ranking already carries some signal."""
+        entry = candle.close
+        planned_rr = _planned_rr(signal, entry)
+        rr_component = _clamp01((planned_rr - _ONE) / _THREE) if planned_rr is not None else None
+        components = ScoreComponents(
+            rr=rr_component if rr_component is not None else Decimal("0.5"),
+        )
+        risk_pct = None
+        if signal.stop_loss is not None and entry > 0:
+            risk_pct = abs(entry - signal.stop_loss) / entry
+        return CandidateSignal(
+            candidate_id=new_id(),
+            timestamp=candle.open_time,
+            symbol=symbol,
+            strategy_module=strat.name,
+            direction=signal.type,
+            entry_reference_price=entry,
+            stop_loss=signal.stop_loss,
+            take_profit=signal.take_profit,
+            planned_rr=planned_rr,
+            risk_distance_pct=risk_pct,
+            active_regime=signal.regime,
+            components=components,
+            feature_snapshot=dict(signal.features),
+        )
+
+    def _try_open(
+        self, symbol: str, signal: Signal, candle: Kline, result: PortfolioRunResult
+    ) -> bool:
+        """Submit the (next-bar) entry to portfolio risk and open it if approved. Returns opened."""
+        proposal = TradeProposal.from_signal(
+            signal,
+            symbol=symbol,
+            entry_price=candle.open,
+            strategy_name=self.strategies[symbol].name,
+        )
+        decision = self.manager.evaluate(
+            proposal,
+            account=self._account_state(),
+            trading_mode=self.trading_mode,
+            market=self.market,
+            portfolio=self._portfolio_state(),
+        )
+        if decision.approved and decision.decision.approved_quantity is not None:
+            intent = self._intent(symbol, signal, candle, decision.decision.approved_quantity)
+            self.brokers[symbol].open_position(
+                intent, bar_index=0, when=candle.open_time
+            )
+            result.opened += 1
+            return True
+        result.rejected += 1
+        reason = decision.decision.reason.value if decision.decision.reason else "unknown"
+        result.rejections_by_reason[reason] = result.rejections_by_reason.get(reason, 0) + 1
+        return False
 
     # -------------------------------------------------------------- helpers
     def _portfolio_state(self) -> PortfolioState:
@@ -275,17 +410,37 @@ class PortfolioPaperRunner:
         )
 
     def _intent(
-        self, symbol: str, signal: Any, candle: Kline, quantity: Decimal, index: int
+        self, symbol: str, signal: Signal, candle: Kline, quantity: Decimal
     ) -> OrderIntent:
+        assert signal.stop_loss is not None  # only entry signals (stop present) reach here
         return OrderIntent(
-            client_order_id=build_client_order_id("CBOT_OPUS", f"{symbol}-{index}"),
+            client_order_id=build_client_order_id(
+                "CBOT_OPUS", f"{symbol}-{candle.open_time:%Y%m%d%H%M%S}"
+            ),
             symbol=symbol,
             side=PositionSide(signal.type.value),
             order_type="market",
             quantity=quantity,
-            reference_price=candle.close,
+            reference_price=candle.open,  # next-bar fill: entry references THIS candle's open
             stop_loss=signal.stop_loss,
             take_profit=signal.take_profit,
             strategy_name=self.strategies[symbol].name,
             rationale=signal.rationale,
         )
+
+
+def _planned_rr(signal: Signal, entry: Decimal) -> Decimal | None:
+    if signal.stop_loss is None or signal.take_profit is None:
+        return None
+    risk = abs(entry - signal.stop_loss)
+    if risk <= 0:
+        return None
+    return abs(signal.take_profit - entry) / risk
+
+
+def _clamp01(value: Decimal) -> Decimal:
+    if value < _ZERO:
+        return _ZERO
+    if value > _ONE:
+        return _ONE
+    return value
