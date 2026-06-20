@@ -1,0 +1,399 @@
+"""Research workflow step implementations (P2B) - reuse the P2A building blocks, write artifacts.
+
+Each step reads the run's inputs (or prior artifacts), does its work using
+the existing data/scoring building blocks, writes its artifact(s) under
+``data/research_runs/<run_id>/``, and returns a :class:`StepResult`. Steps never place orders, start
+demo/mainnet, or fetch private account data - research-only, local files only (CLAUDE.md §9, P2B).
+
+The heavy candidate-generation runs the multi-timeframe runner once and writes both
+``candidate_events.csv`` and the full ``candidate_dataset_report.json``; the later gate/diagnostic
+steps slice that report so they stay cheap and independent across API requests.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+from crypto_trading_bot.alpha import PRODUCTION_MODULES
+from crypto_trading_bot.data.historical_csv import aggregate_quality, load_directory
+from crypto_trading_bot.data.timeframes import build_timeframes
+from crypto_trading_bot.data.universe import build_universe, load_fallback_universe
+from crypto_trading_bot.domain.enums import TradingMode
+from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
+from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
+from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner
+from crypto_trading_bot.ml.candidate_dataset import candidate_to_event
+from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
+from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
+from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
+from crypto_trading_bot.research.workflow import WorkflowRun, WorkflowStep
+from crypto_trading_bot.risk.config import RiskConfig
+from crypto_trading_bot.risk.engine import RiskEngine
+from crypto_trading_bot.scoring.diagnostics import (
+    ml_readiness,
+    outcome_bucket_report,
+    score_bucket_report,
+    timeframe_data_quality,
+    validate_outcome_labels,
+)
+from crypto_trading_bot.signals.candidates import SelectionStatus
+from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
+
+D = Decimal
+_T0 = datetime(2024, 1, 1, tzinfo=UTC)
+_REPORT_FILE = "candidate_dataset_report.json"
+
+
+@dataclass
+class StepResult:
+    passed: bool
+    summary: dict[str, object] = field(default_factory=dict)
+    artifacts: dict[str, str] = field(default_factory=dict)  # name -> filename
+    gate_results: dict[str, object] = field(default_factory=dict)
+    selected_symbols: list[str] = field(default_factory=list)
+    error: str | None = None
+
+
+@dataclass
+class StepContext:
+    """Execution config: where artifacts go and how big the synthetic universe is (offline only)."""
+
+    artifacts_dir: Path
+    synthetic_bars: int = 7500
+    synthetic_symbols: int = 5
+
+
+class _AlwaysLong(Strategy):
+    name = "always_long"
+
+    @property
+    def warmup(self) -> int:
+        return 1
+
+    def evaluate(self, history: Sequence[Kline]) -> Signal:
+        p = history[-1].close
+        return Signal(SignalType.long, stop_loss=p * D("0.98"), take_profit=p * D("1.06"))
+
+
+# --------------------------------------------------------------- data sources
+def _synthetic_1m(symbol: str, n: int, drift: float) -> list[Kline]:
+    out: list[Kline] = []
+    p = 100.0
+    for i in range(n):
+        nxt = p * (1 + drift)
+        t = _T0 + timedelta(minutes=i)
+        out.append(
+            Kline(
+                exchange=Exchange.bybit, symbol=symbol, timeframe=Timeframe.m1,
+                open_time=t, close_time=t + timedelta(minutes=1),
+                open=D(str(round(p, 4))), high=D(str(round(max(p, nxt) * 1.0003, 4))),
+                low=D(str(round(min(p, nxt) * 0.9997, 4))), close=D(str(round(nxt, 4))),
+                volume=D(str(1 + i % 10)), turnover=D("100"),
+            )
+        )
+        p = nxt
+    return out
+
+
+def _synthetic_symbols(n: int) -> list[str]:
+    return [f"SYN{i:03d}USDT" for i in range(n)]
+
+
+def _synthetic_universe(ctx: StepContext) -> dict[str, list[Kline]]:
+    drifts = [0.0008, 0.0002, 0.0, -0.0002, -0.0006, 0.0005, -0.0003]
+    syms = _synthetic_symbols(ctx.synthetic_symbols)
+    return {
+        s: _synthetic_1m(s, ctx.synthetic_bars, drifts[i % len(drifts)])
+        for i, s in enumerate(syms)
+    }
+
+
+def _load_candles(run: WorkflowRun, ctx: StepContext) -> dict[str, list[Kline]]:
+    """Selected-universe 1m candles (real CSV if input_data_path given, else synthetic)."""
+    if run.input_data_path:
+        symbols = run.selected_symbols or load_fallback_universe()[: run.universe_size]
+        results = load_directory(Path(run.input_data_path), symbols)
+        return {s: r.candles for s, r in results.items() if r.candles}
+    universe = _synthetic_universe(ctx)
+    if run.selected_symbols:
+        return {s: universe[s] for s in run.selected_symbols if s in universe}
+    return universe
+
+
+def _write_json(ctx: StepContext, run: WorkflowRun, name: str, payload: object) -> str:
+    run_dir = ctx.artifacts_dir / run.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / name).write_text(json.dumps(payload, indent=2, default=str))
+    return name
+
+
+def _read_report(ctx: StepContext, run: WorkflowRun) -> dict[str, object]:
+    return json.loads((ctx.artifacts_dir / run.run_id / _REPORT_FILE).read_text())
+
+
+# ------------------------------------------------------------------- steps
+def step_data_validation(run: WorkflowRun, ctx: StepContext) -> StepResult:
+    if run.input_data_path:
+        symbols = [s for s in (run.selected_symbols or load_fallback_universe())]
+        results = load_directory(
+            Path(run.input_data_path), symbols, start=None, end=None
+        )
+        report = aggregate_quality({s: r.quality for s, r in results.items()})
+        passed = bool(report["eligible_symbols"])
+    else:
+        universe = _synthetic_universe(ctx)
+        report = {
+            "source": "synthetic", "total_symbols_found": len(universe),
+            "eligible_symbols": len(universe), "rejected_symbols": 0,
+            "symbols_with_gaps": [], "symbols_with_invalid_rows": [],
+        }
+        passed = True
+    name = _write_json(ctx, run, "historical_quality_report.json", report)
+    return StepResult(
+        passed=passed,
+        summary={
+            "eligible_symbols": report["eligible_symbols"],
+            "historical_data_quality_passed": not report.get("symbols_with_invalid_rows"),
+        },
+        artifacts={"historical_quality_report": name},
+        gate_results={
+            "historical_data_quality_passed": not report.get("symbols_with_invalid_rows"),
+            "eligible_symbols": report["eligible_symbols"],
+        },
+    )
+
+
+def step_universe_selection(run: WorkflowRun, ctx: StepContext) -> StepResult:
+    if run.input_data_path:
+        symbols = load_fallback_universe()
+        results = load_directory(Path(run.input_data_path), symbols)
+        selection = build_universe(
+            {s: r.quality for s, r in results.items()}, size=run.universe_size
+        )
+        selected = selection.selected
+    else:
+        selected = list(_synthetic_universe(ctx))[: run.universe_size]
+    payload = {"selected": selected, "selected_universe_size": len(selected)}
+    name = _write_json(ctx, run, "universe_50.json", payload)
+    return StepResult(
+        passed=bool(selected),
+        summary={"selected_universe_size": len(selected)},
+        artifacts={"universe_50": name},
+        gate_results={"selected_universe_size": len(selected)},
+        selected_symbols=selected,
+    )
+
+
+def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext) -> StepResult:
+    candles = _load_candles(run, ctx)
+    frames = build_timeframes(candles)
+    quality = timeframe_data_quality(frames)
+    name = _write_json(ctx, run, "timeframe_quality_report.json", quality)
+    return StepResult(
+        passed=bool(frames),
+        summary={
+            "symbols_built": len(frames),
+            "warmed": len(quality["symbols_with_sufficient_warmup"]),  # type: ignore[arg-type]
+        },
+        artifacts={"timeframe_quality_report": name},
+    )
+
+
+def step_candidate_generation(run: WorkflowRun, ctx: StepContext) -> StepResult:
+    candles = _load_candles(run, ctx)
+    symbols = list(candles)
+    sink = ListCandidateSink()
+    runner = PortfolioPaperRunner(
+        manager=_manager(symbols), strategies={s: _AlwaysLong() for s in symbols},
+        trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
+        regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
+    )
+    runner.run_multi_timeframe(candles)
+
+    run_dir = ctx.artifacts_dir / run.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _export_csv(sink, run_dir / "candidate_events.csv")
+    report = _build_report(run, sink, candles)
+    _write_json(ctx, run, _REPORT_FILE, report)
+    return StepResult(
+        passed=bool(sink.recorded),
+        summary={
+            "total_candidates": report["total_candidates"],
+            "executed_selected_candidates": report["executed_selected_candidates"],
+        },
+        artifacts={"candidate_events": "candidate_events.csv"},
+    )
+
+
+def step_dataset_evidence_gate(run: WorkflowRun, ctx: StepContext) -> StepResult:
+    report = _read_report(ctx, run)
+    labels = report["outcome_label_validation"]
+    passed = bool(report["total_candidates"]) and bool(labels["label_leakage_check_passed"])  # type: ignore[index]
+    gate = {
+        "total_candidates": report["total_candidates"],
+        "selected_candidates": report["selected_candidates"],
+        "executed_selected_candidates": report["executed_selected_candidates"],
+        "candidates_with_outcome_labels": report["candidates_with_outcome_labels"],
+        "date_range_days": report["date_range_days"],
+        "label_leakage_check_passed": labels["label_leakage_check_passed"],  # type: ignore[index]
+    }
+    return StepResult(
+        passed=passed, summary=gate, artifacts={"candidate_dataset_report": _REPORT_FILE},
+        gate_results=gate,
+    )
+
+
+def step_threshold_diagnostics(run: WorkflowRun, ctx: StepContext) -> StepResult:
+    report = _read_report(ctx, run)
+    diagnostics = {
+        "score_distribution": report["score_distribution"],
+        "setup_quality_distribution": report["setup_quality_distribution"],
+        "regime_confidence_distribution": report["regime_confidence_distribution"],
+        "score_bucket_outcome_metrics": report["score_bucket_outcome_metrics"],
+        "note": "diagnostic only - thresholds are NOT tuned on this",
+    }
+    name = _write_json(ctx, run, "threshold_diagnostics.json", diagnostics)
+    return StepResult(
+        passed=True, summary={"buckets": len(report["score_distribution"])},  # type: ignore[arg-type]
+        artifacts={"threshold_diagnostics": name},
+    )
+
+
+def step_ml_readiness_gate(run: WorkflowRun, ctx: StepContext) -> StepResult:
+    report = _read_report(ctx, run)
+    readiness = report["ml_readiness"]
+    name = _write_json(ctx, run, "ml_readiness_report.json", readiness)
+    return StepResult(
+        passed=True,  # the gate step itself ran; ml_ready (below) governs ML_TRAINING's lock
+        summary={"ml_ready": readiness["ml_ready"], "ml_blockers": readiness["ml_blockers"]},  # type: ignore[index]
+        artifacts={"ml_readiness_report": name},
+        gate_results={
+            "ml_ready": readiness["ml_ready"],  # type: ignore[index]
+            "ml_blockers": readiness["ml_blockers"],  # type: ignore[index]
+        },
+    )
+
+
+EXECUTORS = {
+    WorkflowStep.data_validation: step_data_validation,
+    WorkflowStep.universe_selection: step_universe_selection,
+    WorkflowStep.multi_timeframe_build: step_multi_timeframe_build,
+    WorkflowStep.candidate_generation: step_candidate_generation,
+    WorkflowStep.dataset_evidence_gate: step_dataset_evidence_gate,
+    WorkflowStep.threshold_diagnostics: step_threshold_diagnostics,
+    WorkflowStep.ml_readiness_gate: step_ml_readiness_gate,
+}
+
+
+def execute(step: WorkflowStep, run: WorkflowRun, ctx: StepContext) -> StepResult:
+    """Execute an implemented step; never called for the future disabled (ML/trading) steps."""
+    executor = EXECUTORS.get(step)
+    if executor is None:
+        return StepResult(passed=False, error=f"step_not_implemented: {step.value}")
+    try:
+        return executor(run, ctx)
+    except Exception as exc:
+        return StepResult(passed=False, error=f"{type(exc).__name__}: {exc}")
+
+
+# --------------------------------------------------------------- helpers
+def _manager(symbols: list[str]) -> PortfolioRiskManager:
+    from dataclasses import replace
+
+    reg = build_symbol_registry(symbols=symbols)
+    modes = frozenset({TradingMode.backtest})
+    for s in symbols:
+        cfg = reg.get(s)
+        if cfg is not None:
+            reg.upsert(replace(cfg, enabled=True, allowed_trading_modes=modes))
+    return PortfolioRiskManager(
+        reg, engine=RiskEngine(RiskConfig(max_open_positions=9)),
+        config=PortfolioRiskConfig(
+            max_total_positions=9, max_total_open_positions=9,
+            max_total_risk_pct=D("9"), max_correlated_risk_pct=D("9"),
+        ),
+    )
+
+
+def _build_report(
+    run: WorkflowRun, sink: ListCandidateSink, candles_1m: dict[str, list[Kline]]
+) -> dict[str, object]:
+    recorded = sink.recorded
+    outcomes = sink.outcomes
+    selected = [c for c in recorded if c.selection_status == SelectionStatus.selected.value]
+    executed = [c for c in selected if c.candidate_id in outcomes]
+    score_report = score_bucket_report(recorded)
+    labels = validate_outcome_labels(recorded, outcomes)
+    eligible_symbols = run.universe_size if run.input_data_path else len(candles_1m)
+    date_range_days = _date_range_days(run, candles_1m)
+    readiness = ml_readiness(
+        total_candidates=len(recorded),
+        executed_selected_candidates=len(executed),
+        candidates_with_outcome_labels=len(outcomes),
+        eligible_symbols=eligible_symbols,
+        date_range_days=date_range_days,
+        label_leakage_check_passed=bool(labels["label_leakage_check_passed"]),
+        historical_data_quality_passed=True,
+    )
+    return {
+        "total_candidates": len(recorded),
+        "selected_candidates": len(selected),
+        "rejected_candidates": sum(
+            1 for c in recorded if c.selection_status.startswith("rejected")
+        ),
+        "executed_selected_candidates": len(executed),
+        "candidates_with_outcome_labels": len(outcomes),
+        "candidate_count_by_symbol": dict(Counter(c.symbol for c in recorded)),
+        "candidate_count_by_strategy_module": dict(Counter(c.strategy_module for c in recorded)),
+        "candidate_count_by_active_regime": dict(score_report.by_regime),
+        "selected_count_by_active_regime": dict(score_report.selected_by_regime),
+        "rejection_reason_counts": dict(score_report.rejections_by_reason),
+        "score_distribution": dict(score_report.by_bucket),
+        "setup_quality_distribution": dict(score_report.setup_quality_buckets),
+        "regime_confidence_distribution": dict(score_report.regime_confidence_buckets),
+        "score_bucket_outcome_metrics": outcome_bucket_report(recorded, outcomes),
+        "outcome_label_validation": labels,
+        "date_range_days": round(date_range_days, 2),
+        "ml_readiness": readiness,
+        "timeframe_data_quality": timeframe_data_quality(build_timeframes(candles_1m)),
+    }
+
+
+def _date_range_days(run: WorkflowRun, candles_1m: dict[str, list[Kline]]) -> float:
+    times = [c.open_time for candles in candles_1m.values() for c in candles[:1] + candles[-1:]]
+    if not times:
+        return 0.0
+    return (max(times) - min(times)).total_seconds() / 86400.0
+
+
+_CSV_COLUMNS = [
+    "candidate_id", "timestamp", "symbol", "strategy_module", "direction", "active_regime",
+    "regime_confidence", "rules_score", "hybrid_score", "setup_quality", "selection_status",
+    "selected_for_execution", "hard_rejection_reason", "outcome_R", "positive_R", "hit_stop_first",
+    "time_to_exit",
+]
+
+
+def _export_csv(sink: ListCandidateSink, path: Path) -> None:
+    with path.open("w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=_CSV_COLUMNS)
+        writer.writeheader()
+        for c in sink.recorded:
+            event = candidate_to_event(c, bot_instance_id="opus", trading_mode="backtest")
+            outcome = sink.outcomes.get(c.candidate_id)
+            if outcome is not None:
+                event.outcome_R = outcome.realized_R
+                event.positive_R = outcome.positive_R
+                event.hit_stop_first = outcome.hit_stop_first
+                event.time_to_exit = outcome.time_to_exit_bars
+            writer.writerow(
+                {col: ("" if getattr(event, col, None) is None else getattr(event, col))
+                 for col in _CSV_COLUMNS}
+            )

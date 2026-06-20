@@ -31,6 +31,7 @@ from crypto_trading_bot.db.models import (
     Order,
     PerformanceSnapshot,
     Position,
+    ResearchWorkflowRun,
     RiskDecision,
     StrategyDecision,
     StrategyExperiment,
@@ -340,6 +341,23 @@ class StrategyExperimentRepository(BaseRepository[StrategyExperiment]):
         for row in rows:
             self.session.delete(row)
         return len(rows)
+
+
+class ResearchWorkflowRunRepository(BaseRepository[ResearchWorkflowRun]):
+    """Persisted dashboard-controlled research workflow runs (P2B)."""
+
+    model = ResearchWorkflowRun
+
+    def recent(self, *, bot_instance_id: str, limit: int = 100) -> list[ResearchWorkflowRun]:
+        return self.list(bot_instance_id=bot_instance_id, limit=limit, newest_first=True)
+
+    def by_run_id(self, run_id: str, *, bot_instance_id: str) -> ResearchWorkflowRun | None:
+        return self.session.scalar(
+            select(ResearchWorkflowRun).where(
+                ResearchWorkflowRun.bot_instance_id == bot_instance_id,
+                ResearchWorkflowRun.run_id == run_id,
+            )
+        )
 
 
 class CandidateEventRepository(BaseRepository[CandidateEvent]):

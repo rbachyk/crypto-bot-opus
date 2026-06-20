@@ -122,6 +122,7 @@
       <a data-page="signals">Signals</a>
       <a data-page="decisions">Decisions</a>
       <div class="sec">Research</div>
+      <a data-page="workflow">Workflow</a>
       <a data-page="experiments">Experiments</a>
       <a data-page="carry">Carry</a>
       <a data-page="gatea">Gate A</a>
@@ -221,6 +222,26 @@
     <section class="page" id="p-strategies"><div class="panel"><table id="t-strategies"></table></div></section>
 
     <!-- EXPERIMENTS -->
+    <!-- RESEARCH WORKFLOW (P2B) -->
+    <section class="page" id="p-workflow">
+      <div class="panel">
+        <h2>Research Workflow <span class="note">(research-only — no demo/mainnet trading is started from these steps)</span></h2>
+        <div class="controls">
+          <button class="primary" onclick="wfCreate()">New workflow</button>
+          <span class="muted">Universe</span>
+          <input id="wf-universe" type="number" value="50" min="1" max="200" size="3" style="width:4em"/>
+          <span class="muted">Input dir (optional, real CSV)</span>
+          <input id="wf-input" placeholder="data/historical (blank = synthetic)" size="26"/>
+          <span id="wf-status" class="muted"></span>
+        </div>
+        <div class="note">Demo &amp; Mainnet are locked until all evidence gates pass. Steps run only on explicit click; the next step never auto-runs.</div>
+        <div id="wf-gates" class="muted" style="margin-top:8px"></div>
+        <table id="wf-steps"><thead><tr>
+          <th>step</th><th>status</th><th>blocked reason</th><th>last run</th><th>summary</th><th>artifacts</th><th>action</th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+    </section>
+
     <section class="page" id="p-experiments">
       <div class="panel">
         <h2>Run a strategy across a basket <span class="note">(multi-symbol combined backtest — background job)</span></h2>
@@ -426,7 +447,7 @@ function spark(el, values, invert){
 
 // ------- routing -------
 let CURRENT='overview';
-const TITLES={overview:'Overview',trades:'Trades',analytics:'Analytics',calendar:'Calendar',positions:'Positions',orders:'Orders',fills:'Fills',signals:'Signals',decisions:'Decisions',experiments:'Experiments',carry:'Carry',gatea:'Gate A',strategies:'Strategies',logs:'Logs',audit:'Audit',controls:'Controls',config:'Config'};
+const TITLES={overview:'Overview',trades:'Trades',analytics:'Analytics',calendar:'Calendar',positions:'Positions',orders:'Orders',fills:'Fills',signals:'Signals',decisions:'Decisions',workflow:'Research Workflow',experiments:'Experiments',carry:'Carry',gatea:'Gate A',strategies:'Strategies',logs:'Logs',audit:'Audit',controls:'Controls',config:'Config'};
 document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>{location.hash=a.dataset.page;});
 function show(page){
   if(!TITLES[page]) page='overview';
@@ -454,7 +475,62 @@ async function loadPage(page){
   try{ await LOADERS[page]?.(); }catch(e){ console.error(page,e); }
 }
 
+// --- Research Workflow (P2B) -------------------------------------------------
+let WF_RUN=null;
+async function loadWorkflow(){
+  try{
+    const j=await get('/api/research/workflows');
+    if(!WF_RUN && j.workflows.length) WF_RUN=j.workflows[0].run_id;
+    if(WF_RUN){ wfRender(await get('/api/research/workflows/'+WF_RUN)); }
+    else { $('wf-steps').querySelector('tbody').innerHTML='<tr><td colspan="7" class="muted">No workflow yet — click “New workflow”.</td></tr>'; $('wf-gates').textContent=''; }
+  }catch(e){ console.error(e); }
+}
+async function wfCreate(){
+  const u=encodeURIComponent($('wf-universe').value||'50');
+  const inp=$('wf-input').value.trim();
+  let url='/api/research/workflows?universe_size='+u;
+  if(inp) url+='&input_data_path='+encodeURIComponent(inp);
+  const r=await fetch(url,{method:'POST'}); const j=await r.json();
+  if(r.ok){ WF_RUN=j.run_id; $('wf-status').textContent='created '+j.run_id.slice(0,8); wfRender(j); }
+}
+async function wfRunStep(stepId){
+  $('wf-status').textContent='running '+stepId+'…';
+  const r=await fetch('/api/research/workflows/'+WF_RUN+'/steps/'+stepId+'/run',{method:'POST'});
+  const j=await r.json();
+  if(r.ok){ $('wf-status').textContent=stepId+' done'; wfRender(j); }
+  else { $('wf-status').innerHTML='<span class="neg">'+stepId+' blocked: '+(j.detail||r.status)+'</span>'; }
+}
+function wfRender(run){
+  const g=run.gate_results||{};
+  $('wf-gates').innerHTML='Gates: '+[
+    ['universe',g.selected_universe_size], ['candidates',g.total_candidates],
+    ['executed',g.executed_selected_candidates], ['labeled',g.candidates_with_outcome_labels],
+    ['days',g.date_range_days], ['leakage_ok',g.label_leakage_check_passed],
+    ['ml_ready', g.ml_ready===true?'<span class="pos">true</span>':'<span class="neg">false</span>']
+  ].filter(x=>x[1]!==undefined).map(x=>x[0]+'=<b>'+x[1]+'</b>').join(' · ')
+   + (g.ml_blockers&&g.ml_blockers.length?' · blockers: '+g.ml_blockers.join(', '):'');
+  const tb=$('wf-steps').querySelector('tbody'); tb.innerHTML='';
+  for(const s of run.steps){
+    const tr=document.createElement('tr');
+    const stCls=s.status==='PASSED'?'pos':(s.status==='FAILED'?'neg':(s.status==='STALE'?'neg':'muted'));
+    const artLinks=(s.artifacts||[]).map(a=>'<span class="muted">'+a+'</span>').join(', ');
+    const canRun=s.enabled && s.implemented;
+    const btn=canRun
+      ? '<button onclick="wfRunStep(\''+s.step+'\')">'+s.action_label+'</button>'
+      : '<button disabled title="'+(s.blocked_reason||(s.implemented?'':'later phase'))+'">'+(s.implemented?'Locked':'Locked (later)')+'</button>';
+    tr.innerHTML='<td>'+s.step+'</td>'
+      +'<td class="'+stCls+'">'+s.status+'</td>'
+      +'<td class="muted">'+(s.blocked_reason||'')+'</td>'
+      +'<td class="muted">'+(s.last_run_at?tstamp(s.last_run_at):'—')+'</td>'
+      +'<td class="muted">'+(Object.keys(s.summary||{}).length?JSON.stringify(s.summary):'')+'</td>'
+      +'<td>'+artLinks+'</td>'
+      +'<td>'+btn+'</td>';
+    tb.appendChild(tr);
+  }
+}
+
 const LOADERS={
+  workflow: async()=>loadWorkflow(),
   overview: async()=>{
     const s=await get(gs('/status'));
     kpis($('status-kpis'),[

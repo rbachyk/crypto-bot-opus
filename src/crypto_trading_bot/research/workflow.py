@@ -1,0 +1,311 @@
+"""Research workflow domain: ordered steps, dependency locking, and state (P2B).
+
+The research pipeline (validate data -> select universe -> build timeframes -> generate candidates
+-> evidence gate -> threshold diagnostics -> ML-readiness gate -> ... -> mainnet) is a **strictly
+ordered, dependency-locked** sequence. A step is enabled only when its prerequisite has *passed*;
+later trading/ML steps are visible but disabled until the evidence gates clear. Nothing here runs a
+step or auto-promotes - this module is the pure state machine; :mod:`research.service` executes
+steps and persists state.
+
+Two extra locks beyond the linear chain (CLAUDE.md §2 safety):
+
+* ``ML_TRAINING`` also requires the ML-readiness gate to actually report ``ml_ready == true`` - a
+  passed gate step that found the dataset *not* ready still keeps training locked;
+* ``MAINNET_GATE`` also requires explicit manual approval.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from typing import Any
+
+
+class WorkflowStep(StrEnum):
+    """The ordered research/promotion steps (CLAUDE.md gates A-E mapped onto a workflow)."""
+
+    data_validation = "DATA_VALIDATION"
+    universe_selection = "UNIVERSE_SELECTION"
+    multi_timeframe_build = "MULTI_TIMEFRAME_BUILD"
+    candidate_generation = "CANDIDATE_GENERATION"
+    dataset_evidence_gate = "DATASET_EVIDENCE_GATE"
+    threshold_diagnostics = "THRESHOLD_DIAGNOSTICS"
+    ml_readiness_gate = "ML_READINESS_GATE"
+    ml_training = "ML_TRAINING"
+    backtest_gate = "BACKTEST_GATE"
+    paper_gate = "PAPER_GATE"
+    demo_gate = "DEMO_GATE"
+    mainnet_gate = "MAINNET_GATE"
+
+
+class StepStatus(StrEnum):
+    not_started = "NOT_STARTED"
+    running = "RUNNING"
+    passed = "PASSED"
+    failed = "FAILED"
+    blocked = "BLOCKED"
+    stale = "STALE"
+
+
+# Exact dependency graph (each step -> its single required predecessor; DATA_VALIDATION has none).
+DEPENDENCIES: dict[WorkflowStep, WorkflowStep | None] = {
+    WorkflowStep.data_validation: None,
+    WorkflowStep.universe_selection: WorkflowStep.data_validation,
+    WorkflowStep.multi_timeframe_build: WorkflowStep.universe_selection,
+    WorkflowStep.candidate_generation: WorkflowStep.multi_timeframe_build,
+    WorkflowStep.dataset_evidence_gate: WorkflowStep.candidate_generation,
+    WorkflowStep.threshold_diagnostics: WorkflowStep.dataset_evidence_gate,
+    WorkflowStep.ml_readiness_gate: WorkflowStep.dataset_evidence_gate,
+    WorkflowStep.ml_training: WorkflowStep.ml_readiness_gate,
+    WorkflowStep.backtest_gate: WorkflowStep.ml_training,
+    WorkflowStep.paper_gate: WorkflowStep.backtest_gate,
+    WorkflowStep.demo_gate: WorkflowStep.paper_gate,
+    WorkflowStep.mainnet_gate: WorkflowStep.demo_gate,
+}
+
+# The steps P2B actually executes; the rest are visible-but-disabled (ML/trading - later phases).
+IMPLEMENTED_STEPS: frozenset[WorkflowStep] = frozenset(
+    {
+        WorkflowStep.data_validation,
+        WorkflowStep.universe_selection,
+        WorkflowStep.multi_timeframe_build,
+        WorkflowStep.candidate_generation,
+        WorkflowStep.dataset_evidence_gate,
+        WorkflowStep.threshold_diagnostics,
+        WorkflowStep.ml_readiness_gate,
+    }
+)
+
+ORDER: tuple[WorkflowStep, ...] = tuple(WorkflowStep)
+_ACTION_LABELS: dict[WorkflowStep, str] = {
+    WorkflowStep.data_validation: "Validate historical data",
+    WorkflowStep.universe_selection: "Select 50-symbol universe",
+    WorkflowStep.multi_timeframe_build: "Build 5m/15m/1h/4h",
+    WorkflowStep.candidate_generation: "Generate candidate dataset",
+    WorkflowStep.dataset_evidence_gate: "Run evidence gate",
+    WorkflowStep.threshold_diagnostics: "Run threshold diagnostics",
+    WorkflowStep.ml_readiness_gate: "Check ML readiness",
+    WorkflowStep.ml_training: "Train ML (locked)",
+    WorkflowStep.backtest_gate: "Backtest promotion (locked)",
+    WorkflowStep.paper_gate: "Paper gate (locked)",
+    WorkflowStep.demo_gate: "Demo gate (locked)",
+    WorkflowStep.mainnet_gate: "Mainnet gate (locked)",
+}
+
+
+@dataclass
+class StepState:
+    """The UI/API view of one step: status, lock state, last run, summary, and artifacts."""
+
+    step: WorkflowStep
+    status: StepStatus = StepStatus.not_started
+    enabled: bool = False
+    blocked_reason: str | None = None
+    last_run_at: datetime | None = None
+    summary: dict[str, object] = field(default_factory=dict)
+    artifacts: list[str] = field(default_factory=list)
+    params_hash: str | None = None  # the run params this step last executed under (for staleness)
+
+    @property
+    def implemented(self) -> bool:
+        return self.step in IMPLEMENTED_STEPS
+
+    @property
+    def action_label(self) -> str:
+        return _ACTION_LABELS[self.step]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "step": self.step.value,
+            "status": self.status.value,
+            "enabled": self.enabled,
+            "implemented": self.implemented,
+            "blocked_reason": self.blocked_reason,
+            "last_run_at": self.last_run_at.isoformat() if self.last_run_at else None,
+            "summary": self.summary,
+            "artifacts": self.artifacts,
+            "action_label": self.action_label,
+        }
+
+
+@dataclass
+class WorkflowRun:
+    """One research workflow run: its params, per-step state, artifacts, and gate results."""
+
+    run_id: str
+    created_at: datetime
+    updated_at: datetime
+    status: StepStatus = StepStatus.not_started
+    current_step: str | None = None
+    input_data_path: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
+    universe_size: int = 50
+    selected_symbols: list[str] = field(default_factory=list)
+    steps: dict[WorkflowStep, StepState] = field(default_factory=dict)
+    artifacts: dict[str, str] = field(default_factory=dict)  # name -> relative path
+    gate_results: dict[str, object] = field(default_factory=dict)
+    error_message: str | None = None
+
+    def params_hash(self) -> str:
+        return f"{self.input_data_path}|{self.start_date}|{self.end_date}|{self.universe_size}"
+
+    def step(self, step: WorkflowStep) -> StepState:
+        return self.steps[step]
+
+    @property
+    def completed_steps(self) -> list[str]:
+        return [s.value for s, st in self.steps.items() if st.status == StepStatus.passed]
+
+    @property
+    def blocked_steps(self) -> list[str]:
+        return [s.value for s, st in self.steps.items() if st.status == StepStatus.blocked]
+
+    @property
+    def failed_steps(self) -> list[str]:
+        return [s.value for s, st in self.steps.items() if st.status == StepStatus.failed]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "run_id": self.run_id,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "status": self.status.value,
+            "current_step": self.current_step,
+            "input_data_path": self.input_data_path,
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "universe_size": self.universe_size,
+            "selected_symbols": self.selected_symbols,
+            "completed_steps": self.completed_steps,
+            "blocked_steps": self.blocked_steps,
+            "failed_steps": self.failed_steps,
+            "steps": [self.steps[s].to_dict() for s in ORDER],
+            "artifacts": dict(self.artifacts),
+            "gate_results": dict(self.gate_results),
+            "error_message": self.error_message,
+        }
+
+
+def dump(run: WorkflowRun) -> dict[str, object]:
+    """Full internal state for persistence (round-trips via :func:`load`)."""
+    return {
+        "run_id": run.run_id,
+        "created_at": run.created_at.isoformat(),
+        "updated_at": run.updated_at.isoformat(),
+        "status": run.status.value,
+        "current_step": run.current_step,
+        "input_data_path": run.input_data_path,
+        "start_date": run.start_date,
+        "end_date": run.end_date,
+        "universe_size": run.universe_size,
+        "selected_symbols": run.selected_symbols,
+        "gate_results": run.gate_results,
+        "artifacts": run.artifacts,
+        "error_message": run.error_message,
+        "steps": {
+            s.value: {
+                "status": st.status.value,
+                "last_run_at": st.last_run_at.isoformat() if st.last_run_at else None,
+                "summary": st.summary,
+                "artifacts": st.artifacts,
+                "params_hash": st.params_hash,
+            }
+            for s, st in run.steps.items()
+        },
+    }
+
+
+def load(data: Mapping[str, Any]) -> WorkflowRun:
+    """Reconstruct a :class:`WorkflowRun` from :func:`dump` output, then recompute lock state."""
+    run = WorkflowRun(
+        run_id=str(data["run_id"]),
+        created_at=datetime.fromisoformat(str(data["created_at"])),
+        updated_at=datetime.fromisoformat(str(data["updated_at"])),
+        status=StepStatus(str(data["status"])),
+        current_step=data.get("current_step"),
+        input_data_path=data.get("input_data_path"),
+        start_date=data.get("start_date"),
+        end_date=data.get("end_date"),
+        universe_size=int(data.get("universe_size", 50)),
+        selected_symbols=list(data.get("selected_symbols", [])),
+        gate_results=dict(data.get("gate_results", {})),
+        artifacts=dict(data.get("artifacts", {})),
+        error_message=data.get("error_message"),
+    )
+    raw_steps: dict = dict(data.get("steps", {}))
+    for step in ORDER:
+        s = raw_steps.get(step.value, {})
+        last = s.get("last_run_at")
+        run.steps[step] = StepState(
+            step=step,
+            status=StepStatus(s.get("status", StepStatus.not_started.value)),
+            last_run_at=datetime.fromisoformat(last) if last else None,
+            summary=dict(s.get("summary", {})),
+            artifacts=list(s.get("artifacts", [])),
+            params_hash=s.get("params_hash"),
+        )
+    recompute(run)
+    return run
+
+
+def new_run(
+    run_id: str,
+    now: datetime,
+    *,
+    input_data_path: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    universe_size: int = 50,
+) -> WorkflowRun:
+    """Create a fresh run with every step initialised and dependency-locked."""
+    run = WorkflowRun(
+        run_id=run_id, created_at=now, updated_at=now,
+        input_data_path=input_data_path, start_date=start_date, end_date=end_date,
+        universe_size=universe_size,
+    )
+    run.steps = {s: StepState(step=s) for s in ORDER}
+    recompute(run)
+    return run
+
+
+def blocked_reason(
+    step: WorkflowStep, run: WorkflowRun, *, manual_approval: bool = False
+) -> str | None:
+    """Why ``step`` is locked right now (``None`` if it is runnable)."""
+    dep = DEPENDENCIES[step]
+    if dep is not None and run.steps[dep].status != StepStatus.passed:
+        return f"requires_{dep.value}_passed"
+    if step == WorkflowStep.ml_training and not run.gate_results.get("ml_ready", False):
+        return "requires_ml_ready_true"
+    if step == WorkflowStep.mainnet_gate and not manual_approval:
+        return "requires_manual_approval"
+    return None
+
+
+def recompute(run: WorkflowRun, *, manual_approval: bool = False) -> None:
+    """Recompute every step's enabled/blocked state from the dependency graph + gate results.
+
+    A passed step whose recorded params no longer match the run's current params becomes STALE
+    (its evidence is out of date and must be re-run). Never changes a step to PASSED/FAILED - only
+    execution does that (in :mod:`research.service`).
+    """
+    current_hash = run.params_hash()
+    for step in ORDER:
+        state = run.steps[step]
+        # Staleness: a previously-passed step run under different params is no longer valid.
+        if state.status == StepStatus.passed and state.params_hash not in (None, current_hash):
+            state.status = StepStatus.stale
+        reason = blocked_reason(step, run, manual_approval=manual_approval)
+        if reason is not None:
+            state.enabled = False
+            state.blocked_reason = reason
+            if state.status in (StepStatus.not_started, StepStatus.blocked):
+                state.status = StepStatus.blocked
+        else:
+            state.enabled = True
+            state.blocked_reason = None
+            if state.status == StepStatus.blocked:
+                state.status = StepStatus.not_started

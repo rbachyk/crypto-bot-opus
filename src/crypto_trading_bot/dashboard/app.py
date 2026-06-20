@@ -31,6 +31,13 @@ from crypto_trading_bot.db.models import CarryRun, StrategyExperiment
 from crypto_trading_bot.db.repositories import BotControlStateRepository
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.market_data import Timeframe
+from crypto_trading_bot.research.service import (
+    DEFAULT_ARTIFACTS_DIR,
+    ResearchWorkflowService,
+    StepBlockedError,
+)
+from crypto_trading_bot.research.steps import StepContext
+from crypto_trading_bot.research.workflow import WorkflowStep
 from crypto_trading_bot.strategies.factory import (
     STRATEGY_FAMILIES,
     family_of,
@@ -67,6 +74,7 @@ def create_app(
     database: Database | None = None,
     carry_run_scheduler: CarryRunScheduler | None = None,
     experiment_scheduler: ExperimentScheduler | None = None,
+    research_service: ResearchWorkflowService | None = None,
     recover_interrupted: bool = False,
 ) -> FastAPI:
     settings = settings or get_settings()
@@ -75,6 +83,14 @@ def create_app(
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     carry_scheduler = carry_run_scheduler or CarryRunScheduler()
     exp_scheduler = experiment_scheduler or ExperimentScheduler()
+    # Research workflow uses a modest synthetic universe by default (fast, all warmup-blocked -> the
+    # gates correctly read NOT ready); a real run is driven by passing input_data_path.
+    research = research_service or ResearchWorkflowService(
+        database, bot_instance_id=settings.bot_instance_id,
+        context=StepContext(
+            artifacts_dir=DEFAULT_ARTIFACTS_DIR, synthetic_bars=2400, synthetic_symbols=3
+        ),
+    )
     # Restore a durable pause BEFORE recovery so re-queued jobs don't start until resumed.
     with database.session() as _s:
         _paused = BotControlStateRepository(_s).experiments_paused(
@@ -583,6 +599,86 @@ def create_app(
     @app.post("/bot/flatten", dependencies=[Depends(require_auth)])
     def bot_flatten(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
         return svc.flatten()
+
+    # ----------------------------------------------- research workflow (P2B)
+    def _research_run_or_404(run_id: str) -> Any:
+        run = research.get(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"workflow not found: {run_id}")
+        return run
+
+    @app.get("/api/research/workflows", dependencies=[Depends(require_auth)])
+    def research_list() -> dict[str, Any]:
+        return {
+            "workflows": [r.to_dict() for r in research.list_runs()],
+            "note": "research-only - no demo/mainnet trading is started from these steps",
+        }
+
+    @app.post("/api/research/workflows", dependencies=[Depends(require_auth)])
+    def research_create(
+        input_data_path: str | None = Query(None),
+        start_date: str | None = Query(None),
+        end_date: str | None = Query(None),
+        universe_size: int = Query(50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        run = research.create_run(
+            input_data_path=input_data_path, start_date=start_date,
+            end_date=end_date, universe_size=universe_size,
+        )
+        return run.to_dict()
+
+    @app.get("/api/research/workflows/{run_id}", dependencies=[Depends(require_auth)])
+    def research_get(run_id: str) -> dict[str, Any]:
+        return _research_run_or_404(run_id).to_dict()
+
+    @app.get("/api/research/workflows/{run_id}/steps", dependencies=[Depends(require_auth)])
+    def research_steps(run_id: str) -> dict[str, Any]:
+        run = _research_run_or_404(run_id)
+        return {"run_id": run_id, "steps": run.to_dict()["steps"]}
+
+    @app.post(
+        "/api/research/workflows/{run_id}/steps/{step_id}/run",
+        dependencies=[Depends(require_auth)],
+    )
+    def research_run_step(run_id: str, step_id: str) -> dict[str, Any]:
+        try:
+            step = WorkflowStep(step_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"unknown step: {step_id}") from exc
+        _research_run_or_404(run_id)  # 404 first if the run is missing
+        try:
+            run = research.run_step(run_id, step)
+        except StepBlockedError as exc:
+            # A blocked/locked step cannot be run - reject loudly; no hidden auto-promotion.
+            raise HTTPException(status_code=409, detail=exc.reason) from exc
+        return run.to_dict()
+
+    @app.get("/api/research/workflows/{run_id}/artifacts", dependencies=[Depends(require_auth)])
+    def research_artifacts(run_id: str) -> dict[str, Any]:
+        run = _research_run_or_404(run_id)
+        return {
+            "run_id": run_id, "artifacts": run.artifacts, "base_dir": str(DEFAULT_ARTIFACTS_DIR),
+        }
+
+    @app.get("/api/research/workflows/{run_id}/gates", dependencies=[Depends(require_auth)])
+    def research_gates(run_id: str) -> dict[str, Any]:
+        run = _research_run_or_404(run_id)
+        g = run.gate_results
+        return {
+            "run_id": run_id,
+            "gate_results": g,
+            "summary": {
+                "historical_data_quality_passed": g.get("historical_data_quality_passed"),
+                "selected_universe_size": g.get("selected_universe_size"),
+                "total_candidates": g.get("total_candidates"),
+                "executed_selected_candidates": g.get("executed_selected_candidates"),
+                "candidates_with_outcome_labels": g.get("candidates_with_outcome_labels"),
+                "date_range_days": g.get("date_range_days"),
+                "label_leakage_check_passed": g.get("label_leakage_check_passed"),
+                "ml_ready": g.get("ml_ready", False),
+                "ml_blockers": g.get("ml_blockers", []),
+            },
+        }
 
     # ------------------------------------------------------- dashboard UI
     @app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth)])

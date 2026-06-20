@@ -546,6 +546,25 @@ class CandidateEvent(RecordBase):
     time_to_exit: Mapped[int | None] = mapped_column(Integer)
 
 
+class ResearchWorkflowRun(RecordBase):
+    """A dashboard-controlled research workflow run (P2B).
+
+    The full dependency-locked workflow state (per-step status, artifacts, gate results) lives in
+    ``state`` JSON; the scalar columns are for listing/filtering. Research-only - no orders are
+    ever placed from a workflow run, and later ML/trading steps stay locked until evidence gates
+    pass (see ``research/workflow.py``).
+    """
+
+    __tablename__ = "research_workflow_runs"
+
+    run_id: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="NOT_STARTED")
+    current_step: Mapped[str | None] = mapped_column(String(32))
+    input_data_path: Mapped[str | None] = mapped_column(String(512))
+    updated_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    state: Mapped[dict] = mapped_column(JSON_TYPE, nullable=False)
+
+
 # Composite index examples for common query patterns (instance + symbol).
 Index("ix_orders_instance_symbol", Order.bot_instance_id, Order.symbol)
 Index("ix_closed_trades_instance_symbol", ClosedTrade.bot_instance_id, ClosedTrade.symbol)
