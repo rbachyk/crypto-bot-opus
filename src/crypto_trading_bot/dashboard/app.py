@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,11 @@ from crypto_trading_bot.strategies.suites import all_variants, enumerate_suites
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 _STATIC_DIR = Path(__file__).parent / "static"
+
+# Backtests/experiments size against realistic capital so exchange minimum order size doesn't
+# distort per-trade risk on a tiny account (see ExperimentSpec.starting_equity). The $100 figure
+# from settings is a real-money safety assumption, deliberately separate from this measurement one.
+_DEFAULT_BACKTEST_EQUITY = Decimal("100000")
 
 
 def _parse_dt(value: str | None) -> datetime | None:
@@ -296,8 +302,6 @@ def create_app(
         close_hurdle: str = Query("0.02"),
     ) -> dict[str, Any]:
         # Authenticated control: launch a PAPER carry backtest as a background job.
-        from decimal import Decimal
-
         params = CarryRunParams(
             symbol=symbol,
             start=_parse_dt(start),
@@ -346,6 +350,7 @@ def create_app(
         start: str | None,
         config: dict[str, Any],
         *,
+        starting_equity: Decimal = _DEFAULT_BACKTEST_EQUITY,
         family: str | None = None,
         variant: str | None = None,
     ) -> str:
@@ -361,6 +366,7 @@ def create_app(
             config=config,
             timeframe=Timeframe.from_string(timeframe),
             start=_parse_dt(start),
+            starting_equity=starting_equity,
         )
         run_id = new_id()
         with database.session() as session:  # commit the queued row before the worker reads it
@@ -374,11 +380,24 @@ def create_app(
                     variant=variant,
                     timeframe=spec.timeframe.value,
                     symbols=basket,
+                    starting_equity=starting_equity,
                     config=config,
                 )
             )
         exp_scheduler.schedule(database=database, settings=settings, run_id=run_id, spec=spec)
         return run_id
+
+    def _backtest_equity(value: str | None) -> Decimal:
+        """Parse the backtest starting-equity query param (defaults to the test capital)."""
+        if value is None or not value.strip():
+            return _DEFAULT_BACKTEST_EQUITY
+        try:
+            equity = Decimal(value)
+        except (InvalidOperation, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"bad starting_equity: {value}") from exc
+        if equity <= 0:
+            raise HTTPException(status_code=400, detail="starting_equity must be positive")
+        return equity
 
     def _basket(symbols: str) -> list[str]:
         basket = [s.strip().upper() for s in symbols.split(",") if s.strip()]
@@ -393,6 +412,7 @@ def create_app(
         timeframe: str = Query("5m"),
         detector: str = Query("base", description="regime-detector approach to gate the strategy"),
         start: str | None = Query(None),
+        starting_equity: str | None = Query(None, description="backtest capital (default 100000)"),
         config: str = Query("{}", description="JSON config overrides for the strategy"),
     ) -> dict[str, Any]:
         # Authenticated control: run a strategy (regime-gated by ``detector``) across a basket.
@@ -404,7 +424,10 @@ def create_app(
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=400, detail=f"invalid config JSON: {exc}") from exc
         overrides["_detector"] = detector
-        run_id = _launch_experiment(strategy, _basket(symbols), timeframe, start, overrides)
+        run_id = _launch_experiment(
+            strategy, _basket(symbols), timeframe, start, overrides,
+            starting_equity=_backtest_equity(starting_equity),
+        )
         return {"run_id": run_id, "status": "queued", "strategy": strategy, "config": overrides}
 
     @app.post("/experiments/sweep", dependencies=[Depends(require_auth)])
@@ -415,6 +438,7 @@ def create_app(
         symbols: str = Query("BTCUSDT,ETHUSDT,SOLUSDT"),
         timeframe: str = Query("5m"),
         start: str | None = Query(None),
+        starting_equity: str | None = Query(None, description="backtest capital (default 100000)"),
     ) -> dict[str, Any]:
         # Authenticated control: fan out one background experiment per value of ``param``.
         if strategy not in STRATEGY_FAMILIES:
@@ -425,7 +449,13 @@ def create_app(
         if len(vals) > 20:
             raise HTTPException(status_code=400, detail="sweep limited to 20 values")
         basket = _basket(symbols)
-        run_ids = [_launch_experiment(strategy, basket, timeframe, start, {param: v}) for v in vals]
+        equity = _backtest_equity(starting_equity)
+        run_ids = [
+            _launch_experiment(
+                strategy, basket, timeframe, start, {param: v}, starting_equity=equity
+            )
+            for v in vals
+        ]
         return {"strategy": strategy, "param": param, "values": vals, "run_ids": run_ids}
 
     @app.get("/experiments/suites", dependencies=[Depends(require_auth)])
@@ -447,15 +477,17 @@ def create_app(
         timeframe: str = Query("5m"),
         detector: str = Query("base"),
         start: str | None = Query(None),
+        starting_equity: str | None = Query(None, description="backtest capital (default 100000)"),
     ) -> dict[str, Any]:
         # Screen each enabled variant individually (regime-gated by ``detector``), so only the
         # viable ones combine into suites (the anti-exponential step).
         _check_detector(detector)
         basket = _basket(symbols)
+        equity = _backtest_equity(starting_equity)
         run_ids = [
             _launch_experiment(
                 v.strategy_name, basket, timeframe, start, {**v.config, "_detector": detector},
-                family=v.family, variant=v.name,
+                starting_equity=equity, family=v.family, variant=v.name,
             )
             for v in all_variants()
             if v.enabled
@@ -468,6 +500,7 @@ def create_app(
         timeframe: str = Query("5m"),
         detector: str = Query("base"),
         start: str | None = Query(None),
+        starting_equity: str | None = Query(None, description="backtest capital (default 100000)"),
         top: int = Query(2, ge=1, le=5, description="top variants per family (from the screen)"),
         svc: DashboardService = Depends(get_service),
     ) -> dict[str, Any]:
@@ -476,11 +509,13 @@ def create_app(
         # first ``top`` enabled if no screen exists yet), so adding variants never explodes it.
         _check_detector(detector)
         basket = _basket(symbols)
+        equity = _backtest_equity(starting_equity)
         viable = svc.viable_variants(per_family=top)
         suites = enumerate_suites(only=viable or None, max_per_family=top)
         run_ids = [
             _launch_experiment(
-                "suite", basket, timeframe, start, {**s.variant_by_family, "_detector": detector}
+                "suite", basket, timeframe, start, {**s.variant_by_family, "_detector": detector},
+                starting_equity=equity,
             )
             for s in suites
         ]

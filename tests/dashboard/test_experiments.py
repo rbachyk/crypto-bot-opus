@@ -200,6 +200,37 @@ def test_experiment_route_launches_and_compares(fresh_db: Database) -> None:
     assert row["symbols"] == ["BTCUSDT", "ETHUSDT"]
 
 
+def test_experiment_defaults_to_large_backtest_capital(fresh_db: Database) -> None:
+    # Backtests size against realistic capital (not the $100 live-safety figure) so the exchange
+    # minimum order size doesn't distort per-trade risk and strangle the run via the DD limit.
+    client = _client(fresh_db)
+    run_id = client.post("/experiments/run?strategy=ma_trend_pullback&symbols=BTCUSDT", auth=AUTH)
+    row = next(
+        r
+        for r in client.get("/experiments", auth=AUTH).json()["experiments"]
+        if r["run_id"] == run_id.json()["run_id"]
+    )
+    assert row["starting_equity"] == "100000"
+
+
+def test_experiment_accepts_custom_starting_equity(fresh_db: Database) -> None:
+    client = _client(fresh_db)
+    run_id = client.post(
+        "/experiments/run?strategy=ma_trend_pullback&symbols=BTCUSDT&starting_equity=250000",
+        auth=AUTH,
+    )
+    row = next(
+        r
+        for r in client.get("/experiments", auth=AUTH).json()["experiments"]
+        if r["run_id"] == run_id.json()["run_id"]
+    )
+    assert row["starting_equity"] == "250000"
+    bad = client.post(
+        "/experiments/run?strategy=ma_trend_pullback&symbols=BTCUSDT&starting_equity=-5", auth=AUTH
+    )
+    assert bad.status_code == 400
+
+
 def test_strategy_families_route(fresh_db: Database) -> None:
     body = _client(fresh_db).get("/strategies/families", auth=AUTH).json()
     names = {s["name"] for s in body["strategies"]}

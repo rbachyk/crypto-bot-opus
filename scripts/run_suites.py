@@ -24,6 +24,7 @@ import argparse
 import json
 import sys
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from crypto_trading_bot.backtest.multi_symbol import run_multi_symbol_oos
 from crypto_trading_bot.dashboard.experiment_jobs import backtest_portfolio_manager
@@ -49,7 +50,11 @@ def _parse_dt(value: str | None) -> datetime | None:
 
 
 def _screen_variants(
-    candles_by_symbol: dict[str, list[Kline]], basket: list[str], top: int
+    candles_by_symbol: dict[str, list[Kline]],
+    basket: list[str],
+    top: int,
+    *,
+    starting_equity: Decimal,
 ) -> dict[str, list[str]]:
     """Backtest each variant individually and keep the top ``top`` per family (linear screen)."""
     results: list[VariantScreenResult] = []
@@ -62,6 +67,7 @@ def _screen_variants(
             strategies=strategies,
             candles_by_symbol=candles_by_symbol,
             trading_mode=TradingMode.backtest,
+            starting_equity=starting_equity,
         )
         oos = res.out_of_sample.combined
         results.append(
@@ -80,9 +86,15 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Backtest every cross-family suite and rank them.")
     p.add_argument("--symbols", default="BTCUSDT,ETHUSDT,SOLUSDT")
     p.add_argument("--timeframe", default="1h")
-    p.add_argument("--start", default="2023-01-01")
+    p.add_argument("--start", default="2021-01-01")
     p.add_argument("--end", default=None)
     p.add_argument("--pace", type=float, default=0.3)
+    p.add_argument(
+        "--starting-equity",
+        type=Decimal,
+        default=Decimal("100000"),
+        help="backtest capital (large by default so min order size doesn't distort risk)",
+    )
     p.add_argument(
         "--screen",
         action=argparse.BooleanOptionalAction,
@@ -122,7 +134,9 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Bars: {bars}", file=sys.stderr)
 
     if args.screen:
-        viable = _screen_variants(candles_by_symbol, basket, args.top)
+        viable = _screen_variants(
+            candles_by_symbol, basket, args.top, starting_equity=args.starting_equity
+        )
         print(f"Viable variants (top {args.top}/family): {viable}", file=sys.stderr)
         suites = enumerate_suites(only=viable or None, max_per_family=args.top)
     else:
@@ -136,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             strategies=strategies,
             candles_by_symbol=candles_by_symbol,
             trading_mode=TradingMode.backtest,
+            starting_equity=args.starting_equity,
         )
         rows.append(
             {

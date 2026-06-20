@@ -84,7 +84,12 @@ class ExperimentSpec:
     timeframe: Timeframe = Timeframe.m5  # 5m is the primary strategy timeframe
     start: datetime | None = None
     end: datetime | None = None
-    starting_equity: Decimal = Decimal("100")
+    # Backtests size against realistic capital, not the $100 production assumption: at $100 the
+    # exchange minimum order size forces each position far above the intended per-trade risk, so a
+    # few losers blow most of the account and the drawdown limit then blocks all further entries —
+    # distorting the *measurement*. A larger backtest equity makes min-order-size non-binding so
+    # sizing reflects the configured risk fraction. (Real-money safety still uses the $100 setting.)
+    starting_equity: Decimal = Decimal("100000")
 
 
 # Per-symbol kline cache so a *batch* (a screen of N variants, or a suite run of M suites — all
@@ -319,6 +324,7 @@ def recover_interrupted_experiments(
                         symbols=list(r.symbols or []),
                         config=dict(r.config or {}),
                         timeframe=Timeframe.from_string(r.timeframe or "1h"),
+                        starting_equity=r.starting_equity or Decimal("100000"),
                     ),
                 )
             )

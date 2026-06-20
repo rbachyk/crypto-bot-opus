@@ -663,6 +663,7 @@ class DashboardService:
             "config": r.config,
             "symbols": r.symbols,
             "timeframe": r.timeframe,
+            "starting_equity": decimal_str(r.starting_equity),
             "created_at": r.created_at.isoformat() if r.created_at else None,
             "window": [
                 r.window_start.isoformat() if r.window_start else None,

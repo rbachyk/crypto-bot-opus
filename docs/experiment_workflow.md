@@ -28,7 +28,20 @@ Each run records: combined `trades / net / PF / expectancy-R / win% / max-DD`, t
 | **Symbols** | the basket, comma-separated (default `BTCUSDT,ETHUSDT,SOLUSDT`) |
 | **TF** | the **timeframe** to backtest on (`1m / 5m / 15m / 1h / 4h`; default **5m**) |
 | **Regime** | the **regime-detector approach** that gates the strategy (see below) |
+| **Capital $** | the **backtest starting equity** (default **100000**) — see note below |
 | **config JSON** | optional strategy overrides, e.g. `{"reward_rr":"3"}` |
+
+### Backtest capital vs. the $100 live-safety figure
+
+Backtests default to **$100,000** of starting capital, **not** the `$100` real-money assumption.
+That $100 figure is a *production safety* constraint; using it for a *measurement* backtest is
+misleading, because at $100 the exchange minimum order size forces each position far above the
+intended per-trade risk fraction. A few losers then blow most of the account, the total-drawdown
+limit trips, and every subsequent entry is rejected — the run looks like it "stalls" and the result
+reflects min-order-size distortion rather than the strategy's real edge. A large backtest equity
+makes the minimum order size negligible, so sizing reflects the configured risk %. Set **Capital $**
+per run if you want a different figure; real-money/demo trading still uses the conservative `$100`
+setting.
 
 ### Regime gating (important)
 

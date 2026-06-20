@@ -229,6 +229,7 @@
           <input id="exp-symbols" value="BTCUSDT,ETHUSDT,SOLUSDT" size="28"/>
           <span class="fb-label">TF</span><select id="exp-timeframe" title="backtest timeframe"></select>
           <span class="fb-label">Regime</span><select id="exp-detector" title="regime-detector approach"></select>
+          <span class="fb-label">Capital $</span><input id="exp-equity" value="100000" size="8" title="backtest starting capital (not the $100 live-safety figure)"/>
           <input id="exp-config" placeholder='config JSON e.g. {"reward_rr":"3"}' size="26"/>
           <button class="primary" onclick="runExperiment()">Run experiment</button>
           <span id="exp-status" class="muted"></span>
@@ -256,7 +257,7 @@
         <div id="exp-progress"></div>
         <div id="exp-meta" class="muted"></div>
         <table id="experiments"><thead><tr>
-          <th>status</th><th>OOS gate</th><th>strategy</th><th>family</th><th>variant</th><th>config</th><th>symbols</th>
+          <th>status</th><th>OOS gate</th><th>strategy</th><th>family</th><th>variant</th><th>config</th><th>symbols</th><th>capital</th>
           <th>trades</th><th>net</th><th>PF</th><th>exp_R</th><th>maxDD%</th>
           <th>OOS net</th><th>OOS PF</th><th>window</th>
         </tr></thead><tbody></tbody></table>
@@ -592,13 +593,14 @@ async function loadExperiments(){
       : `<span class="note">No screen yet — Screen variants first, or Run suites uses the per-family cap (${(sv.suites||[]).length} suites).</span>`;
   }catch(e){}
   table($('experiments'),
-    ['status','OOS gate','strategy','family','variant','config','symbols','trades','net','PF','exp_R','maxDD%','OOS net','OOS PF','window'], ex.experiments, (c,r)=>{
+    ['status','OOS gate','strategy','family','variant','config','symbols','capital','trades','net','PF','exp_R','maxDD%','OOS net','OOS PF','window'], ex.experiments, (c,r)=>{
     if(c==='strategy')return r.strategy_name;
     if(c==='variant')return r.variant?`<span class="muted">${r.variant}</span>`:'—';
     if(c==='OOS gate'){ if(r.oos_passed===null||r.oos_passed===undefined)return '—';
       return r.oos_passed?'<span class="pos">PASS</span>':'<span class="neg">FAIL</span>'; }
     if(c==='config')return `<span class="muted">${r.config&&Object.keys(r.config).length?JSON.stringify(r.config):'default'}</span>`;
     if(c==='symbols')return `<span class="muted">${(r.symbols||[]).join(',')}</span>`;
+    if(c==='capital')return `<span class="muted">${r.starting_equity!=null?'$'+(+r.starting_equity).toLocaleString():'—'}</span>`;
     if(c==='trades')return r.trade_count; if(c==='net')return `<span class="${cls(r.net_profit)}">${money(r.net_profit)}</span>`;
     if(c==='PF')return money(r.profit_factor); if(c==='exp_R')return money(r.expectancy_r);
     if(c==='maxDD%')return money(r.max_drawdown_pct);
@@ -652,7 +654,7 @@ function renderExpProgress(rows){
     `</div></div>`;
 }
 function startBatch(ids,label){ LAST_BATCH=ids||null; LAST_BATCH_LABEL=label||''; }
-function tfDet(){ return `&timeframe=${encodeURIComponent($('exp-timeframe').value||'5m')}&detector=${encodeURIComponent($('exp-detector').value||'base')}`; }
+function tfDet(){ const eq=($('exp-equity').value||'').trim(); return `&timeframe=${encodeURIComponent($('exp-timeframe').value||'5m')}&detector=${encodeURIComponent($('exp-detector').value||'base')}${eq?`&starting_equity=${encodeURIComponent(eq)}`:''}`; }
 async function runExperiment(){
   const el=$('exp-status'); el.textContent='launching…'; const strat=$('exp-strategy').value;
   const syms=encodeURIComponent($('exp-symbols').value); const cfg=encodeURIComponent($('exp-config').value.trim()||'{}');
