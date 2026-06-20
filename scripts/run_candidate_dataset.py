@@ -1,25 +1,30 @@
-"""Offline historical candidate-dataset run (P1C).
+"""Offline historical candidate-dataset evidence run (P2A).
 
 Runs the full multi-timeframe pipeline (1m -> 5m/15m/1h/4h) + RegimeRouterV2 + alpha modules +
-scoring + ranking over **historical 1m candles**, and exports every generated candidate (selected
-*and* rejected) to CSV. No live exchange calls, no demo/mainnet - pure research data generation.
+scoring + ranking over **historical 1m candles**, exports every generated candidate (selected and
+rejected) to CSV, and writes a candidate-dataset evidence report (JSON) including ML-readiness,
+outcome-bucket diagnostics, label validation, and timeframe + historical data quality. No live
+exchange calls, no demo/mainnet - pure research data generation.
 
-Two input modes:
+Input modes:
 
-* ``--synthetic`` (default): generate a deterministic 1m universe so the script always runs without
-  any data files - useful for smoke-testing the pipeline.
-* ``--input <dir>``: read per-symbol 1m CSVs named ``<SYMBOL>_1m.csv`` (columns
-  ``open_time,open,high,low,close,volume[,turnover]``; ISO or epoch-ms timestamps).
+* ``--input <dir>``: read real Bybit-style per-symbol 1m CSVs; the universe builder selects the top
+  ``--universe-size`` eligible symbols by the liquidity proxy.
+* ``--synthetic`` (default): generate a deterministic 1m universe. ``--symbols`` may be an integer
+  count (e.g. ``50``) or a comma-separated symbol list.
 
-    uv run python scripts/run_candidate_dataset.py --synthetic --bars 7500 \
-        --symbols AAAUSDT,BBBUSDT,CCCUSDT --output data/candidate_events_sample.csv
+    uv run python scripts/run_candidate_dataset.py --input data/historical \
+        --start 2024-01-01 --end 2024-03-01 --universe-size 50 \
+        --output data/candidate_events.csv --report data/candidate_dataset_report.json
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -27,6 +32,9 @@ from decimal import Decimal
 from pathlib import Path
 
 from crypto_trading_bot.alpha import PRODUCTION_MODULES
+from crypto_trading_bot.data.historical_csv import aggregate_quality, load_directory
+from crypto_trading_bot.data.timeframes import build_timeframes
+from crypto_trading_bot.data.universe import build_universe
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
@@ -37,7 +45,14 @@ from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
-from crypto_trading_bot.scoring.diagnostics import score_bucket_report
+from crypto_trading_bot.scoring.diagnostics import (
+    ml_readiness,
+    outcome_bucket_report,
+    score_bucket_report,
+    timeframe_data_quality,
+    validate_outcome_labels,
+)
+from crypto_trading_bot.signals.candidates import SelectionStatus
 from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
 
 D = Decimal
@@ -85,65 +100,41 @@ def _synthetic_1m(symbol: str, n: int, drift: float) -> list[Kline]:
     return out
 
 
-def _read_1m_csv(path: Path, symbol: str) -> list[Kline]:
-    out: list[Kline] = []
-    with path.open() as fh:
-        for row in csv.DictReader(fh):
-            ot = _parse_ts(row["open_time"])
-            out.append(
-                Kline(
-                    exchange=Exchange.bybit, symbol=symbol, timeframe=Timeframe.m1,
-                    open_time=ot, close_time=ot + timedelta(minutes=1),
-                    open=D(row["open"]), high=D(row["high"]), low=D(row["low"]),
-                    close=D(row["close"]), volume=D(row["volume"]),
-                    turnover=D(row["turnover"]) if row.get("turnover") else None,
-                )
-            )
-    return out
-
-
-def _parse_ts(value: str) -> datetime:
-    if value.isdigit():
-        return datetime.fromtimestamp(int(value) / 1000, tz=UTC)
+def _parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
     return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(UTC)
 
 
-def _load(args: argparse.Namespace, symbols: list[str]) -> dict[str, list[Kline]]:
-    if args.input:
-        base = Path(args.input)
-        return {s: _read_1m_csv(base / f"{s}_1m.csv", s) for s in symbols}
-    drifts = [0.0008, 0.0002, 0.0, -0.0002, -0.0006]
-    return {s: _synthetic_1m(s, args.bars, drifts[i % len(drifts)]) for i, s in enumerate(symbols)}
+def _synthetic_symbols(spec: str, default_count: int) -> list[str]:
+    if spec.isdigit():
+        return [f"SYN{i:03d}USDT" for i in range(int(spec))]
+    return [s.strip().upper() for s in spec.split(",") if s.strip()]
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Offline historical candidate-dataset run (P1C).")
-    p.add_argument("--symbols", default="AAAUSDT,BBBUSDT,CCCUSDT")
+    p = argparse.ArgumentParser(description="Offline historical candidate-dataset evidence run.")
+    p.add_argument("--symbols", default="AAAUSDT,BBBUSDT,CCCUSDT", help="list or an integer count")
+    p.add_argument("--input", default=None, help="dir of <SYMBOL>_1m.csv files (real data)")
     p.add_argument("--synthetic", action="store_true", default=True)
-    p.add_argument(
-        "--input", default=None, help="dir of <SYMBOL>_1m.csv files (overrides synthetic)"
-    )
     p.add_argument("--bars", type=int, default=7500, help="synthetic 1m bars per symbol")
-    p.add_argument("--output", default="data/candidate_events_sample.csv")
+    p.add_argument("--start", default=None)
+    p.add_argument("--end", default=None)
+    p.add_argument("--universe-size", type=int, default=50)
+    p.add_argument("--output", default="data/candidate_events.csv")
+    p.add_argument("--report", default="data/candidate_dataset_report.json")
     args = p.parse_args(argv)
 
-    symbols = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
-    candles_1m = _load(args, symbols)
+    start, end = _parse_dt(args.start), _parse_dt(args.end)
+    candles_1m, historical = _load(args, start, end)
+    if not candles_1m:
+        print("no usable symbols after loading/validation.", file=sys.stderr)
+        return 1
 
-    reg = build_symbol_registry(symbols=symbols)
-    modes = frozenset({TradingMode.backtest})
-    for s in symbols:
-        reg.upsert(replace(reg.get(s), enabled=True, allowed_trading_modes=modes))
-    manager = PortfolioRiskManager(
-        reg, engine=RiskEngine(RiskConfig(max_open_positions=9)),
-        config=PortfolioRiskConfig(
-            max_total_positions=9, max_total_open_positions=9,
-            max_total_risk_pct=D("9"), max_correlated_risk_pct=D("9"),
-        ),
-    )
+    symbols = list(candles_1m)
     sink = ListCandidateSink()
     runner = PortfolioPaperRunner(
-        manager=manager, strategies={s: _AlwaysLong() for s in symbols},
+        manager=_manager(symbols), strategies={s: _AlwaysLong() for s in symbols},
         trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
     )
@@ -151,21 +142,140 @@ def main(argv: list[str] | None = None) -> int:
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _export(sink, out_path)
+    _export_csv(sink, out_path)
 
-    report = score_bucket_report(sink.recorded)
+    report = _build_report(sink, candles_1m, historical=historical, start=start, end=end)
+    report_path = Path(args.report)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(json.dumps(report, indent=2))
+
+    ml = report["ml_readiness"]
     print(
-        f"candidates={result.candidates_generated} exported={len(sink.recorded)} -> {out_path}",
-        file=sys.stderr,
-    )
-    print(
-        f"by_regime={report.by_regime} rejections={report.rejections_by_reason}",
+        f"candidates={result.candidates_generated} exported={len(sink.recorded)} -> {out_path}\n"
+        f"report -> {report_path} | ml_ready={ml['ml_ready']} blockers={ml['ml_blockers']}",
         file=sys.stderr,
     )
     return 0
 
 
-def _export(sink: ListCandidateSink, path: Path) -> None:
+def _manager(symbols: list[str]) -> PortfolioRiskManager:
+    reg = build_symbol_registry(symbols=symbols)
+    modes = frozenset({TradingMode.backtest})
+    for s in symbols:
+        reg.upsert(replace(reg.get(s), enabled=True, allowed_trading_modes=modes))
+    return PortfolioRiskManager(
+        reg, engine=RiskEngine(RiskConfig(max_open_positions=9)),
+        config=PortfolioRiskConfig(
+            max_total_positions=9, max_total_open_positions=9,
+            max_total_risk_pct=D("9"), max_correlated_risk_pct=D("9"),
+        ),
+    )
+
+
+def _load(
+    args: argparse.Namespace, start: datetime | None, end: datetime | None
+) -> tuple[dict[str, list[Kline]], dict[str, object] | None]:
+    if args.input:
+        directory = Path(args.input)
+        requested = [s.strip().upper() for s in args.symbols.split(",") if s.strip()]
+        results = load_directory(directory, requested, start=start, end=end)
+        historical = aggregate_quality(
+            {s: r.quality for s, r in results.items()}, start=start, end=end
+        )
+        selection = build_universe(
+            {s: r.quality for s, r in results.items()}, size=args.universe_size
+        )
+        candles = {s: results[s].candles for s in selection.selected if results[s].candles}
+        return candles, historical
+    drifts = [0.0008, 0.0002, 0.0, -0.0002, -0.0006, 0.0005, -0.0003]
+    symbols = _synthetic_symbols(args.symbols, args.universe_size)
+    candles = {
+        s: _synthetic_1m(s, args.bars, drifts[i % len(drifts)]) for i, s in enumerate(symbols)
+    }
+    return candles, None
+
+
+def _build_report(
+    sink: ListCandidateSink,
+    candles_1m: dict[str, list[Kline]],
+    *,
+    historical: dict[str, object] | None,
+    start: datetime | None,
+    end: datetime | None,
+) -> dict[str, object]:
+    recorded = sink.recorded
+    outcomes = sink.outcomes
+    selected = [c for c in recorded if c.selection_status == SelectionStatus.selected.value]
+    executed = [c for c in selected if c.candidate_id in outcomes]
+    score_report = score_bucket_report(recorded)
+    labels = validate_outcome_labels(recorded, outcomes)
+
+    eligible_symbols = (
+        int(historical["eligible_symbols"]) if historical else len(candles_1m)  # type: ignore[arg-type]
+    )
+    date_range_days = _date_range_days(candles_1m, start, end)
+    historical_passed = (
+        not historical["symbols_with_invalid_rows"] if historical else True  # type: ignore[index]
+    )
+    readiness = ml_readiness(
+        total_candidates=len(recorded),
+        executed_selected_candidates=len(executed),
+        candidates_with_outcome_labels=len(outcomes),
+        eligible_symbols=eligible_symbols,
+        date_range_days=date_range_days,
+        label_leakage_check_passed=bool(labels["label_leakage_check_passed"]),
+        historical_data_quality_passed=historical_passed,
+    )
+    return {
+        "total_candidates": len(recorded),
+        "selected_candidates": len(selected),
+        "rejected_candidates": sum(
+            1 for c in recorded if c.selection_status.startswith("rejected")
+        ),
+        "executed_selected_candidates": len(executed),
+        "candidates_with_outcome_labels": len(outcomes),
+        "candidate_count_by_symbol": dict(Counter(c.symbol for c in recorded)),
+        "candidate_count_by_strategy_module": dict(Counter(c.strategy_module for c in recorded)),
+        "candidate_count_by_active_regime": dict(score_report.by_regime),
+        "selected_count_by_active_regime": dict(score_report.selected_by_regime),
+        "rejection_reason_counts": dict(score_report.rejections_by_reason),
+        "score_distribution": dict(score_report.by_bucket),
+        "setup_quality_distribution": dict(score_report.setup_quality_buckets),
+        "regime_confidence_distribution": dict(score_report.regime_confidence_buckets),
+        "score_bucket_outcome_metrics": outcome_bucket_report(recorded, outcomes),
+        "outcome_label_validation": labels,
+        "date_range_days": round(date_range_days, 2),
+        "ml_readiness": readiness,
+        "timeframe_data_quality": timeframe_data_quality(build_timeframes(candles_1m)),
+        "historical_data_quality_summary": _historical_summary(historical),
+    }
+
+
+def _date_range_days(
+    candles_1m: dict[str, list[Kline]], start: datetime | None, end: datetime | None
+) -> float:
+    if start is not None and end is not None:
+        return (end - start).total_seconds() / 86400.0
+    times = [c.open_time for candles in candles_1m.values() for c in candles[:1] + candles[-1:]]
+    if not times:
+        return 0.0
+    return (max(times) - min(times)).total_seconds() / 86400.0
+
+
+def _historical_summary(historical: dict[str, object] | None) -> dict[str, object]:
+    if historical is None:
+        return {"source": "synthetic", "eligible_symbols": None}
+    return {
+        "source": "historical_csv",
+        "total_symbols_found": historical["total_symbols_found"],
+        "eligible_symbols": historical["eligible_symbols"],
+        "rejected_symbols": historical["rejected_symbols"],
+        "symbols_with_gaps": historical["symbols_with_gaps"],
+        "symbols_with_invalid_rows": historical["symbols_with_invalid_rows"],
+    }
+
+
+def _export_csv(sink: ListCandidateSink, path: Path) -> None:
     with path.open("w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=_CSV_COLUMNS)
         writer.writeheader()

@@ -8,7 +8,8 @@ outcomes; it only counts scores, buckets, selections, and rejection reasons.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+import statistics
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 
@@ -21,8 +22,16 @@ from crypto_trading_bot.data.timeframes import (
     missing_bucket_count,
 )
 from crypto_trading_bot.domain.market_data import Timeframe
+from crypto_trading_bot.ml.candidate_dataset import CandidateOutcome
 from crypto_trading_bot.scoring.hybrid_score import RULES_GATE
 from crypto_trading_bot.signals.candidates import CandidateSignal, SelectionStatus
+
+# ML-dataset readiness minimums (CLAUDE.md §14 Gate A; AGENTS P2A step 7).
+ML_MIN_CANDIDATES = 3000
+ML_MIN_EXECUTED = 300
+ML_MIN_LABELED = 300
+ML_MIN_ELIGIBLE_SYMBOLS = 50
+ML_MIN_DATE_RANGE_DAYS = 30
 
 # Fixed reporting buckets straddling the two gates (CLAUDE.md §11; AGENTS P1A).
 _BUCKETS: tuple[tuple[str, Decimal, Decimal], ...] = (
@@ -156,3 +165,101 @@ def timeframe_data_quality(
         "missing_1h_buckets": missing["1h"],
         "missing_4h_buckets": missing["4h"],
     }
+
+
+def _selected(c: CandidateSignal) -> bool:
+    return c.selection_status == SelectionStatus.selected.value
+
+
+def outcome_bucket_report(
+    candidates: Iterable[CandidateSignal], outcomes: Mapping[str, CandidateOutcome]
+) -> dict[str, dict[str, object]]:
+    """Per score-bucket counts + outcome metrics (avg/median R, positive/stop-first). Diagnostic."""
+    buckets: dict[str, dict[str, list]] = {
+        b[0]: {"candidates": [], "selected": [], "labeled_R": [], "pos": [], "stop": []}
+        for b in _BUCKETS
+    }
+    for c in candidates:
+        final = c.final_score if c.final_score is not None else Decimal("0")
+        b = buckets[_bucket(final)]
+        b["candidates"].append(c.candidate_id)
+        if _selected(c):
+            b["selected"].append(c.candidate_id)
+        outcome = outcomes.get(c.candidate_id)
+        if outcome is not None:
+            b["labeled_R"].append(float(outcome.realized_R))
+            b["pos"].append(1 if outcome.positive_R else 0)
+            b["stop"].append(1 if outcome.hit_stop_first else 0)
+    out: dict[str, dict[str, object]] = {}
+    for label, b in buckets.items():
+        rs = b["labeled_R"]
+        n = len(rs)
+        out[label] = {
+            "candidate_count": len(b["candidates"]),
+            "selected_count": len(b["selected"]),
+            "executed_count": n,
+            "labeled_count": n,
+            "avg_outcome_R": round(statistics.mean(rs), 4) if rs else None,
+            "median_outcome_R": round(statistics.median(rs), 4) if rs else None,
+            "positive_R_rate": round(sum(b["pos"]) / n, 4) if n else None,
+            "stop_first_rate": round(sum(b["stop"]) / n, 4) if n else None,
+        }
+    return out
+
+
+def validate_outcome_labels(
+    candidates: Sequence[CandidateSignal], outcomes: Mapping[str, CandidateOutcome]
+) -> dict[str, object]:
+    """Check executed-selected candidates are labeled and no rejected candidate is treated executed.
+
+    ``label_leakage_check_passed`` is true only when every labeled candidate was actually a selected
+    candidate (outcomes are produced solely by the runner for executed selected entries, and the
+    simulation uses only forward candles after the decision bar), and no rejected candidate carries
+    an outcome.
+    """
+    selected_ids = {c.candidate_id for c in candidates if _selected(c)}
+    rejected_ids = {
+        c.candidate_id for c in candidates if c.selection_status.startswith("rejected")
+    }
+    labeled_ids = set(outcomes)
+    rejected_marked_executed = sorted(labeled_ids & rejected_ids)
+    labels_from_non_selected = sorted(labeled_ids - selected_ids)
+    executed_selected = sorted(selected_ids & labeled_ids)
+    leakage_ok = not rejected_marked_executed and not labels_from_non_selected
+    return {
+        "selected_candidates": len(selected_ids),
+        "executed_selected_candidates": len(executed_selected),
+        "candidates_with_outcome_labels": len(labeled_ids),
+        "rejected_marked_executed": rejected_marked_executed,
+        "labels_from_non_selected_candidates": labels_from_non_selected,
+        "label_leakage_check_passed": leakage_ok,
+    }
+
+
+def ml_readiness(
+    *,
+    total_candidates: int,
+    executed_selected_candidates: int,
+    candidates_with_outcome_labels: int,
+    eligible_symbols: int,
+    date_range_days: float,
+    label_leakage_check_passed: bool,
+    historical_data_quality_passed: bool,
+) -> dict[str, object]:
+    """Compute the honest ML-dataset readiness gate (AGENTS P2A step 7). Never fakes readiness."""
+    blockers: list[str] = []
+    if total_candidates < ML_MIN_CANDIDATES:
+        blockers.append(f"total_candidates<{ML_MIN_CANDIDATES}")
+    if executed_selected_candidates < ML_MIN_EXECUTED:
+        blockers.append(f"executed_selected_candidates<{ML_MIN_EXECUTED}")
+    if candidates_with_outcome_labels < ML_MIN_LABELED:
+        blockers.append(f"candidates_with_outcome_labels<{ML_MIN_LABELED}")
+    if eligible_symbols < ML_MIN_ELIGIBLE_SYMBOLS:
+        blockers.append(f"eligible_symbols<{ML_MIN_ELIGIBLE_SYMBOLS}")
+    if date_range_days < ML_MIN_DATE_RANGE_DAYS:
+        blockers.append(f"date_range_days<{ML_MIN_DATE_RANGE_DAYS}")
+    if not label_leakage_check_passed:
+        blockers.append("label_leakage_check_failed")
+    if not historical_data_quality_passed:
+        blockers.append("historical_data_quality_failed")
+    return {"ml_ready": not blockers, "ml_blockers": blockers}

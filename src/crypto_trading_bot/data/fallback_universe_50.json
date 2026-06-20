@@ -1,0 +1,16 @@
+{
+  "_comment": "Deterministic fallback trade universe (exactly 50 Bybit USDT linear perpetuals). Used by UniverseBuilderV1 only when real volume metadata is unavailable in offline mode. BTCUSDT/ETHUSDT lead as market context. This is an explicit, reviewable file - never a scattered hardcoded list.",
+  "universe_size": 50,
+  "symbols": [
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT",
+    "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "DOTUSDT",
+    "MATICUSDT", "LTCUSDT", "TRXUSDT", "ATOMUSDT", "UNIUSDT",
+    "ETCUSDT", "XLMUSDT", "NEARUSDT", "FILUSDT", "APTUSDT",
+    "ARBUSDT", "OPUSDT", "INJUSDT", "SUIUSDT", "SEIUSDT",
+    "TIAUSDT", "AAVEUSDT", "MKRUSDT", "RUNEUSDT", "FTMUSDT",
+    "ALGOUSDT", "SANDUSDT", "MANAUSDT", "AXSUSDT", "GALAUSDT",
+    "EGLDUSDT", "FLOWUSDT", "CHZUSDT", "CRVUSDT", "SNXUSDT",
+    "COMPUSDT", "DYDXUSDT", "GMXUSDT", "LDOUSDT", "RNDRUSDT",
+    "IMXUSDT", "GRTUSDT", "ENSUSDT", "PEPEUSDT", "WLDUSDT"
+  ]
+}
