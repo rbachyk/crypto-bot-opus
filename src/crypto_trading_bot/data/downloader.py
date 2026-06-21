@@ -64,7 +64,11 @@ class HistoricalKlineDownloader:
         last_open_time: datetime | None = None
 
         for _ in range(max_pages):
-            batch = self.client.fetch_klines(symbol, tf, start=cursor, end=end, limit=page_limit)
+            # Bybit's kline endpoint is end-anchored: passing `end` returns the NEWEST page ending
+            # at `end`, so paging forward with both bounds only ever yields the final page. We pass
+            # `start` only (oldest page from the cursor, ascending) and enforce `end` client-side.
+            batch = self.client.fetch_klines(symbol, tf, start=cursor, end=None, limit=page_limit)
+            batch = [k for k in batch if k.open_time <= end]
             # Drop anything we have already advanced past to avoid loops on a
             # provider that returns an inclusive boundary candle.
             if last_open_time is not None:

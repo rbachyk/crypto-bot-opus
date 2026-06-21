@@ -98,7 +98,13 @@ class ResearchWorkflowService:
         # P2H: downloads land in the historical root; the public client is created lazily on demand.
         if self.context.historical_dir is None:
             self.context.historical_dir = historical_root
-        if self.context.market_client_factory is None:
+        # Wire the real public Bybit client only for real runs. When synthetic downloads are
+        # allowed (offline tests/dev) we leave the factory unset so the offline path is used and
+        # the suite never touches the live network; a fake client may still be injected explicitly.
+        if (
+            self.context.market_client_factory is None
+            and not self.context.allow_synthetic_download
+        ):
             self.context.market_client_factory = acq.default_market_client
         self.executor = ResearchJobExecutor(
             database, self, context=self.context, bot_instance_id=bot_instance_id,
