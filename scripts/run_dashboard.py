@@ -15,6 +15,7 @@ import argparse
 import sys
 
 from crypto_trading_bot.config.settings import get_settings
+from crypto_trading_bot.logging_config import configure_logging
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,6 +25,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     settings = get_settings()
+    # Configure structured logging so research worker steps (download, gates) log to stdout,
+    # which Docker/Caddy capture — otherwise step failures are only visible in the job DB.
+    configure_logging(level=settings.log_level, bot_instance_id=settings.bot_instance_id)
     if settings.database_url is None:
         print("DATABASE_URL is not configured.", file=sys.stderr)
         return 2

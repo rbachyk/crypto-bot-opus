@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from crypto_trading_bot.db.base import new_id, utcnow
 from crypto_trading_bot.db.repositories import ResearchWorkflowJobRepository
 from crypto_trading_bot.db.session import Database
+from crypto_trading_bot.logging_config import get_logger
 from crypto_trading_bot.research import jobs as jb
 from crypto_trading_bot.research import workflow as wf
 from crypto_trading_bot.research.jobs import JobStatus, WorkflowJob
@@ -41,6 +42,8 @@ from crypto_trading_bot.research.workflow import StepStatus, WorkflowStep
 
 if TYPE_CHECKING:
     from crypto_trading_bot.research.service import ResearchWorkflowService
+
+logger = get_logger(__name__)
 
 _SECRET_RE = re.compile(
     r"(://[^:@\s]+:[^@\s]+@)|((?:API[_-]?KEY|SECRET|PASSWORD|TOKEN|DATABASE_URL)\s*[=:]\s*\S+)",
@@ -160,6 +163,10 @@ class ResearchJobExecutor:
         run = self.service.get(job.run_id)
         if run is None:
             return
+        logger.info(
+            "research_step_started",
+            run_id=job.run_id, step=step.value, job_id=job.job_id, worker_id=self.worker_id,
+        )
 
         def on_update(pct: int, msg: str) -> None:
             job.progress_percent = max(job.progress_percent, pct)
@@ -204,6 +211,10 @@ class ResearchJobExecutor:
         job.result = {"summary": result.summary, "gate_results": result.gate_results}
         self._save_job(job)
         self._write_job_result(job)
+        logger.info(
+            "research_step_passed",
+            run_id=job.run_id, step=step.value, job_id=job.job_id, summary=result.summary,
+        )
 
     def _finish_failed(self, job: WorkflowJob, step: WorkflowStep, error: str) -> None:
         clean = sanitize_error(error)
@@ -215,6 +226,11 @@ class ResearchJobExecutor:
         job.finished_at = utcnow()
         self._save_job(job)
         self._write_job_result(job)
+        logger.warning(
+            "research_step_failed",
+            run_id=job.run_id, step=step.value, job_id=job.job_id, error=clean,
+            job_result=f"{job.run_id}/job_result.json",
+        )
 
     def _finish_cancelled(self, job: WorkflowJob, step: WorkflowStep) -> None:
         self.service.apply_result(job.run_id, step, StepResult(passed=False), StepStatus.cancelled)

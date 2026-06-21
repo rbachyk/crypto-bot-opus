@@ -15,6 +15,7 @@ import time
 
 from crypto_trading_bot.config.settings import get_settings
 from crypto_trading_bot.db.session import Database
+from crypto_trading_bot.logging_config import configure_logging
 from crypto_trading_bot.research.service import ResearchWorkflowService
 
 
@@ -25,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     settings = get_settings()
+    configure_logging(level=settings.log_level, bot_instance_id=settings.bot_instance_id)
     if settings.database_url is None:
         print("DATABASE_URL is not configured.", file=sys.stderr)
         return 2

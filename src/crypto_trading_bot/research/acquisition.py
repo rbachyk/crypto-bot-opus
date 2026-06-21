@@ -27,6 +27,9 @@ from typing import Protocol
 from crypto_trading_bot.data.historical_csv import load_symbol_csv
 from crypto_trading_bot.data.universe import load_fallback_universe
 from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.logging_config import get_logger
+
+logger = get_logger(__name__)
 
 # Conservative public-download settings (CLAUDE.md P2H §7).
 REQUEST_DELAY_SECONDS = 0.25
@@ -256,9 +259,17 @@ def _download_one(
             break
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
+            logger.warning(
+                "kline_download_retry",
+                symbol=symbol, attempt=attempt + 1, max_retries=MAX_RETRIES, error=last_err,
+            )
             backoff = RETRY_BACKOFF_SECONDS[min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)]
             config.sleep(backoff)
     if klines is None:
+        logger.error(
+            "kline_download_failed", symbol=symbol, retries=MAX_RETRIES,
+            reason=last_err or "download_failed",
+        )
         return SymbolDownload(symbol, path.name, 0, "failed", reason=last_err or "download_failed")
     resumed = path.is_file()
     _write_csv(path, klines)

@@ -29,6 +29,7 @@ from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner, PortfolioRunResult
+from crypto_trading_bot.logging_config import get_logger
 from crypto_trading_bot.ml.candidate_dataset import candidate_to_event
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
@@ -51,6 +52,7 @@ from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
 D = Decimal
 _T0 = datetime(2024, 1, 1, tzinfo=UTC)
 _REPORT_FILE = "candidate_dataset_report.json"
+logger = get_logger(__name__)
 
 
 @dataclass
@@ -299,12 +301,43 @@ def step_historical_download(run: WorkflowRun, ctx: StepContext, prog: Progress)
     prog(100, "writing completion report")
     name = _write_json(ctx, run, "historical_download_report.json", report)
     failed = report["failed_symbols"]
+    reasons = _failed_download_reasons(report)
+    if failed:
+        logger.warning(
+            "historical_download_failed",
+            run_id=run.run_id, downloaded=report["downloaded_symbols"],
+            failed_count=len(failed) if isinstance(failed, list) else failed,
+            failed_reasons=reasons, report=f"{run.run_id}/historical_download_report.json",
+        )
+    else:
+        logger.info(
+            "historical_download_complete",
+            run_id=run.run_id, downloaded=report["downloaded_symbols"], symbols=len(symbols),
+        )
     return StepResult(
         passed=not failed and bool(symbols),
-        summary={"downloaded_symbols": report["downloaded_symbols"], "failed_symbols": failed},
+        summary={
+            "downloaded_symbols": report["downloaded_symbols"],
+            "failed_symbols": failed,
+            "failed_reasons": reasons,
+        },
         artifacts={"historical_download_report": name},
-        error=None if not failed else f"download_failed: {failed}",
+        # Surface *why* each symbol failed (the per-symbol reason), not just the symbol list, so the
+        # job error_message is self-explanatory without opening the report artifact.
+        error=None if not failed else f"download_failed: {reasons}",
     )
+
+
+def _failed_download_reasons(report: dict[str, object]) -> dict[str, str]:
+    """Map each failed symbol to its per-symbol failure reason from the download report."""
+    per = report.get("per_symbol")
+    if not isinstance(per, list):
+        return {}
+    out: dict[str, str] = {}
+    for row in per:
+        if isinstance(row, dict) and row.get("status") == "failed":
+            out[str(row.get("symbol"))] = str(row.get("reason") or "unknown")
+    return out
 
 
 def _synthetic_download(
