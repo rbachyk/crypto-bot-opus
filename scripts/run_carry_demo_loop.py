@@ -143,6 +143,11 @@ def main(argv: list[str] | None = None) -> int:
     if not settings.has_demo_credentials or settings.trading_mode != TradingMode.bybit_demo:
         print("Demo creds missing or TRADING_MODE != bybit_demo.", file=sys.stderr)
         return 2
+    # Demo master switch (P2P): --place requires demo explicitly enabled (off by default).
+    if args.place and not settings.enable_demo_trading:
+        print("Refusing --place: ENABLE_DEMO_TRADING is not true (demo disabled by default).",
+              file=sys.stderr)
+        return 2
 
     symbol = validate_symbol(args.symbol)
     perp = BybitDemoExecutionClient.from_settings(settings)

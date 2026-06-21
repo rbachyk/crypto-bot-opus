@@ -54,7 +54,15 @@ class DemoTradingSession:
         self.settings = settings
         self.symbol = symbol
         self.strategy = strategy
-        self.place = place
+        self.place_requested = place
+        # Master demo switch (P2P): even with --place, never send orders unless demo is explicitly
+        # enabled. Disabled by default -> a requested placement degrades to dry-run, fail-safe.
+        self.place = place and settings.enable_demo_trading
+        if place and not settings.enable_demo_trading:
+            _log.warning(
+                "demo_place_downgraded_to_dry_run",
+                reason="enable_demo_trading_is_false", symbol=symbol,
+            )
         self.instance = settings.bot_instance_id
         self.session_id = new_id()
         self.starting_equity = Decimal(str(settings.account_starting_capital_usd))

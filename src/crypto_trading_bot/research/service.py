@@ -122,6 +122,9 @@ class ResearchWorkflowService:
         self.events = event_sink
         # P2M: paper sessions run inline (synchronous) when true, else in a daemon thread.
         self.inline_jobs = inline_jobs
+        # Serialises the read-modify-write of the paper/shadow session accumulators so two
+        # concurrent session threads for the same run can't drop a record (audit P2P).
+        self._session_append_lock = threading.Lock()
         # Production = 50 (the hard universe gate). Tests pass a small value to exercise the full
         # chain cheaply; strict 50-symbol behaviour is proven by a dedicated universe_size=50 run.
         self.required_universe_size = required_universe_size
@@ -791,16 +794,11 @@ class ResearchWorkflowService:
         return self._accumulated_sessions(run_id, "shadow_sessions.json")
 
     def _append_shadow_session(self, run_id: str, summary: dict[str, object]) -> None:
-        sessions = self._shadow_sessions(run_id)
-        sessions.append({
-            k: summary.get(k) for k in (
-                "session_id", "created_at", "shadow_signals", "valid_intents",
-                "invalid_intents", "symbols_in_scope",
-            )
-        })
-        run_dir = self.artifacts_dir / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "shadow_sessions.json").write_text(json.dumps(sessions, indent=2, default=str))
+        self._append_session(
+            run_id, "shadow_sessions.json", summary,
+            keys=("session_id", "created_at", "shadow_signals", "valid_intents",
+                  "invalid_intents", "symbols_in_scope"),
+        )
 
     def _accumulated_sessions(self, run_id: str, name: str) -> list[dict[str, object]]:
         path = safe_artifact_path(self.artifacts_dir, run_id, name)
@@ -817,22 +815,25 @@ class ResearchWorkflowService:
         return self._accumulated_sessions(run_id, "paper_sessions.json")
 
     def _append_paper_session(self, run_id: str, summary: dict[str, object]) -> None:
-        sessions = self._paper_sessions(run_id)
-        # Keep each session's Gate B signals compact; the full per-session report lives separately.
-        sessions.append({
-            k: summary.get(k) for k in (
-                "session_id", "created_at", "trade_count", "candidates_recorded",
-                "duplicate_decisions", "no_trade_decisions", "symbols_traded",
-            )
-        })
-        run_dir = self.artifacts_dir / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "paper_sessions.json").write_text(json.dumps(sessions, indent=2, default=str))
+        self._append_session(
+            run_id, "paper_sessions.json", summary,
+            keys=("session_id", "created_at", "trade_count", "candidates_recorded",
+                  "duplicate_decisions", "no_trade_decisions", "symbols_traded"),
+        )
 
-    def _write_artifact_json(self, run_id: str, name: str, payload: dict[str, object]) -> None:
-        run_dir = self.artifacts_dir / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / name).write_text(json.dumps(payload, indent=2, default=str))
+    def _append_session(
+        self, run_id: str, name: str, summary: dict[str, object], *, keys: tuple[str, ...]
+    ) -> None:
+        """Atomically append a compact session record to its accumulator (audit P2P: locked RMW)."""
+        with self._session_append_lock:
+            sessions = self._accumulated_sessions(run_id, name)
+            sessions.append({k: summary.get(k) for k in keys})
+            self._write_artifact_json(run_id, name, sessions)
+
+    def _write_artifact_json(self, run_id: str, name: str, payload: object) -> None:
+        path = safe_artifact_path(self.artifacts_dir, run_id, name)  # traversal-safe write
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, default=str))
 
     def _read_artifact_json(self, run_id: str, name: str) -> dict[str, object] | None:
         path = safe_artifact_path(self.artifacts_dir, run_id, name)

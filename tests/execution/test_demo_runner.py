@@ -60,8 +60,11 @@ def fresh_db(tmp_path: Path) -> Iterator[Database]:
         db.dispose()
 
 
-def _session(fresh_db, client, *, place=True, strategy=None) -> DemoTradingSession:
-    settings = make_settings()
+def _session(
+    fresh_db, client, *, place=True, strategy=None, enable_demo=True
+) -> DemoTradingSession:
+    # Demo placement requires the master switch ON (P2P); tests that verify real placement opt in.
+    settings = make_settings(enable_demo_trading=enable_demo)
     return DemoTradingSession(
         fresh_db, settings, symbol="ETHUSDT",
         strategy=strategy or OneShotStrategy(30, long_signal()), client=client, place=place,
@@ -84,6 +87,15 @@ def test_dry_run_records_but_places_nothing(fresh_db: Database) -> None:
     with _session(fresh_db, client, place=False) as run:
         result = run.step(_history(30))
     assert result.action == "enter_dry" and client.placed == []
+
+
+def test_place_requested_but_demo_disabled_downgrades_to_dry_run(fresh_db: Database) -> None:
+    # Master switch (P2P): --place is honoured only when ENABLE_DEMO_TRADING is true.
+    client = _FakeDemoClient()
+    with _session(fresh_db, client, place=True, enable_demo=False) as run:
+        assert run.place is False and run.place_requested is True
+        result = run.step(_history(30))
+    assert result.action == "enter_dry" and client.placed == []  # nothing sent to the exchange
 
 
 def test_no_signal_is_no_trade(fresh_db: Database) -> None:

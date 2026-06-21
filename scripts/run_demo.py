@@ -48,6 +48,14 @@ def main(argv: list[str] | None = None) -> int:
     if settings.database_url is None:
         print("DATABASE_URL is not configured.", file=sys.stderr)
         return 2
+    # Demo master switch (P2P): refuse --place unless demo is explicitly enabled (off by default).
+    if args.place and not settings.enable_demo_trading:
+        print(
+            "Refusing --place: ENABLE_DEMO_TRADING is not true. Demo is disabled by default; set "
+            "ENABLE_DEMO_TRADING=true to place real demo orders, or drop --place for a dry run.",
+            file=sys.stderr,
+        )
+        return 2
 
     symbol = validate_symbol(args.symbol)
     tf = Timeframe.from_string(args.timeframe)
