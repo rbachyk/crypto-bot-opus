@@ -92,6 +92,9 @@ class UniverseVersion:
     target_size: int
     selected_count: int
     passed: bool
+    # Per-selected-symbol baseline median daily quote volume - the reference the daily health check
+    # compares live 24h volume against (P2L). Stored so health needs no candle reload.
+    liquidity_baselines: dict[str, float] = field(default_factory=dict)
     reason: str | None = None
     warnings: list[str] = field(default_factory=list)
 
@@ -107,6 +110,7 @@ class UniverseVersion:
             "excluded_symbols": self.excluded_symbols,
             "exclusion_reasons": self.exclusion_reasons,
             "liquidity_score_components": self.liquidity_score_components,
+            "liquidity_baselines": self.liquidity_baselines,
             "btc_eth_included": self.btc_eth_included,
             "is_demo_live_eligible": self.is_demo_live_eligible,
             "target_size": self.target_size,
@@ -206,12 +210,18 @@ def build_universe(
 
     passed = len(selected) == size
     reason = None if passed else "fewer_than_target_eligible_symbols"
+    by_symbol = {s.symbol: s for s in liquidities}
+    baselines = {
+        sym: float(by_symbol[sym].median_daily_quote_volume_90d)
+        for sym in selected if sym in by_symbol
+    }
     return UniverseVersion(
         universe_id=uid, created_at=created, source=source.value, lookback_days=lookback,
         ranking_method=_ranking_method(has_spread),
         symbols=selected, included_symbols=selected,
         excluded_symbols=sorted(excluded), exclusion_reasons=excluded,
         liquidity_score_components={s: components[s] for s in selected if s in components},
+        liquidity_baselines=baselines,
         btc_eth_included=all(sym in selected for sym in market_context),
         is_demo_live_eligible=demo_live, target_size=size, selected_count=len(selected),
         passed=passed, reason=reason, warnings=warnings,

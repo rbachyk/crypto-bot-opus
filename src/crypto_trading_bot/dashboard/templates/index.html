@@ -300,6 +300,7 @@
         <details id="wf-universe-panel" style="margin-top:8px"><summary>Universe (version · source · health)</summary>
           <div id="wf-universe-info" class="muted" style="margin-top:6px">No universe built yet.</div>
           <div id="wf-universe-health" class="muted" style="margin-top:6px"></div>
+          <div style="margin-top:6px"><button id="wf-health-btn" onclick="wfHealthCheck()">Refresh health (live 24h)</button> <span id="wf-health-live" class="muted"></span></div>
         </details>
         <table id="wf-steps"><colgroup>
           <col style="width:15%"><col style="width:9%"><col style="width:16%"><col style="width:11%"><col style="width:23%"><col style="width:14%"><col style="width:12%">
@@ -549,25 +550,37 @@ async function loadPage(page){
 // the pushed event payloads. wfRefresh() is called only on terminal events, never on a timer.
 let WF_RUN=null; let WF_SSE=null;
 const WF_EVENT_TYPES=['workflow.created','workflow.updated','workflow.step.started','workflow.step.progress','workflow.step.passed','workflow.step.failed','workflow.step.blocked','workflow.step.stale','job.queued','job.started','job.progress','job.heartbeat','job.cancel_requested','job.cancelled','job.failed','job.passed','job.deleted','artifact.created','gate.updated'];
+// P2L: backtest/paper/carry runners publish on the same stream so experiments/carry update over SSE.
+const RUNNER_EVENT_TYPES=[];
+['paper','backtest','demo'].forEach(k=>['started','progress','paused','resumed','cancelled','deleted','completed','failed'].forEach(a=>RUNNER_EVENT_TYPES.push(k+'.runner.'+a)));
 const WF_REFRESH_EVENTS=new Set(['workflow.created','workflow.updated','workflow.step.passed','workflow.step.failed','workflow.step.stale','job.passed','job.failed','job.cancelled','job.deleted']);
 function wfConn(html){ const el=$('wf-conn'); if(el) el.innerHTML='Stream: '+html; }
 function wfStartStream(){
-  if(WF_SSE){ return; }  // a single subscription for the whole dashboard session
+  if(WF_SSE){ return; }  // a single global subscription for the whole dashboard session
   wfConn('<span style="color:#d9a">connecting…</span>');
-  const es=new EventSource('/api/events/stream');  // server-pushed; replaces the old 5s poll
+  const es=new EventSource('/api/events/stream');  // server-pushed; replaces all status/progress polling
   WF_SSE=es;
   es.onopen=()=>wfConn('<span class="pos">connected</span>');
   es.onerror=()=>wfConn('<span class="neg">reconnecting…</span>');  // EventSource auto-reconnects
   WF_EVENT_TYPES.forEach(t=>es.addEventListener(t,ev=>{ try{ wfOnEvent(t,JSON.parse(ev.data)); }catch(e){ console.error(e); } }));
+  RUNNER_EVENT_TYPES.forEach(t=>es.addEventListener(t,ev=>{ try{ onRunnerEvent(t,JSON.parse(ev.data)); }catch(e){ console.error(e); } }));
 }
 let WF_REFRESH_PENDING=false;
 function wfOnEvent(type,data){
   if(data.run_id && WF_RUN && data.run_id!==WF_RUN) return;  // ignore other runs' events
-  $('wf-conn') && wfConn('<span class="pos">connected</span> · '+type+(data.message?(' — '+data.message):''));
+  wfConn('<span class="pos">connected</span> · '+type+(data.message?(' — '+data.message):''));
   if(type==='job.progress'||type==='job.started'||type==='job.queued'||type==='job.heartbeat'){ wfRenderJobLive(data); }
   if(WF_REFRESH_EVENTS.has(type) && CURRENT==='workflow' && !WF_REFRESH_PENDING){
     WF_REFRESH_PENDING=true; setTimeout(()=>{ WF_REFRESH_PENDING=false; if(CURRENT==='workflow') wfRefresh().catch(()=>{}); },150);
   }
+}
+// P2L: refresh the experiments/carry/overview page from pushed runner events (no polling).
+let RUNNER_REFRESH_PENDING=false;
+function onRunnerEvent(type,data){
+  wfConn('<span class="pos">connected</span> · '+type+(data.message?(' — '+data.message):''));
+  if(!['experiments','carry','overview'].includes(CURRENT) || RUNNER_REFRESH_PENDING) return;
+  RUNNER_REFRESH_PENDING=true;
+  setTimeout(()=>{ RUNNER_REFRESH_PENDING=false; loadPage(CURRENT).catch(()=>{}); },200);
 }
 function wfRenderJobLive(d){
   const box=$('wf-job-status'); if(!box) return;
@@ -682,6 +695,19 @@ async function wfUniverse(){
       +Object.entries((u.health&&u.health.state_counts)||{}).map(([k,n])=>k+'='+n).join(' · ')
       +(disabled.length?' · <span class="neg">no new entries: '+disabled.join(', ')+'</span>':' · <span class="pos">all healthy</span>');
   }catch(e){ info.textContent='universe unavailable'; }
+}
+async function wfHealthCheck(){
+  const live=$('wf-health-live'); if(!WF_RUN){ live.textContent='no run selected'; return; }
+  live.textContent='checking live 24h volume…';
+  try{
+    const r=await fetch('/api/research/workflows/'+WF_RUN+'/universe/health-check',{method:'POST'});
+    const u=await r.json();
+    if(!u.available){ live.textContent='no universe built yet'; return; }
+    const counts=Object.entries((u.health&&u.health.state_counts)||{}).map(([k,n])=>k+'='+n).join(' · ');
+    const disabled=(u.health&&u.health.disabled_for_new_entries)||[];
+    live.innerHTML=(u.live_data?'<span class="pos">live</span>':'<span style="color:#d9a">no live data (baseline)</span>')
+      +' · '+counts+(disabled.length?' · <span class="neg">no new entries: '+disabled.join(', ')+'</span>':'');
+  }catch(e){ live.textContent='health check failed: '+e; }
 }
 async function wfPreflight(){
   const u=encodeURIComponent($('wf-universe').value||'50');
@@ -1013,7 +1039,7 @@ async function runExperiment(){
   try{ const r=await fetch(`/experiments/run?strategy=${strat}&symbols=${syms}&config=${cfg}${tfDet()}`,{method:'POST'}); const j=await r.json();
     if(r.ok&&j.run_id) startBatch([j.run_id], strat);
     el.textContent=r.ok?('queued '+(j.run_id||'').slice(0,8)+' (background; refreshing…)'):('error: '+(j.detail||r.status));
-  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2000);
+  }catch(e){ el.textContent='failed: '+e; } loadExperiments();
 }
 async function runSweep(){
   const el=$('exp-status'); el.textContent='launching sweep…'; const strat=$('exp-strategy').value;
@@ -1023,14 +1049,14 @@ async function runSweep(){
   try{ const r=await fetch(`/experiments/sweep?strategy=${strat}&symbols=${syms}&param=${param}&values=${values}${tfDet()}`,{method:'POST'}); const j=await r.json();
     if(r.ok&&j.run_ids) startBatch(j.run_ids, `sweep ${$('exp-param').value.trim()}`);
     el.textContent=r.ok?('queued '+(j.run_ids||[]).length+' runs (background; refreshing…)'):('error: '+(j.detail||r.status));
-  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
+  }catch(e){ el.textContent='failed: '+e; } loadExperiments();
 }
 async function screenVariants(){
   const el=$('suite-status'); el.textContent='screening variants individually…'; const syms=encodeURIComponent($('exp-symbols').value);
   try{ const r=await fetch(`/experiments/variants/screen?symbols=${syms}${tfDet()}`,{method:'POST'}); const j=await r.json();
     if(r.ok&&j.run_ids) startBatch(j.run_ids, 'variant screen');
     el.textContent=r.ok?('queued '+(j.variants_screened||0)+' variant screens (background; refreshing…)'):('error: '+(j.detail||r.status));
-  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
+  }catch(e){ el.textContent='failed: '+e; } loadExperiments();
 }
 async function runSuites(){
   const el=$('suite-status'); el.textContent='launching suites…'; const syms=encodeURIComponent($('exp-symbols').value);
@@ -1038,27 +1064,27 @@ async function runSuites(){
   try{ const r=await fetch(`/experiments/suites/run?symbols=${syms}&top=${top}${tfDet()}`,{method:'POST'}); const j=await r.json();
     if(r.ok&&j.run_ids) startBatch(j.run_ids, 'suite run');
     el.textContent=r.ok?('queued '+(j.suites||0)+' suite backtests (background; refreshing…)'):('error: '+(j.detail||r.status));
-  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,2500);
+  }catch(e){ el.textContent='failed: '+e; } loadExperiments();
 }
 let EXP_PAUSED=false;
 async function togglePause(){
   const el=$('suite-status'); const to=!EXP_PAUSED; el.textContent=to?'pausing worker…':'resuming worker…';
   try{ const r=await fetch('/experiments/'+(to?'pause':'resume'),{method:'POST'}); const j=await r.json();
     el.textContent=r.ok?(j.paused?'worker paused — no new backtests start (survives redeploy); running one finishes':'worker resumed — processing the queue'):('error: '+(j.detail||r.status));
-  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,800);
+  }catch(e){ el.textContent='failed: '+e; } loadExperiments();
 }
 async function cancelExperiments(){
   const el=$('suite-status'); el.textContent='cancelling…';
   try{ const r=await fetch('/experiments/cancel',{method:'POST'}); const j=await r.json();
     el.textContent=r.ok?('cancelled '+(j.cancelled||0)+' job(s) — running one aborts within ~1s'):('error: '+(j.detail||r.status));
-  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,1200);
+  }catch(e){ el.textContent='failed: '+e; } loadExperiments();
 }
 async function clearExperiments(){
   if(!confirm('Delete ALL experiment rows and empty the queue? This cannot be undone.')) return;
   const el=$('suite-status'); el.textContent='clearing…';
   try{ const r=await fetch('/experiments/clear',{method:'POST'}); const j=await r.json();
     el.textContent=r.ok?('cleared '+(j.deleted||0)+' experiment(s) — queue empty'):('error: '+(j.detail||r.status));
-  }catch(e){ el.textContent='failed: '+e; } setTimeout(loadExperiments,1200);
+  }catch(e){ el.textContent='failed: '+e; } loadExperiments();
 }
 
 async function loadCarry(){
@@ -1086,7 +1112,7 @@ async function loadCarry(){
 }
 async function runCarry(){ const el=$('carry-run-status'); el.textContent='launching…';
   try{ const r=await fetch('/carry/run?symbol=ETHUSDT',{method:'POST'}); const j=await r.json();
-    el.textContent='queued '+(j.run_id||'').slice(0,8)+' (background; refreshing…)'; }catch(e){ el.textContent='failed: '+e; } setTimeout(loadCarry,1500);
+    el.textContent='queued '+(j.run_id||'').slice(0,8)+' (background; refreshing…)'; }catch(e){ el.textContent='failed: '+e; } loadCarry();
 }
 
 async function loadGateA(){
@@ -1103,10 +1129,11 @@ async function loadGateA(){
 }
 async function ctl(a){ $('ctl-status').textContent='…'; await fetch('/bot/'+a,{method:'POST'}); $('ctl-status').textContent=a+' done'; loadTopbar(); }
 
-// init
+// init — P2L: event-driven. A single global SSE stream pushes workflow + runner updates; there is
+// NO polling loop. The topbar/scope refresh once at boot and after user control actions.
 (async()=>{
   await loadTopbar(); await loadScopeOptions(); show(location.hash.slice(1)||'overview');
-  setInterval(()=>{ loadTopbar(); loadScopeOptions(); if(['overview','experiments','carry'].includes(CURRENT)) loadPage(CURRENT); }, 6000);
+  wfStartStream();  // global; experiments/carry/overview/workflow all update from pushed events
 })();
 </script>
 </body>

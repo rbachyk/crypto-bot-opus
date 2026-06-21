@@ -32,6 +32,7 @@ from crypto_trading_bot.execution.carry import (
     build_carry_events,
 )
 from crypto_trading_bot.logging_config import get_logger
+from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.risk.engine import RiskEngine
 from crypto_trading_bot.strategies.carry import CarryStrategyConfig, FundingCarryStrategy
 
@@ -86,6 +87,12 @@ def default_carry_fetch(
     return rates, perp_k, spot_k
 
 
+def _emit_runner(sink: EventSink | None, action: str, run_id: str, **extra: object) -> None:
+    """Publish a backtest.runner.* event for a carry run (P2L). No-op without a sink."""
+    if sink is not None:
+        sink.emit(f"backtest.runner.{action}", runner_id=run_id, **extra)
+
+
 def execute_carry_run(
     database: Database,
     settings: Settings,
@@ -93,6 +100,7 @@ def execute_carry_run(
     run_id: str,
     params: CarryRunParams,
     fetch: CarryFetch = default_carry_fetch,
+    event_sink: EventSink | None = None,
 ) -> None:
     """Run one paper carry backtest and record the result. Updates status as it progresses."""
     instance = settings.bot_instance_id
@@ -102,6 +110,7 @@ def execute_carry_run(
             run.status = "running"
             run.started_at = utcnow()
             session.commit()
+    _emit_runner(event_sink, "started", run_id, status="running", message=f"carry {params.symbol}")
 
     try:
         start = params.start or datetime(2021, 1, 1, tzinfo=UTC)
@@ -136,6 +145,8 @@ def execute_carry_run(
                 run.error = str(exc)[:500]
                 run.finished_at = utcnow()
                 session.commit()
+        _emit_runner(event_sink, "failed", run_id, status="failed",
+                     summary={"error": str(exc)[:200]})
         return
 
     with database.session() as session:
@@ -155,20 +166,33 @@ def execute_carry_run(
             run.ending_equity = result.ending_equity
             run.result = result.to_dict()
             session.commit()
+    _emit_runner(event_sink, "completed", run_id, status="completed", progress_percent=100,
+                 summary={"realized_net_pnl": str(result.realized_net_pnl)})
 
 
 class CarryRunScheduler:
     """Schedules carry runs off the request: a daemon thread in prod, inline in tests."""
 
-    def __init__(self, *, fetch: CarryFetch = default_carry_fetch, inline: bool = False) -> None:
+    def __init__(
+        self, *, fetch: CarryFetch = default_carry_fetch, inline: bool = False,
+        event_sink: EventSink | None = None,
+    ) -> None:
         self.fetch = fetch
         self.inline = inline
+        self.events = event_sink
+
+    def set_event_sink(self, sink: EventSink) -> None:
+        """Attach the shared event bus after construction (the app owns the single bus)."""
+        self.events = sink
 
     def schedule(
         self, *, database: Database, settings: Settings, run_id: str, params: CarryRunParams
     ) -> None:
         def _work() -> None:
-            execute_carry_run(database, settings, run_id=run_id, params=params, fetch=self.fetch)
+            execute_carry_run(
+                database, settings, run_id=run_id, params=params, fetch=self.fetch,
+                event_sink=self.events,
+            )
 
         if self.inline:
             _work()

@@ -84,6 +84,10 @@ class BybitPublicAcquisitionClient:
                 break
         return rows
 
+    def fetch_turnover_24h(self) -> dict[str, float]:
+        """Public 24h quote volume per symbol (P2L live health feed). Read-only public endpoint."""
+        return self._fetch_turnover_24h()
+
     def _fetch_turnover_24h(self) -> dict[str, float]:
         """24h quote volume per symbol from the public tickers endpoint (one un-paged call)."""
         resp = self._http.get(f"{self._base_url}{_TICKERS_PATH}", params={"category": "linear"})

@@ -147,6 +147,10 @@ def create_app(
             ),
             event_sink=event_bus,
         )
+    # P2L: the experiment/carry runners publish backtest.runner.* events onto the same bus so the
+    # dashboard updates over SSE instead of polling.
+    carry_scheduler.set_event_sink(event_bus)
+    exp_scheduler.set_event_sink(event_bus)
     # Restore a durable pause BEFORE recovery so re-queued jobs don't start until resumed.
     with database.session() as _s:
         _paused = BotControlStateRepository(_s).experiments_paused(
@@ -597,7 +601,9 @@ def create_app(
     def experiments_cancel(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
         # Cancel every queued AND running experiment (a running backtest aborts at its next
         # checkpoint, within ~a second).
-        return svc.cancel_pending_experiments()
+        result = svc.cancel_pending_experiments()
+        event_bus.emit("backtest.runner.cancelled", status="cancelled", summary=result)
+        return result
 
     @app.post("/experiments/clear", dependencies=[Depends(require_auth)])
     def experiments_clear(svc: DashboardService = Depends(get_service)) -> dict[str, Any]:
@@ -605,6 +611,7 @@ def create_app(
         # worker so the cleared queue is ready for new runs. Irreversible.
         result = svc.clear_all_experiments()
         exp_scheduler.resume()
+        event_bus.emit("backtest.runner.deleted", status="deleted", summary=result)
         return result
 
     @app.post("/experiments/pause", dependencies=[Depends(require_auth)])
@@ -912,6 +919,15 @@ def create_app(
     def research_universe(run_id: str) -> dict[str, Any]:
         _research_run_or_404(run_id)
         return research.universe_panel(run_id)
+
+    @app.post(
+        "/api/research/workflows/{run_id}/universe/health-check",
+        dependencies=[Depends(require_auth)],
+    )
+    def research_universe_health_check(run_id: str) -> dict[str, Any]:
+        # P2L: on-demand daily health against live public 24h volume (no polling; never re-selects).
+        _research_run_or_404(run_id)
+        return research.universe_health_check(run_id)
 
     @app.get("/api/research/workflows/{run_id}/gate-a", dependencies=[Depends(require_auth)])
     def research_gate_a(run_id: str) -> dict[str, Any]:

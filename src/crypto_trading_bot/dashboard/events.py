@@ -41,7 +41,10 @@ RUNNER_EVENT_TYPES: tuple[str, ...] = (
     *(
         f"{kind}.runner.{action}"
         for kind in ("paper", "backtest", "demo")
-        for action in ("started", "progress", "paused", "resumed", "cancelled", "deleted")
+        for action in (
+            "started", "progress", "paused", "resumed",
+            "cancelled", "deleted", "completed", "failed",
+        )
     ),
     "demo.runner.locked",
 )

@@ -23,6 +23,11 @@ from crypto_trading_bot.research import workflow as wf
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.executor import JobActiveError, ResearchJobExecutor
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
+from crypto_trading_bot.research.health_feed import (
+    TurnoverProvider,
+    build_health_inputs,
+    fetch_live_signals,
+)
 from crypto_trading_bot.research.jobs import WorkflowJob
 from crypto_trading_bot.research.reaper import (
     DEFAULT_STALE_AFTER_SECONDS,
@@ -574,6 +579,44 @@ class ResearchWorkflowService:
             "run_id": run_id, "available": True,
             "universe": versioned, "gate": gate, "health": health.to_dict(),
         }
+
+    def universe_health_check(self, run_id: str) -> dict[str, object]:
+        """Run the daily health check against LIVE public signals (P2L) - never re-selects.
+
+        Best-effort: fetches public 24h quote volume for the frozen universe and marks degraded/
+        disabled symbols. Offline or without a public client it falls back to baseline (healthy).
+        Read-only public data; no orders, no private access.
+        """
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        versioned = self._read_artifact_json(run_id, "universe_50_versioned.json")
+        if versioned is None:
+            return {"run_id": run_id, "available": False, "reason": "universe_not_built_yet"}
+        raw_symbols = versioned.get("symbols")
+        symbols = [str(s) for s in raw_symbols] if isinstance(raw_symbols, list) else []
+        raw_base = versioned.get("liquidity_baselines")
+        baselines = {
+            str(k): float(v) for k, v in raw_base.items()
+        } if isinstance(raw_base, dict) else {}
+        signals = fetch_live_signals(symbols, self._turnover_provider())
+        inputs = build_health_inputs(symbols, baselines, signals)
+        report = evaluate_universe_health(
+            universe_id=str(versioned.get("universe_id", run_id)), symbols=symbols, inputs=inputs,
+        )
+        return {
+            "run_id": run_id, "available": True, "live_data": signals.has_live_data,
+            "universe_id": str(versioned.get("universe_id", run_id)),
+            "health": report.to_dict(),
+        }
+
+    def _turnover_provider(self) -> TurnoverProvider:
+        """Public 24h-turnover fetch from the market client, or an empty provider when offline."""
+        factory = self.context.market_client_factory
+        client = factory() if factory else None
+        fetch = getattr(client, "fetch_turnover_24h", None)
+        if callable(fetch):
+            return fetch
+        return dict
 
     def _read_artifact_json(self, run_id: str, name: str) -> dict[str, object] | None:
         path = safe_artifact_path(self.artifacts_dir, run_id, name)

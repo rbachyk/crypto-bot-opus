@@ -38,6 +38,7 @@ from crypto_trading_bot.exchange.bybit import BybitPublicMarketData
 from crypto_trading_bot.logging_config import get_logger
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
+from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
 from crypto_trading_bot.strategies.base import Strategy
@@ -164,6 +165,12 @@ def backtest_portfolio_manager(symbols: list[str]) -> PortfolioRiskManager:
     )
 
 
+def _emit_runner(sink: EventSink | None, action: str, run_id: str, **extra: object) -> None:
+    """Publish a backtest.runner.* event (P2L). No-op without a sink; never raises to the caller."""
+    if sink is not None:
+        sink.emit(f"backtest.runner.{action}", runner_id=run_id, **extra)
+
+
 def execute_strategy_experiment(
     database: Database,
     settings: Settings,
@@ -171,6 +178,7 @@ def execute_strategy_experiment(
     run_id: str,
     spec: ExperimentSpec,
     fetch: ExperimentFetch = default_experiment_fetch,
+    event_sink: EventSink | None = None,
 ) -> None:
     """Run one multi-symbol combined backtest for ``spec`` and record the comparable result."""
     instance = settings.bot_instance_id
@@ -184,6 +192,8 @@ def execute_strategy_experiment(
         exp.started_at = utcnow()
         exp.progress = 0.0
         session.commit()
+    _emit_runner(event_sink, "started", run_id, status="running", progress_percent=0,
+                 message=f"{spec.strategy_name} · {len(spec.symbols)} symbols")
 
     # Persist the live backtest progress (0..1), throttled so a long job updates a handful of
     # times per second at most — enough for a smooth bar without hammering the DB.
@@ -213,6 +223,9 @@ def execute_strategy_experiment(
             exp.trade_count = partial_trades[0]
             exp.net_profit = partial_net[0]
             session.commit()
+        _emit_runner(event_sink, "progress", run_id, status="running",
+                     progress_percent=int(frac * 100),
+                     message=f"trades {partial_trades[0]}")
 
     try:
         start = spec.start or datetime(2021, 1, 1, tzinfo=UTC)
@@ -244,6 +257,7 @@ def execute_strategy_experiment(
                 exp.status = "cancelled"
                 exp.finished_at = utcnow()
                 session.commit()
+        _emit_runner(event_sink, "cancelled", run_id, status="cancelled")
         return
     except Exception as exc:
         _log.error("experiment_failed", run_id=run_id, error=str(exc))
@@ -254,6 +268,8 @@ def execute_strategy_experiment(
                 exp.error = str(exc)[:500]
                 exp.finished_at = utcnow()
                 session.commit()
+        _emit_runner(event_sink, "failed", run_id, status="failed",
+                     summary={"error": str(exc)[:200]})
         return
 
     m = result.combined
@@ -285,6 +301,8 @@ def execute_strategy_experiment(
             exp.oos_max_drawdown_pct = oos_m.max_drawdown_pct
             exp.result = oos.to_dict()
             session.commit()
+    _emit_runner(event_sink, "completed", run_id, status="completed", progress_percent=100,
+                 summary={"trade_count": m.trade_count, "oos_passed": oos.gate.passed})
 
 
 def recover_interrupted_experiments(
@@ -362,10 +380,12 @@ class ExperimentScheduler:
     """
 
     def __init__(
-        self, *, fetch: ExperimentFetch = default_experiment_fetch, inline: bool = False
+        self, *, fetch: ExperimentFetch = default_experiment_fetch, inline: bool = False,
+        event_sink: EventSink | None = None,
     ) -> None:
         self.fetch = fetch
         self.inline = inline
+        self.events = event_sink
         self._queue: queue.Queue[_Job] = queue.Queue()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -374,11 +394,21 @@ class ExperimentScheduler:
         self._running = threading.Event()
         self._running.set()
 
+    def set_event_sink(self, sink: EventSink) -> None:
+        """Attach the shared event bus after construction (the app owns the single bus)."""
+        self.events = sink
+
     def pause(self) -> None:
         self._running.clear()
+        if self.events is not None:
+            self.events.emit("backtest.runner.paused", status="paused", message="paused")
 
     def resume(self) -> None:
         self._running.set()
+        if self.events is not None:
+            self.events.emit(
+                "backtest.runner.resumed", status="running", message="experiments resumed"
+            )
         self._ensure_worker()  # restart the worker if it had drained/exited
 
     def is_paused(self) -> bool:
@@ -421,5 +451,6 @@ class ExperimentScheduler:
 
     def _run(self, job: _Job) -> None:
         execute_strategy_experiment(
-            job.database, job.settings, run_id=job.run_id, spec=job.spec, fetch=self.fetch
+            job.database, job.settings, run_id=job.run_id, spec=job.spec, fetch=self.fetch,
+            event_sink=self.events,
         )
