@@ -47,6 +47,12 @@ services:
     env_file: [.env.opus]
     environment:
       DATABASE_URL: postgresql+psycopg://crypto_bot_opus:${POSTGRES_PASSWORD}@postgres:5432/crypto_bot_opus
+    volumes:
+      # Persist research downloads (data/historical) and run artifacts (data/research_runs) on the
+      # host. Without this, the workflow writes 50 CSVs + the download report into the container's
+      # ephemeral FS - invisible on the host and lost on restart. Read-write (the research service
+      # mounts the same path read-only for backtests).
+      - ./data:/app/data
     ports:
       # Localhost-only on the HOST; Caddy reverse-proxies crypto-bot-opus.datonum.com.
       - "127.0.0.1:8503:8503"
