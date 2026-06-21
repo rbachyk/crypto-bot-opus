@@ -248,18 +248,29 @@ def step_symbol_discovery(run: WorkflowRun, ctx: StepContext, prog: Progress) ->
 def step_symbol_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(40, "reading discovery")
     discovery = _read_artifact(ctx, run, "symbol_discovery.json")
+    # Drop symbols listed after the window start so we never select one that cannot cover the
+    # requested range (and would fail DOWNLOAD_VALIDATION, forcing a re-selection).
+    start, _ = _run_dates(run)
     # Always target the run's mandatory universe size (P2J-fix), not an ad-hoc context size.
-    selection = acq.select_symbols(discovery, size=required_universe_size(run))
+    selection = acq.select_symbols(discovery, size=required_universe_size(run), start=start)
     prog(80, "writing selected_symbols_50")
     name = _write_json(ctx, run, "selected_symbols_50.json", selection)
     prog(100, "done")
     passed = bool(selection["passed"])
+    excluded = selection.get("excluded_listed_after_start") or []
+    if excluded:
+        logger.info(
+            "symbol_selection_excluded_recent_listings",
+            run_id=run.run_id, excluded_count=len(excluded) if isinstance(excluded, list) else 0,
+            history_start=selection.get("history_start"),
+        )
     return StepResult(
         passed=passed,
         summary={
             "selected_count": selection["selected_count"],
             "includes_btc": selection.get("includes_btc"),
             "includes_eth": selection.get("includes_eth"),
+            "excluded_listed_after_start": len(excluded) if isinstance(excluded, list) else 0,
             "reason": selection.get("reason"),
         },
         artifacts={"selected_symbols_50": name},

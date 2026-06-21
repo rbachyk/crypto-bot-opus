@@ -133,10 +133,29 @@ def _inst_dict(i: InstrumentInfo) -> dict[str, object]:
 
 
 # --------------------------------------------------------------- selection
+def parse_launch_time(value: object) -> datetime | None:
+    """Parse Bybit ``launchTime`` (epoch milliseconds, as a string) into a UTC datetime."""
+    if value in (None, "", "0"):
+        return None
+    try:
+        return datetime.fromtimestamp(int(str(value)) / 1000, tz=UTC)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def select_symbols(
-    discovery: dict[str, object], *, size: int = TARGET_UNIVERSE_SIZE
+    discovery: dict[str, object],
+    *,
+    size: int = TARGET_UNIVERSE_SIZE,
+    start: datetime | None = None,
 ) -> dict[str, object]:
-    """Deterministically select exactly ``size`` symbols (BTC/ETH first), or fail with a reason."""
+    """Deterministically select exactly ``size`` symbols (BTC/ETH first), or fail with a reason.
+
+    When ``start`` is given, symbols whose Bybit ``launchTime`` is after ``start`` are dropped
+    first: they were listed mid-window and cannot cover the requested range, so selecting them
+    only to have DOWNLOAD_VALIDATION reject them later (and force a re-selection) is wasteful. A
+    symbol with no launch metadata is kept (we cannot prove it is too new).
+    """
     raw = discovery.get("instruments", [])
     raw_list: list[dict[str, object]] = list(raw) if isinstance(raw, list) else []
     instruments = [
@@ -144,27 +163,55 @@ def select_symbols(
             symbol=str(d["symbol"]), status=str(d.get("status", "Trading")),
             quote_coin=str(d.get("quote_coin", "USDT")),
             quote_volume_24h=_as_float(d.get("quote_volume_24h")),
+            launch_time=str(d["launch_time"]) if d.get("launch_time") else None,
         )
         for d in raw_list
     ]
-    eligible = [i for i in instruments if i.is_tradeable_usdt_perp]
+    tradeable = [i for i in instruments if i.is_tradeable_usdt_perp]
+    eligible, excluded_too_new = _filter_listed_before(tradeable, start)
     # Rank by 24h quote volume when present (desc), then symbol asc for determinism.
     eligible.sort(key=lambda i: (-(i.quote_volume_24h or 0.0), i.symbol))
     ordered = _prioritize_context(eligible)
     selected = [i.symbol for i in ordered[:size]]
-    if len(selected) < size:
-        return {
-            "selected": selected, "selected_count": len(selected), "target_size": size,
-            "eligible_count": len(eligible), "passed": False,
-            "reason": "fewer_than_50_eligible_symbols",
-            "source": discovery.get("source"),
-        }
-    return {
+    common: dict[str, object] = {
         "selected": selected, "selected_count": len(selected), "target_size": size,
-        "eligible_count": len(eligible), "passed": True,
-        "includes_btc": "BTCUSDT" in selected, "includes_eth": "ETHUSDT" in selected,
+        "eligible_count": len(eligible), "excluded_listed_after_start": excluded_too_new,
+        "history_start": start.isoformat() if start else None,
         "source": discovery.get("source"),
     }
+    if len(selected) < size:
+        return {
+            **common, "passed": False,
+            "reason": (
+                "fewer_than_50_symbols_with_history_from_start" if excluded_too_new
+                else "fewer_than_50_eligible_symbols"
+            ),
+        }
+    return {
+        **common, "passed": True,
+        "includes_btc": "BTCUSDT" in selected, "includes_eth": "ETHUSDT" in selected,
+    }
+
+
+def _filter_listed_before(
+    instruments: Sequence[InstrumentInfo], start: datetime | None
+) -> tuple[list[InstrumentInfo], list[str]]:
+    """Split instruments into (listed at/before ``start``, listed after ``start``).
+
+    A symbol with no/zero launch metadata is treated as old enough (kept). When ``start`` is
+    None there is no range to cover, so nothing is filtered.
+    """
+    if start is None:
+        return list(instruments), []
+    kept: list[InstrumentInfo] = []
+    too_new: list[str] = []
+    for inst in instruments:
+        launched = parse_launch_time(inst.launch_time)
+        if launched is not None and launched > start:
+            too_new.append(inst.symbol)
+        else:
+            kept.append(inst)
+    return kept, too_new
 
 
 def _prioritize_context(eligible: Sequence[InstrumentInfo]) -> list[InstrumentInfo]:

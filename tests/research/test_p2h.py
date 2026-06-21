@@ -150,6 +150,43 @@ def test_selection_fails_with_fewer_than_50_eligible() -> None:
     assert sel["reason"] == "fewer_than_50_eligible_symbols"
 
 
+def _ms(dt: datetime) -> str:
+    return str(int(dt.timestamp() * 1000))
+
+
+def test_selection_excludes_symbols_listed_after_window_start() -> None:
+    # OLD listed before the window; NEW listed mid-window -> NEW cannot cover the range and must
+    # be dropped so it is never selected/downloaded only to fail DOWNLOAD_VALIDATION.
+    start = datetime(2024, 3, 1, tzinfo=UTC)
+    disc = {
+        "instruments": [
+            {"symbol": "OLDUSDT", "status": "Trading", "quote_coin": "USDT",
+             "quote_volume_24h": 10.0, "launch_time": _ms(datetime(2023, 1, 1, tzinfo=UTC))},
+            {"symbol": "NEWUSDT", "status": "Trading", "quote_coin": "USDT",
+             "quote_volume_24h": 9999.0, "launch_time": _ms(datetime(2024, 4, 1, tzinfo=UTC))},
+        ],
+        "source": "public_api",
+    }
+    sel = acq.select_symbols(disc, size=1, start=start)
+    # NEW outranks OLD by volume but is excluded for being too new, so OLD is selected instead.
+    assert sel["selected"] == ["OLDUSDT"]
+    assert sel["excluded_listed_after_start"] == ["NEWUSDT"]
+
+
+def test_selection_keeps_symbols_without_launch_metadata() -> None:
+    # No launch_time -> cannot prove it is too new -> kept (the FakeMarketClient path).
+    start = datetime(2024, 3, 1, tzinfo=UTC)
+    disc = {
+        "instruments": [
+            {"symbol": "FOOUSDT", "status": "Trading", "quote_coin": "USDT",
+             "quote_volume_24h": 5.0},
+        ],
+        "source": "public_api",
+    }
+    sel = acq.select_symbols(disc, size=1, start=start)
+    assert sel["selected"] == ["FOOUSDT"] and sel["excluded_listed_after_start"] == []
+
+
 # --- download (logic) --------------------------------------------------------
 
 
