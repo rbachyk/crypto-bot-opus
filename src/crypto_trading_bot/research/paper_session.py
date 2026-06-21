@@ -23,6 +23,7 @@ from crypto_trading_bot.alpha import PRODUCTION_MODULES
 from crypto_trading_bot.analytics.metrics import compute_metrics
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
@@ -31,6 +32,7 @@ from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.steps import _WarmupOnly
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
+from crypto_trading_bot.signals.candidates import CandidateSignal, SelectionStatus
 
 _D = Decimal
 _DEFAULT_EQUITY = Decimal("100")  # CLAUDE.md: ~$100 demo/live risk assumption
@@ -52,6 +54,10 @@ class PaperSessionResult:
     trade_count: int
     metrics: dict[str, object]
     run: dict[str, object]
+    # Gate B (paper->shadow) signals captured from this session (P2N).
+    candidates_recorded: int = 0
+    duplicate_decisions: int = 0
+    no_trade_decisions: int = 0
     demo_enabled: bool = False
     warnings: list[str] = field(default_factory=list)
 
@@ -67,6 +73,9 @@ class PaperSessionResult:
             "opened": self.opened,
             "closed": self.closed,
             "trade_count": self.trade_count,
+            "candidates_recorded": self.candidates_recorded,
+            "duplicate_decisions": self.duplicate_decisions,
+            "no_trade_decisions": self.no_trade_decisions,
             "metrics": self.metrics,
             "run": self.run,
             "demo_enabled": self.demo_enabled,
@@ -101,6 +110,7 @@ def run_paper_session(
               summary={"trade_count": 0, "symbols_traded": 0})
         return result
 
+    sink = ListCandidateSink()
     runner = PortfolioPaperRunner(
         manager=_paper_manager(list(enabled)),
         strategies={s: _WarmupOnly() for s in enabled},
@@ -109,6 +119,7 @@ def run_paper_session(
         market_context_symbols=(),
         regime_router=RegimeRouterV2(),
         alpha_modules=PRODUCTION_MODULES,
+        candidate_sink=sink,
     )
 
     last_pct = [-1]
@@ -130,6 +141,9 @@ def run_paper_session(
         symbols_traded=len(enabled), health_excluded_symbols=excluded,
         opened=run_result.opened, closed=run_result.closed,
         trade_count=len(run_result.trades), metrics=metrics.to_dict(),
+        candidates_recorded=len(sink.recorded),
+        duplicate_decisions=_duplicate_decisions(sink.recorded),
+        no_trade_decisions=_no_trade_decisions(sink.recorded),
         run=run_result.to_dict(), warnings=warnings,
     )
     _emit(event_sink, "completed", session_id, progress_percent=100,
@@ -165,6 +179,27 @@ def _paper_manager(symbols: list[str]) -> PortfolioRiskManager:
             max_total_risk_pct=_D("9"), max_correlated_risk_pct=_D("9"),
         ),
     )
+
+
+def _duplicate_decisions(candidates: Sequence[CandidateSignal]) -> int:
+    """Count duplicate decisions: the same (symbol, decision timestamp, direction) emitted twice.
+
+    A correct decision loop proposes a symbol/direction at most once per decision bar (Gate B).
+    """
+    seen: set[tuple[str, str, str]] = set()
+    dups = 0
+    for c in candidates:
+        key = (c.symbol, c.timestamp.isoformat(), str(c.direction))
+        if key in seen:
+            dups += 1
+        else:
+            seen.add(key)
+    return dups
+
+
+def _no_trade_decisions(candidates: Sequence[CandidateSignal]) -> int:
+    """Count recorded candidates NOT selected for execution (so no-trade decisions are logged)."""
+    return sum(1 for c in candidates if c.selection_status != SelectionStatus.selected.value)
 
 
 def _emit(sink: EventSink | None, action: str, session_id: str, **extra: object) -> None:

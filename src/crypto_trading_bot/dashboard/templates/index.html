@@ -304,6 +304,7 @@
           <!-- P2M: launch a health-gated paper session over the frozen universe. Paper only — demo stays locked. -->
           <div style="margin-top:6px"><button id="wf-paper-btn" onclick="wfPaperSession()">Run paper session (paper only)</button> <span id="wf-paper-status" class="muted"></span></div>
           <div id="wf-paper-report" class="muted" style="margin-top:6px"></div>
+          <div id="wf-gate-b" class="muted" style="margin-top:6px"></div>
         </details>
         <table id="wf-steps"><colgroup>
           <col style="width:15%"><col style="width:9%"><col style="width:16%"><col style="width:11%"><col style="width:23%"><col style="width:14%"><col style="width:12%">
@@ -738,6 +739,17 @@ async function wfPaperReport(){
     el.innerHTML='Paper session ('+r.trading_mode+' · demo '+(r.demo_enabled?'<span class="neg">ON</span>':'<span class="pos">locked</span>')+'): traded '+r.symbols_traded+'/'+r.symbols_total
       +' · trades '+r.trade_count+' · expectancy_R '+(m.expectancy_r!=null?m.expectancy_r:'—')+' · PF '+(m.profit_factor!=null?m.profit_factor:'—')
       +(r.health_excluded_symbols&&r.health_excluded_symbols.length?' · <span class="neg">health-excluded: '+r.health_excluded_symbols.join(', ')+'</span>':'');
+  }catch(e){}
+  wfGateB();
+}
+async function wfGateB(){
+  const el=$('wf-gate-b'); if(!el||!WF_RUN) return;
+  try{
+    const j=await get('/api/research/workflows/'+WF_RUN+'/gate-b'); const g=j.gate_b||{};
+    el.innerHTML='Gate B (paper→shadow): '+(g.passed?'<span class="pos">ready</span>':'<span class="neg">not ready</span>')
+      +' · paper trades '+g.paper_trades_total+'/'+g.paper_trades_required+' · sessions '+g.sessions_recorded
+      +' · dup decisions '+g.duplicate_decisions_total+' · shadow <span class="pos">locked</span>'
+      +(g.blockers&&g.blockers.length?' · <span class="neg">'+g.blockers.join(', ')+'</span>':'');
   }catch(e){}
 }
 async function wfPreflight(){

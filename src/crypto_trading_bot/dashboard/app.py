@@ -945,6 +945,14 @@ def create_app(
         _research_run_or_404(run_id)
         return research.paper_session_report(run_id)
 
+    @app.get(
+        "/api/research/workflows/{run_id}/gate-b", dependencies=[Depends(require_auth)]
+    )
+    def research_gate_b(run_id: str) -> dict[str, Any]:
+        # P2N: Gate B (paper -> shadow) readiness over accumulated paper sessions; shadow locked.
+        _research_run_or_404(run_id)
+        return research.gate_b(run_id)
+
     @app.get("/api/research/workflows/{run_id}/gate-a", dependencies=[Depends(require_auth)])
     def research_gate_a(run_id: str) -> dict[str, Any]:
         _research_run_or_404(run_id)

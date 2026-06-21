@@ -26,6 +26,7 @@ from crypto_trading_bot.research import workflow as wf
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.executor import JobActiveError, ResearchJobExecutor
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
+from crypto_trading_bot.research.gate_b import evaluate_gate_b
 from crypto_trading_bot.research.health_feed import (
     TurnoverProvider,
     build_health_inputs,
@@ -672,6 +673,7 @@ class ResearchWorkflowService:
                     event_sink=self.events,
                 )
                 self._write_artifact_json(run_id, "paper_session_report.json", result.to_dict())
+                self._append_paper_session(run_id, result.to_dict())  # P2N: accumulate for Gate B
             except Exception as exc:  # surface, never crash the worker thread
                 self._emit("paper.runner.failed", runner_id=session_id, status="failed",
                            summary={"error": str(exc)[:200]})
@@ -696,6 +698,43 @@ class ResearchWorkflowService:
         if report is None:
             return {"run_id": run_id, "available": False}
         return {"run_id": run_id, "available": True, "report": report}
+
+    def gate_b(self, run_id: str) -> dict[str, object]:
+        """Gate B (paper -> shadow) readiness over accumulated paper sessions (P2N).
+
+        Reuses the run's candidate dataset report for the score-bucket ordering check. Never unlocks
+        shadow/demo - the shadow step stays locked; this is evidence for a human reviewer.
+        """
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        sessions = self._paper_sessions(run_id)
+        dataset = self._read_artifact_json(run_id, "candidate_dataset_report.json")
+        result = evaluate_gate_b(sessions, candidate_dataset_report=dataset)
+        return {"run_id": run_id, "gate_b": result.to_dict()}
+
+    def _paper_sessions(self, run_id: str) -> list[dict[str, object]]:
+        """All accumulated paper session summaries for a run (P2N), oldest first."""
+        path = safe_artifact_path(self.artifacts_dir, run_id, "paper_sessions.json")
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return []
+        return [s for s in data if isinstance(s, dict)] if isinstance(data, list) else []
+
+    def _append_paper_session(self, run_id: str, summary: dict[str, object]) -> None:
+        sessions = self._paper_sessions(run_id)
+        # Keep each session's Gate B signals compact; the full per-session report lives separately.
+        sessions.append({
+            k: summary.get(k) for k in (
+                "session_id", "created_at", "trade_count", "candidates_recorded",
+                "duplicate_decisions", "no_trade_decisions", "symbols_traded",
+            )
+        })
+        run_dir = self.artifacts_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "paper_sessions.json").write_text(json.dumps(sessions, indent=2, default=str))
 
     def _write_artifact_json(self, run_id: str, name: str, payload: dict[str, object]) -> None:
         run_dir = self.artifacts_dir / run_id
