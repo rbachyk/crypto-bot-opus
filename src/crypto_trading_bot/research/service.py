@@ -27,6 +27,7 @@ from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.executor import JobActiveError, ResearchJobExecutor
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
 from crypto_trading_bot.research.gate_b import evaluate_gate_b
+from crypto_trading_bot.research.gate_c import evaluate_gate_c
 from crypto_trading_bot.research.health_feed import (
     TurnoverProvider,
     build_health_inputs,
@@ -39,6 +40,7 @@ from crypto_trading_bot.research.reaper import (
     ReapResult,
     ResearchReaper,
 )
+from crypto_trading_bot.research.shadow_session import run_shadow_session
 from crypto_trading_bot.research.steps import (
     StepContext,
     StepResult,
@@ -712,9 +714,96 @@ class ResearchWorkflowService:
         result = evaluate_gate_b(sessions, candidate_dataset_report=dataset)
         return {"run_id": run_id, "gate_b": result.to_dict()}
 
-    def _paper_sessions(self, run_id: str) -> list[dict[str, object]]:
-        """All accumulated paper session summaries for a run (P2N), oldest first."""
-        path = safe_artifact_path(self.artifacts_dir, run_id, "paper_sessions.json")
+    def start_shadow_session(self, run_id: str) -> dict[str, object]:
+        """Launch a health-gated shadow session (theoretical order intents only) over the universe.
+
+        Shadow places no orders and simulates no PnL (P2O). Threaded in prod / inline in tests;
+        accumulates into shadow_sessions.json. Demo/mainnet stay locked. Warns (does not block) when
+        Gate B is not yet passed - shadow evidence may still be generated for review.
+        """
+        run = self.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        versioned = self._read_artifact_json(run_id, "universe_50_versioned.json")
+        if versioned is None:
+            return {"run_id": run_id, "started": False, "reason": "universe_not_built_yet"}
+        raw_symbols = versioned.get("symbols")
+        symbols = [str(s) for s in raw_symbols] if isinstance(raw_symbols, list) else []
+        disabled = _disabled_symbols(self.universe_health_check(run_id))
+        data_dir = effective_historical_data_path(run, self.context)
+        candles = (
+            {s: r.candles for s, r in load_directory(data_dir, symbols).items() if r.candles}
+            if data_dir is not None else {}
+        )
+        session_id = new_id()
+        universe_id = str(versioned.get("universe_id", run_id))
+        gate_b_passed = self._gate_b_passed(run_id)
+
+        def _work() -> None:
+            try:
+                result = run_shadow_session(
+                    candles, session_id=session_id, universe_id=universe_id,
+                    disabled_symbols=sorted(disabled), event_sink=self.events,
+                )
+                self._write_artifact_json(run_id, "shadow_session_report.json", result.to_dict())
+                self._append_shadow_session(run_id, result.to_dict())
+            except Exception as exc:
+                self._emit("shadow.runner.failed", runner_id=session_id, status="failed",
+                           summary={"error": str(exc)[:200]})
+
+        if self.inline_jobs:
+            _work()
+        else:
+            threading.Thread(
+                target=_work, name=f"shadow-session-{session_id}", daemon=True
+            ).start()
+        return {
+            "run_id": run_id, "started": True, "session_id": session_id,
+            "universe_id": universe_id, "gate_b_passed": gate_b_passed,
+            "gate_b_warning": None if gate_b_passed else "gate_b_not_passed_shadow_research_only",
+            "demo_enabled": False,
+        }
+
+    def shadow_session_report(self, run_id: str) -> dict[str, object]:
+        """The latest persisted shadow session summary (P2O), or available=False if none yet."""
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        report = self._read_artifact_json(run_id, "shadow_session_report.json")
+        if report is None:
+            return {"run_id": run_id, "available": False}
+        return {"run_id": run_id, "available": True, "report": report}
+
+    def gate_c(self, run_id: str) -> dict[str, object]:
+        """Gate C (shadow -> demo) readiness over accumulated shadow sessions (P2O). Demo locked."""
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        sessions = self._shadow_sessions(run_id)
+        result = evaluate_gate_c(
+            sessions, gate_b_passed=self._gate_b_passed(run_id), bot_instance_id=self.instance,
+        )
+        return {"run_id": run_id, "gate_c": result.to_dict()}
+
+    def _gate_b_passed(self, run_id: str) -> bool:
+        gb = self.gate_b(run_id).get("gate_b")
+        return bool(gb.get("passed")) if isinstance(gb, dict) else False
+
+    def _shadow_sessions(self, run_id: str) -> list[dict[str, object]]:
+        return self._accumulated_sessions(run_id, "shadow_sessions.json")
+
+    def _append_shadow_session(self, run_id: str, summary: dict[str, object]) -> None:
+        sessions = self._shadow_sessions(run_id)
+        sessions.append({
+            k: summary.get(k) for k in (
+                "session_id", "created_at", "shadow_signals", "valid_intents",
+                "invalid_intents", "symbols_in_scope",
+            )
+        })
+        run_dir = self.artifacts_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "shadow_sessions.json").write_text(json.dumps(sessions, indent=2, default=str))
+
+    def _accumulated_sessions(self, run_id: str, name: str) -> list[dict[str, object]]:
+        path = safe_artifact_path(self.artifacts_dir, run_id, name)
         if not path.is_file():
             return []
         try:
@@ -722,6 +811,10 @@ class ResearchWorkflowService:
         except (OSError, ValueError):
             return []
         return [s for s in data if isinstance(s, dict)] if isinstance(data, list) else []
+
+    def _paper_sessions(self, run_id: str) -> list[dict[str, object]]:
+        """All accumulated paper session summaries for a run (P2N), oldest first."""
+        return self._accumulated_sessions(run_id, "paper_sessions.json")
 
     def _append_paper_session(self, run_id: str, summary: dict[str, object]) -> None:
         sessions = self._paper_sessions(run_id)

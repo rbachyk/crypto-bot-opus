@@ -953,6 +953,29 @@ def create_app(
         _research_run_or_404(run_id)
         return research.gate_b(run_id)
 
+    @app.post(
+        "/api/research/workflows/{run_id}/shadow-session", dependencies=[Depends(require_auth)]
+    )
+    def research_shadow_session_start(run_id: str) -> dict[str, Any]:
+        # P2O: shadow session — theoretical order intents only, no fills, demo locked.
+        _research_run_or_404(run_id)
+        return research.start_shadow_session(run_id)
+
+    @app.get(
+        "/api/research/workflows/{run_id}/shadow-session", dependencies=[Depends(require_auth)]
+    )
+    def research_shadow_session_report(run_id: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        return research.shadow_session_report(run_id)
+
+    @app.get(
+        "/api/research/workflows/{run_id}/gate-c", dependencies=[Depends(require_auth)]
+    )
+    def research_gate_c(run_id: str) -> dict[str, Any]:
+        # P2O: Gate C (shadow -> demo) readiness over accumulated shadow sessions; demo locked.
+        _research_run_or_404(run_id)
+        return research.gate_c(run_id)
+
     @app.get("/api/research/workflows/{run_id}/gate-a", dependencies=[Depends(require_auth)])
     def research_gate_a(run_id: str) -> dict[str, Any]:
         _research_run_or_404(run_id)

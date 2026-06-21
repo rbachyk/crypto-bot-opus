@@ -305,6 +305,10 @@
           <div style="margin-top:6px"><button id="wf-paper-btn" onclick="wfPaperSession()">Run paper session (paper only)</button> <span id="wf-paper-status" class="muted"></span></div>
           <div id="wf-paper-report" class="muted" style="margin-top:6px"></div>
           <div id="wf-gate-b" class="muted" style="margin-top:6px"></div>
+          <!-- P2O: shadow session — theoretical order intents only, no fills. Demo stays locked. -->
+          <div style="margin-top:6px"><button id="wf-shadow-btn" onclick="wfShadowSession()">Run shadow session (intents only)</button> <span id="wf-shadow-status" class="muted"></span></div>
+          <div id="wf-shadow-report" class="muted" style="margin-top:6px"></div>
+          <div id="wf-gate-c" class="muted" style="margin-top:6px"></div>
         </details>
         <table id="wf-steps"><colgroup>
           <col style="width:15%"><col style="width:9%"><col style="width:16%"><col style="width:11%"><col style="width:23%"><col style="width:14%"><col style="width:12%">
@@ -556,7 +560,7 @@ let WF_RUN=null; let WF_SSE=null;
 const WF_EVENT_TYPES=['workflow.created','workflow.updated','workflow.step.started','workflow.step.progress','workflow.step.passed','workflow.step.failed','workflow.step.blocked','workflow.step.stale','job.queued','job.started','job.progress','job.heartbeat','job.cancel_requested','job.cancelled','job.failed','job.passed','job.deleted','artifact.created','gate.updated'];
 // P2L: backtest/paper/carry runners publish on the same stream so experiments/carry update over SSE.
 const RUNNER_EVENT_TYPES=[];
-['paper','backtest','demo'].forEach(k=>['started','progress','paused','resumed','cancelled','deleted','completed','failed'].forEach(a=>RUNNER_EVENT_TYPES.push(k+'.runner.'+a)));
+['paper','backtest','demo','shadow'].forEach(k=>['started','progress','paused','resumed','cancelled','deleted','completed','failed'].forEach(a=>RUNNER_EVENT_TYPES.push(k+'.runner.'+a)));
 const WF_REFRESH_EVENTS=new Set(['workflow.created','workflow.updated','workflow.step.passed','workflow.step.failed','workflow.step.stale','job.passed','job.failed','job.cancelled','job.deleted']);
 function wfConn(html){ const el=$('wf-conn'); if(el) el.innerHTML='Stream: '+html; }
 function wfStartStream(){
@@ -586,6 +590,12 @@ function onRunnerEvent(type,data){
   if(type.startsWith('paper.runner.') && CURRENT==='workflow'){
     if(['paper.runner.completed','paper.runner.failed'].includes(type)) wfPaperReport();
     $('wf-paper-status') && ($('wf-paper-status').textContent=type.replace('paper.runner.','paper session: ')+(data.progress_percent!=null?(' '+data.progress_percent+'%'):''));
+    return;
+  }
+  // P2O: shadow.runner.* belongs to a workflow's shadow session.
+  if(type.startsWith('shadow.runner.') && CURRENT==='workflow'){
+    if(['shadow.runner.completed','shadow.runner.failed'].includes(type)){ wfShadowReport(); wfGateC(); }
+    $('wf-shadow-status') && ($('wf-shadow-status').textContent=type.replace('shadow.runner.','shadow session: ')+(data.progress_percent!=null?(' '+data.progress_percent+'%'):''));
     return;
   }
   if(!['experiments','carry','overview'].includes(CURRENT) || RUNNER_REFRESH_PENDING) return;
@@ -749,6 +759,39 @@ async function wfGateB(){
     el.innerHTML='Gate B (paper→shadow): '+(g.passed?'<span class="pos">ready</span>':'<span class="neg">not ready</span>')
       +' · paper trades '+g.paper_trades_total+'/'+g.paper_trades_required+' · sessions '+g.sessions_recorded
       +' · dup decisions '+g.duplicate_decisions_total+' · shadow <span class="pos">locked</span>'
+      +(g.blockers&&g.blockers.length?' · <span class="neg">'+g.blockers.join(', ')+'</span>':'');
+  }catch(e){}
+  wfShadowReport(); wfGateC();
+}
+async function wfShadowSession(){
+  const st=$('wf-shadow-status'); if(!WF_RUN){ st.textContent='no run selected'; return; }
+  st.textContent='launching shadow session…';
+  try{
+    const r=await fetch('/api/research/workflows/'+WF_RUN+'/shadow-session',{method:'POST'});
+    const j=await r.json();
+    if(!j.started){ st.textContent='not started: '+(j.reason||r.status); return; }
+    st.innerHTML='session <code>'+(j.session_id||'').slice(0,8)+'</code> started — intents only · demo <span class="pos">locked</span>'+(j.gate_b_warning?' · <span style="color:#d9a">'+j.gate_b_warning+'</span>':'');
+  }catch(e){ st.textContent='shadow session failed: '+e; }
+}
+async function wfShadowReport(){
+  const el=$('wf-shadow-report'); if(!el||!WF_RUN) return;
+  try{
+    const j=await get('/api/research/workflows/'+WF_RUN+'/shadow-session');
+    if(!j.available){ el.textContent=''; return; }
+    const r=j.report||{};
+    el.innerHTML='Shadow session ('+r.trading_mode+' · demo <span class="pos">locked</span>): signals '+r.shadow_signals
+      +' · valid intents '+r.valid_intents+(r.invalid_intents?' · <span class="neg">invalid '+r.invalid_intents+'</span>':'')+' · in-scope '+r.symbols_in_scope+'/'+r.symbols_total;
+  }catch(e){}
+}
+async function wfGateC(){
+  const el=$('wf-gate-c'); if(!el||!WF_RUN) return;
+  try{
+    const j=await get('/api/research/workflows/'+WF_RUN+'/gate-c'); const g=j.gate_c||{};
+    el.innerHTML='Gate C (shadow→demo): '+(g.passed?'<span class="pos">ready</span>':'<span class="neg">not ready</span>')
+      +' · shadow signals '+g.shadow_signals_total+'/'+g.shadow_signals_required
+      +' · emergency-stop '+(g.emergency_stop_works?'<span class="pos">ok</span>':'<span class="neg">FAIL</span>')
+      +' · isolation '+(g.instance_isolation_ok?'<span class="pos">ok</span>':'<span class="neg">FAIL</span>')
+      +' · demo <span class="pos">locked</span>'
       +(g.blockers&&g.blockers.length?' · <span class="neg">'+g.blockers.join(', ')+'</span>':'');
   }catch(e){}
 }

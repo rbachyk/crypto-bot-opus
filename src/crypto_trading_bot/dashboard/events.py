@@ -40,7 +40,7 @@ WORKFLOW_EVENT_TYPES: tuple[str, ...] = (
 RUNNER_EVENT_TYPES: tuple[str, ...] = (
     *(
         f"{kind}.runner.{action}"
-        for kind in ("paper", "backtest", "demo")
+        for kind in ("paper", "backtest", "demo", "shadow")
         for action in (
             "started", "progress", "paused", "resumed",
             "cancelled", "deleted", "completed", "failed",
