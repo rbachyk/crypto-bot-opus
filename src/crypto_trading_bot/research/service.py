@@ -85,11 +85,15 @@ class ResearchWorkflowService:
         inline_jobs: bool = False,
         historical_root: Path = DEFAULT_HISTORICAL_ROOT,
         stale_after_seconds: int = DEFAULT_STALE_AFTER_SECONDS,
+        required_universe_size: int = 50,
     ) -> None:
         self.database = database
         self.instance = bot_instance_id
         self.artifacts_dir = artifacts_dir
         self.historical_root = historical_root
+        # Production = 50 (the hard universe gate). Tests pass a small value to exercise the full
+        # chain cheaply; strict 50-symbol behaviour is proven by a dedicated universe_size=50 run.
+        self.required_universe_size = required_universe_size
         self.context = context or StepContext(artifacts_dir=artifacts_dir)
         # P2H: downloads land in the historical root; the public client is created lazily on demand.
         if self.context.historical_dir is None:
@@ -169,16 +173,21 @@ class ResearchWorkflowService:
         input_data_path: str | None = None,
         start_date: str | None = None,
         end_date: str | None = None,
-        universe_size: int = 50,
+        universe_size: int | None = None,
     ) -> WorkflowRun:
-        """Create a run after validating inputs (no arbitrary paths; fixed 50-symbol universe)."""
+        """Create a run after validating inputs (no arbitrary paths; fixed universe size).
+
+        ``data/historical`` need not exist yet - the acquisition workflow downloads into it.
+        """
+        size = universe_size if universe_size is not None else self.required_universe_size
         validate_create(
             input_data_path=input_data_path, start_date=start_date, end_date=end_date,
-            universe_size=universe_size, allowed_root=self.historical_root,
+            universe_size=size, allowed_root=self.historical_root,
+            required_universe_size=self.required_universe_size,
         )
         run = wf.new_run(
             new_id(), utcnow(), input_data_path=input_data_path, start_date=start_date,
-            end_date=end_date, universe_size=universe_size,
+            end_date=end_date, universe_size=size,
         )
         self._persist(run, create=True)
         return run

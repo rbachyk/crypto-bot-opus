@@ -305,10 +305,16 @@ def validate_download(
     *,
     start: datetime | None,
     end: datetime | None,
+    require_range_coverage: bool = True,
 ) -> dict[str, object]:
-    """Verify every selected symbol has a complete, integral ``<SYMBOL>_1m.csv`` for the range."""
+    """Verify every selected symbol has a complete, integral ``<SYMBOL>_1m.csv`` for the range.
+
+    ``require_range_coverage=False`` skips the full-range coverage check (offline/synthetic test
+    downloads are not real evidence, so they need only integrity, not 30-60 days of bars).
+    """
     per_symbol: list[dict[str, object]] = []
     failing: list[str] = []
+    range_required = require_range_coverage and start is not None and end is not None
     for symbol in symbols:
         path = out_dir / historical_filename(symbol)
         if not path.is_file():
@@ -317,7 +323,7 @@ def validate_download(
             continue
         result = load_symbol_csv(path, symbol, start=start, end=end)
         q = result.quality
-        reason = _validation_reason(q, range_required=start is not None and end is not None)
+        reason = _validation_reason(q, range_required=range_required)
         per_symbol.append(
             {
                 "symbol": symbol, "passed": reason is None, "reason": reason,

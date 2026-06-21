@@ -156,14 +156,17 @@ ACQUISITION_PREREQS = (
 )
 
 
-def run_acquisition_prereqs(service: object, run_id: str) -> None:
+def run_acquisition_prereqs(
+    service: object, run_id: str, *, start: str = "2024-01-01", end: str = "2024-02-20"
+) -> None:
     """Enqueue+drain the four offline acquisition steps so DATA_VALIDATION becomes enabled.
 
     Synthetic (no input_data_path) runs use the offline download path - no network, no client.
-    Use a small ``download_universe_size`` on the service's StepContext to keep this fast.
+    HISTORICAL_DOWNLOAD now requires a >= 30-day range (P2J-fix), so the run is given one here.
     """
     from crypto_trading_bot.research.workflow import WorkflowStep
 
+    service.set_params(run_id, start_date=start, end_date=end)  # type: ignore[attr-defined]
     for step in ACQUISITION_PREREQS:
         service.enqueue_step(run_id, WorkflowStep(step))  # type: ignore[attr-defined]
         service.executor.drain()  # type: ignore[attr-defined]

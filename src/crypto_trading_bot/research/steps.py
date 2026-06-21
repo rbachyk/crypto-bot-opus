@@ -147,6 +147,22 @@ def effective_historical_data_path(run: WorkflowRun, ctx: StepContext) -> Path |
     return None
 
 
+def required_universe_size(run: WorkflowRun) -> int:
+    """The mandatory universe size every downstream step must hit (P2J-fix: run.universe_size==50).
+
+    Tied to ``run.universe_size`` (validated to 50 for real runs at creation), NOT to however many
+    symbols happen to be selected - so a 3-symbol selection can never satisfy a 50-symbol gate.
+    """
+    return run.universe_size
+
+
+def require_selected_symbols_50(run: WorkflowRun) -> str | None:
+    """``None`` if exactly ``universe_size`` symbols are selected, else the hard-fail reason."""
+    if len(run.selected_symbols) != required_universe_size(run):
+        return "selected_symbols_not_50"
+    return None
+
+
 def _required_symbols(run: WorkflowRun) -> list[str]:
     """The selected universe every downstream step must fully account for (SYMBOL/UNIVERSE)."""
     return list(run.selected_symbols)
@@ -230,7 +246,8 @@ def step_symbol_discovery(run: WorkflowRun, ctx: StepContext, prog: Progress) ->
 def step_symbol_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(40, "reading discovery")
     discovery = _read_artifact(ctx, run, "symbol_discovery.json")
-    selection = acq.select_symbols(discovery, size=ctx.download_universe_size)
+    # Always target the run's mandatory universe size (P2J-fix), not an ad-hoc context size.
+    selection = acq.select_symbols(discovery, size=required_universe_size(run))
     prog(80, "writing selected_symbols_50")
     name = _write_json(ctx, run, "selected_symbols_50.json", selection)
     prog(100, "done")
@@ -253,8 +270,11 @@ def step_historical_download(run: WorkflowRun, ctx: StepContext, prog: Progress)
     prog(5, "loading selected symbols")
     selection = _read_artifact(ctx, run, "selected_symbols_50.json")
     symbols = _as_str_list(selection["selected"])
+    # A historical download must have an explicit, >= 30-day range (P2J-fix).
     start, end = _run_dates(run)
-    if start is not None and end is not None and (end - start).days < ctx.min_download_days:
+    if start is None or end is None:
+        return StepResult(passed=False, error="date_range_required")
+    if (end - start).days < ctx.min_download_days:
         return StepResult(passed=False, error="date_range_less_than_30_days")
 
     out_dir = _historical_dir(ctx)
@@ -313,7 +333,11 @@ def step_download_validation(run: WorkflowRun, ctx: StepContext, prog: Progress)
     symbols = _as_str_list(selection["selected"])
     start, end = _run_dates(run)
     prog(70, "validating downloaded files")
-    report = acq.validate_download(_historical_dir(ctx), symbols, start=start, end=end)
+    # Offline/synthetic downloads are not real evidence -> integrity only, not full-range coverage.
+    report = acq.validate_download(
+        _historical_dir(ctx), symbols, start=start, end=end,
+        require_range_coverage=not ctx.allow_synthetic_download,
+    )
     name = _write_json(ctx, run, "download_validation_report.json", report)
     prog(100, "done")
     return StepResult(
@@ -331,12 +355,18 @@ def step_download_validation(run: WorkflowRun, ctx: StepContext, prog: Progress)
 # ------------------------------------------------------------------- steps
 def step_data_validation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(10, "loading downloaded CSV files")
-    # Validate exactly the selected universe, from the canonical downloaded files (P2I). Must NOT
-    # pass with fewer eligible symbols than were selected/downloaded.
+    # The selected universe must be exactly run.universe_size (P2J-fix), and every one of those
+    # symbols must be eligible - never pass with fewer.
+    required = required_universe_size(run)
+    not_50 = require_selected_symbols_50(run)
+    if not_50 is not None:
+        return StepResult(
+            passed=False, error=not_50,
+            summary={"selected_symbols": len(run.selected_symbols), "required_symbols": required},
+        )
     data_dir = effective_historical_data_path(run, ctx)
     symbols = _required_symbols(run)
-    required = len(symbols)
-    if data_dir is None or required == 0:
+    if data_dir is None:
         return StepResult(
             passed=False, error="no_selected_universe_or_data_source",
             summary={"eligible_symbols": 0, "required_symbols": required},
@@ -374,17 +404,21 @@ def step_data_validation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> 
 
 def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(30, "loading quality report")
+    required = required_universe_size(run)
+    not_50 = require_selected_symbols_50(run)
+    if not_50 is not None:
+        return StepResult(
+            passed=False, error=not_50,
+            summary={"selected_symbols": len(run.selected_symbols), "required": required},
+        )
     data_dir = effective_historical_data_path(run, ctx)
     symbols = _required_symbols(run)
-    required = len(symbols)
     results = load_directory(data_dir, symbols) if data_dir is not None else {}
     prog(70, "selecting 50 symbols")
-    selection = build_universe(
-        {s: r.quality for s, r in results.items()}, size=required or run.universe_size
-    )
+    selection = build_universe({s: r.quality for s, r in results.items()}, size=required)
     selected = selection.selected
-    # Must output exactly the selected universe; quality-filtering away any symbol is a failure.
-    passed = required > 0 and len(selected) == required
+    # Must output exactly run.universe_size; quality-filtering away any symbol is a failure.
+    passed = len(selected) == required
     payload = {"selected": selected, "selected_universe_size": len(selected), "required": required}
     name = _write_json(ctx, run, "universe_50.json", payload)
     prog(100, "done")
@@ -400,8 +434,11 @@ def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) 
 
 def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(20, "loading candles")
+    required = required_universe_size(run)
+    not_50 = require_selected_symbols_50(run)
+    if not_50 is not None:
+        return StepResult(passed=False, error=not_50, summary={"required": required})
     candles = _load_candles(run, ctx)
-    required = len(_required_symbols(run))
     prog(50, "resampling symbols")
     frames = build_timeframes(candles)
     prog(80, "computing timeframe quality")
@@ -429,9 +466,12 @@ def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext, prog: Progres
 
 def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(10, "loading universe and candles")
+    required = required_universe_size(run)
+    not_50 = require_selected_symbols_50(run)
+    if not_50 is not None:
+        return StepResult(passed=False, error=not_50, summary={"required": required})
     candles = _load_candles(run, ctx)
-    required = len(_required_symbols(run))
-    if required == 0 or len(candles) != required:
+    if len(candles) != required:
         # Never generate a candidate dataset from an incomplete (non-50) universe.
         return StepResult(
             passed=False, error="candidate_generation_requires_50_symbols",
@@ -496,6 +536,9 @@ def dry_run_candidate_generation(run: WorkflowRun, ctx: StepContext) -> dict[str
     never launched blindly. Writes only a small estimate artifact; never the large
     ``candidate_events.csv``/report.
     """
+    not_50 = require_selected_symbols_50(run)
+    if not_50 is not None:
+        return {"dry_run": True, "blocked": not_50, "required": required_universe_size(run)}
     candles = _load_candles(run, ctx)
     symbols = list(candles)
     frames = build_timeframes(candles)

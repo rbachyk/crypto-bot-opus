@@ -49,6 +49,7 @@ class Ctx:
 
     def prereqs(self, run_id: str) -> None:
         """Run the four offline acquisition steps so DATA_VALIDATION becomes enabled (P2H)."""
+        self.research.set_params(run_id, start_date="2024-01-01", end_date="2024-02-20")
         for step in ("SYMBOL_DISCOVERY", "SYMBOL_SELECTION", "HISTORICAL_DOWNLOAD",
                      "DOWNLOAD_VALIDATION"):
             self.run(run_id, step)
@@ -72,7 +73,8 @@ def ctx(tmp_path: Path) -> Iterator[Ctx]:
     )
     research = ResearchWorkflowService(
         db, bot_instance_id=settings.bot_instance_id, artifacts_dir=tmp_path / "runs",
-        context=sctx, inline_jobs=True, historical_root=hist,
+        context=sctx, inline_jobs=True,
+            required_universe_size=2, historical_root=hist,
     )
     app = create_app(settings, database=db, research_service=research)
     try:
@@ -82,7 +84,10 @@ def ctx(tmp_path: Path) -> Iterator[Ctx]:
 
 
 def _create(ctx: Ctx) -> str:
-    return ctx.client.post("/api/research/workflows", auth=AUTH).json()["run_id"]
+    run_id = ctx.client.post("/api/research/workflows", auth=AUTH).json()["run_id"]
+    # HISTORICAL_DOWNLOAD now requires an explicit >= 30-day range (P2J-fix).
+    ctx.research.set_params(run_id, start_date="2024-01-01", end_date="2024-02-20")
+    return run_id
 
 
 def _create_ready(ctx: Ctx) -> str:
@@ -98,7 +103,7 @@ def test_research_api_requires_auth(ctx: Ctx) -> None:
 
 
 def test_create_workflow_starts_with_only_symbol_discovery_enabled(ctx: Ctx) -> None:
-    run = ctx.client.post("/api/research/workflows?universe_size=50", auth=AUTH).json()
+    run = ctx.client.post("/api/research/workflows", auth=AUTH).json()
     by_id = {s["step"]: s for s in run["steps"]}
     assert by_id["SYMBOL_DISCOVERY"]["enabled"] is True
     assert by_id["DATA_VALIDATION"]["enabled"] is False  # gated behind acquisition (P2H)

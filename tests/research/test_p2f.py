@@ -46,6 +46,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True,
+            required_universe_size=2,
             historical_root=hist, stale_after_seconds=300,
         )
     finally:
@@ -166,7 +167,7 @@ def test_readiness_passes_universe_when_enough_symbols(service: ResearchWorkflow
 
 def test_gate_a_report_persisted_as_standalone_artifact(service: ResearchWorkflowService) -> None:
     service.context.synthetic_bars = 7300  # warm the full chain through candidate generation
-    run = service.create_run()
+    run = service.create_run(start_date="2024-01-01", end_date="2024-02-20")
     for step in _IMPLEMENTED:
         service.enqueue_step(run.run_id, step)
         service.executor.drain()
@@ -178,7 +179,7 @@ def test_gate_a_report_persisted_as_standalone_artifact(service: ResearchWorkflo
 
 def test_gate_a_report_contains_all_required_fields(service: ResearchWorkflowService) -> None:
     service.context.synthetic_bars = 7300
-    run = service.create_run()
+    run = service.create_run(start_date="2024-01-01", end_date="2024-02-20")
     for step in _IMPLEMENTED:
         service.enqueue_step(run.run_id, step)
         service.executor.drain()

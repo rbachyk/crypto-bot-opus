@@ -86,6 +86,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True,
+            required_universe_size=2,
             historical_root=hist,
         )
     finally:
@@ -235,7 +236,10 @@ def test_full_acquisition_chain_enables_data_validation(
     client = FakeMarketClient(n_symbols=60, bars=2000)
     _ctx_with_client(service, client)
     service.context.download_universe_size = 3
-    run = service.create_run(input_data_path=str(service.historical_root))
+    run = service.create_run(
+        input_data_path=str(service.historical_root),
+        start_date="2024-01-01", end_date="2024-02-20",  # 30+ day range (P2J-fix)
+    )
     for step in (W.symbol_discovery, W.symbol_selection, W.historical_download,
                  W.download_validation):
         service.enqueue_step(run.run_id, step)

@@ -158,10 +158,16 @@ def validate_create(
     end_date: str | None,
     universe_size: int,
     allowed_root: Path = DEFAULT_HISTORICAL_ROOT,
+    required_universe_size: int = REQUIRED_UNIVERSE_SIZE,
 ) -> None:
-    """Reject invalid workflow-creation inputs. ``input_data_path=None`` is synthetic mode (ok)."""
-    if universe_size != REQUIRED_UNIVERSE_SIZE:
-        raise WorkflowInputError(f"universe_size must be {REQUIRED_UNIVERSE_SIZE}")
+    """Reject invalid workflow-creation inputs. ``input_data_path=None`` is synthetic mode (ok).
+
+    P2J-fix: the historical folder need NOT exist yet - an acquisition workflow downloads into it,
+    so a missing ``data/historical`` is fine at creation (it is a WARN in operational readiness, and
+    HISTORICAL_DOWNLOAD creates the folder). The path must still be *under* the allowed root.
+    """
+    if universe_size != required_universe_size:
+        raise WorkflowInputError(f"universe_size must be {required_universe_size}")
     if (start_date is None) != (end_date is None):
         raise WorkflowInputError("start_date and end_date must be provided together")
     try:
@@ -170,14 +176,10 @@ def validate_create(
         raise WorkflowInputError(f"invalid date: {exc}") from exc
     if days is not None and days < 1:
         raise WorkflowInputError("start_date must be at least one day before end_date")
-    if input_data_path is not None:
-        resolved = _resolve_under(allowed_root, input_data_path)
-        if resolved is None:
-            raise WorkflowInputError(
-                f"input_data_path must be under {allowed_root}/ (no arbitrary paths)"
-            )
-        if not resolved.exists():
-            raise WorkflowInputError(f"input_data_path does not exist: {input_data_path}")
+    if input_data_path is not None and _resolve_under(allowed_root, input_data_path) is None:
+        raise WorkflowInputError(
+            f"input_data_path must be under {allowed_root}/ (no arbitrary paths)"
+        )
 
 
 def preflight_checks(

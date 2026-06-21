@@ -43,6 +43,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True,
+            required_universe_size=2,
             historical_root=hist, stale_after_seconds=300,
         )
     finally:
@@ -149,7 +150,7 @@ def test_create_rejects_path_outside_allowed_root(
 
 
 def test_create_rejects_non_50_universe(service: ResearchWorkflowService) -> None:
-    with pytest.raises(WorkflowInputError, match="universe_size must be 50"):
+    with pytest.raises(WorkflowInputError, match="universe_size must be"):
         service.create_run(universe_size=25)
 
 

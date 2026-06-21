@@ -38,6 +38,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True,
+            required_universe_size=2,
             historical_root=hist, stale_after_seconds=300,
         )
     finally:
@@ -119,7 +120,7 @@ def test_create_historical_csv_records_input_path(service: ResearchWorkflowServi
         start_date="2024-01-01", end_date="2024-06-01",
     )
     assert run.input_data_path == str(service.historical_root)
-    assert run.universe_size == 50
+    assert run.universe_size == service.required_universe_size
 
 
 def test_preflight_gates_creation_when_no_csv_found(service: ResearchWorkflowService) -> None:

@@ -35,6 +35,7 @@ _IMPLEMENTED_ORDER = [
 
 def _run_acquisition(service: ResearchWorkflowService, run_id: str) -> None:
     """Synchronously run the four acquisition steps so DATA_VALIDATION becomes enabled (P2H)."""
+    service.set_params(run_id, start_date="2024-01-01", end_date="2024-02-20")  # 30+ day range
     for step in _ACQUISITION:
         service.run_step(run_id, step)
 
@@ -50,7 +51,9 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
         allow_synthetic_download=True,
     )
     try:
-        yield ResearchWorkflowService(db, artifacts_dir=tmp_path / "runs", context=ctx)
+        yield ResearchWorkflowService(
+            db, artifacts_dir=tmp_path / "runs", context=ctx, required_universe_size=2,
+        )
     finally:
         db.dispose()
 
@@ -145,7 +148,7 @@ def test_data_validation_creates_quality_artifact(service: ResearchWorkflowServi
 
 def test_universe_and_candidate_and_readiness_artifacts(service: ResearchWorkflowService) -> None:
     service.context.synthetic_bars = 7300  # enough 1m to warm 5m/15m/1h/4h for the full chain
-    run = service.create_run()
+    run = service.create_run(start_date="2024-01-01", end_date="2024-02-20")
     for step in _IMPLEMENTED_ORDER:
         run = service.run_step(run.run_id, step)
         assert run.steps[step].status == StepStatus.passed
@@ -177,7 +180,7 @@ def test_running_a_step_never_auto_runs_the_next(service: ResearchWorkflowServic
 
 def test_ml_training_disabled_when_ml_ready_false(service: ResearchWorkflowService) -> None:
     service.context.synthetic_bars = 7300
-    run = service.create_run()
+    run = service.create_run(start_date="2024-01-01", end_date="2024-02-20")
     for step in _IMPLEMENTED_ORDER:
         run = service.run_step(run.run_id, step)
     assert run.gate_results["ml_ready"] is False  # tiny synthetic fixture is not ready

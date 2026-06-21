@@ -49,8 +49,13 @@ def _ctx(tmp_path: Path) -> StepContext:
     )
 
 
-def _run(selected: list[str], data_dir: Path) -> object:
-    run = new_run("r", datetime.now(UTC), input_data_path=str(data_dir))
+def _run(selected: list[str], data_dir: Path, *, universe_size: int | None = None) -> object:
+    # By default the run's universe_size matches the selection, so the strict 50-symbol guard
+    # passes and the eligibility / universe / warmup gates can be exercised on a small fixture.
+    run = new_run(
+        "r", datetime.now(UTC), input_data_path=str(data_dir),
+        universe_size=universe_size if universe_size is not None else len(selected),
+    )
     run.selected_symbols = list(selected)
     return run
 
@@ -164,7 +169,8 @@ def test_historical_download_without_client_fails_unless_allowed(tmp_path: Path)
         artifacts_dir=tmp_path / "runs", historical_dir=tmp_path / "historical",
         download_universe_size=3, min_download_days=1, allow_synthetic_download=False,
     )
-    run = new_run("r", datetime.now(UTC))  # synthetic, no public client
+    # Dates present (>= 30 days) so the step reaches the client/synthetic decision.
+    run = new_run("r", datetime.now(UTC), start_date="2024-01-01", end_date="2024-02-20")
     # Seed the selection artifact the step reads.
     (ctx.artifacts_dir / run.run_id).mkdir(parents=True, exist_ok=True)
     (ctx.artifacts_dir / run.run_id / "selected_symbols_50.json").write_text(
@@ -195,7 +201,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True,
-            historical_root=hist,
+            required_universe_size=3, historical_root=hist,
         )
     finally:
         db.dispose()

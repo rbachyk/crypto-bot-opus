@@ -660,7 +660,8 @@ def create_app(
         input_data_path: str | None = Query(None),
         start_date: str | None = Query(None),
         end_date: str | None = Query(None),
-        universe_size: int = Query(50, ge=1, le=200),
+        # Omitted -> the service uses its configured required universe size (50 in production).
+        universe_size: int | None = Query(None, ge=1, le=200),
     ) -> dict[str, Any]:
         try:
             run = research.create_run(
