@@ -929,6 +929,22 @@ def create_app(
         _research_run_or_404(run_id)
         return research.universe_health_check(run_id)
 
+    @app.post(
+        "/api/research/workflows/{run_id}/paper-session", dependencies=[Depends(require_auth)]
+    )
+    def research_paper_session_start(run_id: str) -> dict[str, Any]:
+        # P2M: launch a health-gated paper session (paper only; demo stays locked). Progress and
+        # completion arrive over SSE paper.runner.* events.
+        _research_run_or_404(run_id)
+        return research.start_paper_session(run_id)
+
+    @app.get(
+        "/api/research/workflows/{run_id}/paper-session", dependencies=[Depends(require_auth)]
+    )
+    def research_paper_session_report(run_id: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        return research.paper_session_report(run_id)
+
     @app.get("/api/research/workflows/{run_id}/gate-a", dependencies=[Depends(require_auth)])
     def research_gate_a(run_id: str) -> dict[str, Any]:
         _research_run_or_404(run_id)

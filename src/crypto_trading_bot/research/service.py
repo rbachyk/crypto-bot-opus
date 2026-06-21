@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import json
 import shutil
+import threading
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 
+from crypto_trading_bot.data.historical_csv import load_directory
 from crypto_trading_bot.db.base import new_id, utcnow
 from crypto_trading_bot.db.repositories import ResearchWorkflowRunRepository
 from crypto_trading_bot.db.session import Database
@@ -29,6 +32,7 @@ from crypto_trading_bot.research.health_feed import (
     fetch_live_signals,
 )
 from crypto_trading_bot.research.jobs import WorkflowJob
+from crypto_trading_bot.research.paper_session import run_paper_session
 from crypto_trading_bot.research.reaper import (
     DEFAULT_STALE_AFTER_SECONDS,
     ReapResult,
@@ -38,6 +42,7 @@ from crypto_trading_bot.research.steps import (
     StepContext,
     StepResult,
     dry_run_candidate_generation,
+    effective_historical_data_path,
     execute,
 )
 from crypto_trading_bot.research.universe_health import evaluate_universe_health
@@ -57,6 +62,17 @@ DEFAULT_ARTIFACTS_DIR = Path("data/research_runs")
 
 def _coerce_int(value: object) -> int:
     return int(value) if isinstance(value, int | float | str) else 0
+
+
+def _disabled_symbols(health: dict[str, object]) -> set[str]:
+    """The set of symbols a health report marks disabled-for-new-entries (P2M gating)."""
+    if not health.get("available"):
+        return set()
+    report = health.get("health")
+    if not isinstance(report, dict):
+        return set()
+    disabled = report.get("disabled_for_new_entries")
+    return {str(s) for s in disabled} if isinstance(disabled, list) else set()
 
 
 def _span_days(earliest: object, latest: object) -> int | None:
@@ -101,6 +117,8 @@ class ResearchWorkflowService:
         self.artifacts_dir = artifacts_dir
         self.historical_root = historical_root
         self.events = event_sink
+        # P2M: paper sessions run inline (synchronous) when true, else in a daemon thread.
+        self.inline_jobs = inline_jobs
         # Production = 50 (the hard universe gate). Tests pass a small value to exercise the full
         # chain cheaply; strict 50-symbol behaviour is proven by a dedicated universe_size=50 run.
         self.required_universe_size = required_universe_size
@@ -617,6 +635,72 @@ class ResearchWorkflowService:
         if callable(fetch):
             return fetch
         return dict
+
+    def start_paper_session(
+        self, run_id: str, *, starting_equity: Decimal = Decimal("100")
+    ) -> dict[str, object]:
+        """Launch a health-gated paper session over the frozen universe (P2M). Paper only.
+
+        Runs the canonical decision path in TradingMode.paper, excluding daily-health-disabled
+        symbols from new entries, and persists ``paper_session_report.json``. Threaded in prod
+        (progress/completion arrive over SSE paper.runner.* events); synchronous inline in tests.
+        Demo/mainnet stay locked - this never places real or demo orders.
+        """
+        run = self.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        versioned = self._read_artifact_json(run_id, "universe_50_versioned.json")
+        if versioned is None:
+            return {"run_id": run_id, "started": False, "reason": "universe_not_built_yet"}
+        raw_symbols = versioned.get("symbols")
+        symbols = [str(s) for s in raw_symbols] if isinstance(raw_symbols, list) else []
+        health = self.universe_health_check(run_id)
+        disabled = _disabled_symbols(health)
+        data_dir = effective_historical_data_path(run, self.context)
+        candles = (
+            {s: r.candles for s, r in load_directory(data_dir, symbols).items() if r.candles}
+            if data_dir is not None else {}
+        )
+        session_id = new_id()
+        universe_id = str(versioned.get("universe_id", run_id))
+
+        def _work() -> None:
+            try:
+                result = run_paper_session(
+                    candles, session_id=session_id, universe_id=universe_id,
+                    disabled_symbols=sorted(disabled), starting_equity=starting_equity,
+                    event_sink=self.events,
+                )
+                self._write_artifact_json(run_id, "paper_session_report.json", result.to_dict())
+            except Exception as exc:  # surface, never crash the worker thread
+                self._emit("paper.runner.failed", runner_id=session_id, status="failed",
+                           summary={"error": str(exc)[:200]})
+
+        if self.inline_jobs:
+            _work()
+        else:
+            threading.Thread(
+                target=_work, name=f"paper-session-{session_id}", daemon=True
+            ).start()
+        return {
+            "run_id": run_id, "started": True, "session_id": session_id,
+            "universe_id": universe_id, "tradeable_symbols": len(candles) - len(disabled),
+            "health_excluded": sorted(disabled), "demo_enabled": False,
+        }
+
+    def paper_session_report(self, run_id: str) -> dict[str, object]:
+        """The latest persisted paper session summary (P2M), or available=False if none yet."""
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        report = self._read_artifact_json(run_id, "paper_session_report.json")
+        if report is None:
+            return {"run_id": run_id, "available": False}
+        return {"run_id": run_id, "available": True, "report": report}
+
+    def _write_artifact_json(self, run_id: str, name: str, payload: dict[str, object]) -> None:
+        run_dir = self.artifacts_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / name).write_text(json.dumps(payload, indent=2, default=str))
 
     def _read_artifact_json(self, run_id: str, name: str) -> dict[str, object] | None:
         path = safe_artifact_path(self.artifacts_dir, run_id, name)

@@ -301,6 +301,9 @@
           <div id="wf-universe-info" class="muted" style="margin-top:6px">No universe built yet.</div>
           <div id="wf-universe-health" class="muted" style="margin-top:6px"></div>
           <div style="margin-top:6px"><button id="wf-health-btn" onclick="wfHealthCheck()">Refresh health (live 24h)</button> <span id="wf-health-live" class="muted"></span></div>
+          <!-- P2M: launch a health-gated paper session over the frozen universe. Paper only — demo stays locked. -->
+          <div style="margin-top:6px"><button id="wf-paper-btn" onclick="wfPaperSession()">Run paper session (paper only)</button> <span id="wf-paper-status" class="muted"></span></div>
+          <div id="wf-paper-report" class="muted" style="margin-top:6px"></div>
         </details>
         <table id="wf-steps"><colgroup>
           <col style="width:15%"><col style="width:9%"><col style="width:16%"><col style="width:11%"><col style="width:23%"><col style="width:14%"><col style="width:12%">
@@ -578,6 +581,12 @@ function wfOnEvent(type,data){
 let RUNNER_REFRESH_PENDING=false;
 function onRunnerEvent(type,data){
   wfConn('<span class="pos">connected</span> · '+type+(data.message?(' — '+data.message):''));
+  // P2M: paper.runner.* belongs to a workflow's paper session — refresh that panel, not a page poll.
+  if(type.startsWith('paper.runner.') && CURRENT==='workflow'){
+    if(['paper.runner.completed','paper.runner.failed'].includes(type)) wfPaperReport();
+    $('wf-paper-status') && ($('wf-paper-status').textContent=type.replace('paper.runner.','paper session: ')+(data.progress_percent!=null?(' '+data.progress_percent+'%'):''));
+    return;
+  }
   if(!['experiments','carry','overview'].includes(CURRENT) || RUNNER_REFRESH_PENDING) return;
   RUNNER_REFRESH_PENDING=true;
   setTimeout(()=>{ RUNNER_REFRESH_PENDING=false; loadPage(CURRENT).catch(()=>{}); },200);
@@ -695,6 +704,7 @@ async function wfUniverse(){
       +Object.entries((u.health&&u.health.state_counts)||{}).map(([k,n])=>k+'='+n).join(' · ')
       +(disabled.length?' · <span class="neg">no new entries: '+disabled.join(', ')+'</span>':' · <span class="pos">all healthy</span>');
   }catch(e){ info.textContent='universe unavailable'; }
+  wfPaperReport();
 }
 async function wfHealthCheck(){
   const live=$('wf-health-live'); if(!WF_RUN){ live.textContent='no run selected'; return; }
@@ -708,6 +718,27 @@ async function wfHealthCheck(){
     live.innerHTML=(u.live_data?'<span class="pos">live</span>':'<span style="color:#d9a">no live data (baseline)</span>')
       +' · '+counts+(disabled.length?' · <span class="neg">no new entries: '+disabled.join(', ')+'</span>':'');
   }catch(e){ live.textContent='health check failed: '+e; }
+}
+async function wfPaperSession(){
+  const st=$('wf-paper-status'); if(!WF_RUN){ st.textContent='no run selected'; return; }
+  st.textContent='launching paper session…';
+  try{
+    const r=await fetch('/api/research/workflows/'+WF_RUN+'/paper-session',{method:'POST'});
+    const j=await r.json();
+    if(!j.started){ st.textContent='not started: '+(j.reason||r.status); return; }
+    st.innerHTML='session <code>'+(j.session_id||'').slice(0,8)+'</code> started — '+j.tradeable_symbols+' tradeable · demo <span class="pos">locked</span>'+(j.health_excluded&&j.health_excluded.length?' · excluded '+j.health_excluded.join(', '):'');
+  }catch(e){ st.textContent='paper session failed: '+e; }
+}
+async function wfPaperReport(){
+  const el=$('wf-paper-report'); if(!el||!WF_RUN) return;
+  try{
+    const j=await get('/api/research/workflows/'+WF_RUN+'/paper-session');
+    if(!j.available){ el.textContent=''; return; }
+    const r=j.report||{}, m=r.metrics||{};
+    el.innerHTML='Paper session ('+r.trading_mode+' · demo '+(r.demo_enabled?'<span class="neg">ON</span>':'<span class="pos">locked</span>')+'): traded '+r.symbols_traded+'/'+r.symbols_total
+      +' · trades '+r.trade_count+' · expectancy_R '+(m.expectancy_r!=null?m.expectancy_r:'—')+' · PF '+(m.profit_factor!=null?m.profit_factor:'—')
+      +(r.health_excluded_symbols&&r.health_excluded_symbols.length?' · <span class="neg">health-excluded: '+r.health_excluded_symbols.join(', ')+'</span>':'');
+  }catch(e){}
 }
 async function wfPreflight(){
   const u=encodeURIComponent($('wf-universe').value||'50');
