@@ -251,6 +251,6 @@ def test_dashboard_job_status_has_separate_cancel_container() -> None:
 
 def test_dashboard_summary_and_action_cells_are_bounded() -> None:
     html = _template()
-    assert "td.wf-action{min-width:130px" in html
-    assert "td.wf-summary{max-width:280px" in html
+    assert "td.wf-action{min-width:120px" in html
+    assert "<colgroup>" in html  # explicit per-column widths so summary can't overlap artifacts
     assert "overflow-wrap:anywhere" in html

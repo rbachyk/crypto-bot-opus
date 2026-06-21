@@ -675,6 +675,12 @@ def create_app(
     def research_get(run_id: str) -> dict[str, Any]:
         return _research_run_or_404(run_id).to_dict()
 
+    @app.delete("/api/research/workflows/{run_id}", dependencies=[Depends(require_auth)])
+    def research_delete(run_id: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        research.delete_run(run_id)
+        return {"deleted": True, "run_id": run_id}
+
     @app.get("/api/research/workflows/{run_id}/steps", dependencies=[Depends(require_auth)])
     def research_steps(run_id: str) -> dict[str, Any]:
         run = _research_run_or_404(run_id)

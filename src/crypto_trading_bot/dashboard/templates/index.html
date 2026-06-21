@@ -23,10 +23,12 @@
     .wf-progress-bar{height:8px;width:100%;background:var(--panel);border-radius:4px;overflow:hidden}
     .wf-progress-bar>span{display:block;height:8px;background:var(--accent);border-radius:4px;width:0}
     #wf-job-msg{overflow-wrap:anywhere}
+    /* P2J: fixed layout + per-column widths (colgroup) so the summary JSON can never bleed into
+       the artifacts/action columns; every cell wraps long tokens. */
     #wf-steps{table-layout:fixed;width:100%}
-    #wf-steps td{overflow-wrap:anywhere;vertical-align:top}
-    #wf-steps td.wf-summary{max-width:280px;overflow-wrap:anywhere}
-    #wf-steps td.wf-action{min-width:130px;white-space:nowrap}
+    #wf-steps th,#wf-steps td{overflow-wrap:anywhere;word-break:break-word;vertical-align:top}
+    #wf-steps td.wf-summary{max-width:0}
+    #wf-steps td.wf-action{min-width:120px;white-space:normal}
     body{margin:0;color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
       background:radial-gradient(1200px 600px at 80% -10%, #121a26 0%, var(--bg) 55%) fixed, var(--bg);
       -webkit-font-smoothing:antialiased;}
@@ -277,6 +279,7 @@
         <div class="controls">
           <span class="muted">Resume</span>
           <select id="wf-runs" onchange="if(this.value)wfOpen(this.value)"><option value="">— recent runs —</option></select>
+          <button class="danger" id="wf-delete-btn" onclick="wfDelete()" title="Cancel any active job and delete this run so you can start fresh">Cancel &amp; delete run</button>
           <button onclick="wfReap()">Reap stale jobs</button>
           <span id="wf-reaper" class="muted"></span>
         </div>
@@ -285,7 +288,9 @@
         <div id="wf-preflight" class="muted" style="margin-top:6px"></div>
         <div class="note">Symbol Discovery → Selection → Historical Download (public market data only — no API key, no private account access) → Download Validation produce the 50-symbol dataset before Data Validation. Demo &amp; Mainnet stay locked until all evidence gates pass. Steps run only on explicit click; the next step never auto-runs.</div>
         <div id="wf-gates" class="muted" style="margin-top:8px"></div>
-        <table id="wf-steps"><thead><tr>
+        <table id="wf-steps"><colgroup>
+          <col style="width:15%"><col style="width:9%"><col style="width:16%"><col style="width:11%"><col style="width:23%"><col style="width:14%"><col style="width:12%">
+        </colgroup><thead><tr>
           <th>step</th><th>status</th><th>blocked reason</th><th>last run</th><th>summary</th><th>artifacts</th><th>action</th>
         </tr></thead><tbody></tbody></table>
         <div id="wf-artifacts" class="muted" style="margin-top:8px"></div>
@@ -641,6 +646,13 @@ async function wfCreate(){
 async function wfReap(){
   const r=await fetch('/api/research/jobs/reap-stale',{method:'POST'}); const j=await r.json();
   $('wf-status').textContent='reaped '+j.reaped_count+' stale job(s)'; loadWorkflow();
+}
+async function wfDelete(){
+  if(!WF_RUN){ $('wf-status').textContent='no run selected'; return; }
+  if(!confirm('Cancel any active job and permanently delete this workflow run and its artifacts?')) return;
+  const r=await fetch('/api/research/workflows/'+WF_RUN,{method:'DELETE'});
+  if(r.ok){ WF_RUN=null; $('wf-status').textContent='run deleted — create a new workflow'; $('wf-job-status').style.display='none'; loadWorkflow(); }
+  else { const j=await r.json().catch(()=>({})); $('wf-status').innerHTML='<span class="neg">delete failed: '+(j.detail||r.status)+'</span>'; }
 }
 function wfRenderArtifacts(arts){
   const el=$('wf-artifacts');

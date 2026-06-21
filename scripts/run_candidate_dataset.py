@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -69,30 +70,38 @@ _CSV_COLUMNS = [
 ]
 
 
-class _AlwaysLong(Strategy):
-    name = "always_long"
+class _WarmupOnly(Strategy):
+    """Placeholder strategy (broker keys + warmup only); candidates come from the alpha modules.
+
+    P2J: the canonical decision path GENERATES candidates from the alpha modules (real long/short
+    geometry + module name), so no candidate is ever attributed to ``always_long``.
+    """
+
+    name = "warmup_only"
 
     @property
     def warmup(self) -> int:
         return 1
 
     def evaluate(self, history: Sequence[Kline]) -> Signal:
-        p = history[-1].close
-        return Signal(SignalType.long, stop_loss=p * D("0.98"), take_profit=p * D("1.06"))
+        return Signal(SignalType.flat)
 
 
 def _synthetic_1m(symbol: str, n: int, drift: float) -> list[Kline]:
+    # A drift + slow oscillation so the regime router sees real trend / range / breakout structure
+    # for the alpha modules to find setups in (a perfectly smooth line yields no tradeable setup).
     out: list[Kline] = []
     p = 100.0
     for i in range(n):
-        nxt = p * (1 + drift)
+        osc = math.sin(i / 15.0) * 0.004
+        nxt = p * (1 + drift + osc)
         t = _T0 + timedelta(minutes=i)
         out.append(
             Kline(
                 exchange=Exchange.bybit, symbol=symbol, timeframe=Timeframe.m1,
                 open_time=t, close_time=t + timedelta(minutes=1),
-                open=D(str(round(p, 4))), high=D(str(round(max(p, nxt) * 1.0003, 4))),
-                low=D(str(round(min(p, nxt) * 0.9997, 4))), close=D(str(round(nxt, 4))),
+                open=D(str(round(p, 4))), high=D(str(round(max(p, nxt) * 1.0008, 4))),
+                low=D(str(round(min(p, nxt) * 0.9992, 4))), close=D(str(round(nxt, 4))),
                 volume=D(str(1 + i % 10)), turnover=D("100"),
             )
         )
@@ -134,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     symbols = list(candles_1m)
     sink = ListCandidateSink()
     runner = PortfolioPaperRunner(
-        manager=_manager(symbols), strategies={s: _AlwaysLong() for s in symbols},
+        manager=_manager(symbols), strategies={s: _WarmupOnly() for s in symbols},
         trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
     )

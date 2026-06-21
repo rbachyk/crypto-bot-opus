@@ -337,6 +337,20 @@ def test_next_action_endpoint_after_create(ctx: Ctx) -> None:
     assert body["action"] == "run_step" and body["target_step"] == "SYMBOL_DISCOVERY"
 
 
+def test_delete_workflow_cancels_active_job_and_removes_run(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    ctx.enqueue(run_id, "SYMBOL_DISCOVERY")  # queued, active (not drained)
+    r = ctx.client.delete(f"/api/research/workflows/{run_id}", auth=AUTH)
+    assert r.status_code == 200 and r.json()["deleted"] is True
+    # The run is gone (404) and its active job no longer blocks a fresh start.
+    assert ctx.client.get(f"/api/research/workflows/{run_id}", auth=AUTH).status_code == 404
+    assert ctx.research.active_job(run_id) is None
+
+
+def test_delete_unknown_workflow_404(ctx: Ctx) -> None:
+    assert ctx.client.delete("/api/research/workflows/nope", auth=AUTH).status_code == 404
+
+
 def test_gate_a_report_artifact_listed(ctx: Ctx) -> None:
     ctx.research.context.synthetic_bars = 7300
     run_id = _create(ctx)

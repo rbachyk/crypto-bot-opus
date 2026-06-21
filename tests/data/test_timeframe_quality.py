@@ -52,11 +52,14 @@ def test_candidate_dataset_cli_exports_csv(tmp_path: Path) -> None:
     from scripts.run_candidate_dataset import main
 
     out = tmp_path / "candidates.csv"
-    rc = main(["--bars", "400", "--symbols", "AAAUSDT,BBBUSDT", "--output", str(out)])
+    # >= 7300 1m bars so the 4h regime warms and the alpha modules can generate real candidates
+    # (P2J canonical generation; no always-long fabrication).
+    rc = main(["--bars", "8000", "--symbols", "AAAUSDT,BBBUSDT", "--output", str(out)])
     assert rc == 0 and out.exists()
     with out.open() as fh:
         rows = list(csv.DictReader(fh))
     assert rows  # candidates were generated and exported
+    assert "always_long" not in {r["strategy_module"] for r in rows}
     header = rows[0].keys()
     # The export carries regime, setup, score, and rejection fields (offline, no exchange calls).
     for col in (
@@ -64,5 +67,9 @@ def test_candidate_dataset_cli_exports_csv(tmp_path: Path) -> None:
         "selection_status", "hard_rejection_reason", "trend_score",
     ):
         assert col in header
-    # A tiny fixture is below warmup, so every row is blocked by insufficient history.
-    assert all(r["hard_rejection_reason"] == "insufficient_history" for r in rows)
+    # Canonical generation: the alpha modules produce candidates (long + short), not always-long.
+    modules = {r["strategy_module"] for r in rows}
+    assert modules <= {
+        "relative_strength_pullback", "compression_breakout_ranked", "failed_breakout_trap",
+    }
+    assert {r["direction"] for r in rows} & {"long", "short"}

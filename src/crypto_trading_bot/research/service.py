@@ -8,6 +8,7 @@ offline CLIs remain a manual fallback; this service is how research is meant to 
 
 from __future__ import annotations
 
+import shutil
 from datetime import timedelta
 from pathlib import Path
 
@@ -129,6 +130,30 @@ class ResearchWorkflowService:
                 run_id, bot_instance_id=self.instance
             )
             return wf.load(dict(row.state)) if row is not None else None
+
+    def delete_run(self, run_id: str) -> None:
+        """Cancel any active job and permanently delete the run, its jobs, and its artifacts (P2J).
+
+        Lets the operator stop a stuck/abandoned workflow and start fresh from the dashboard.
+        """
+        run = self.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        active = self.executor.active_job(run_id)
+        if active is not None:
+            self.executor.cancel(run_id, active.job_id)
+        from crypto_trading_bot.db.repositories import ResearchWorkflowJobRepository
+
+        with self.database.session() as session:
+            job_repo = ResearchWorkflowJobRepository(session)
+            for job in job_repo.for_run(bot_instance_id=self.instance, run_id=run_id):
+                session.delete(job)
+            row = ResearchWorkflowRunRepository(session).by_run_id(
+                run_id, bot_instance_id=self.instance
+            )
+            if row is not None:
+                session.delete(row)
+        shutil.rmtree(self.artifacts_dir / run_id, ignore_errors=True)
 
     def list_runs(self, *, limit: int = 100) -> list[WorkflowRun]:
         with self.database.session() as session:

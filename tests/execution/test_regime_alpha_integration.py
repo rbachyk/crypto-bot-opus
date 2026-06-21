@@ -96,6 +96,7 @@ def _run(*, enforce: bool = False, n: int = 150) -> tuple[ListCandidateSink, obj
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
         enforce_score_thresholds=enforce,
         allow_single_stream_timeframe_proxy=True,  # these P1B tests use the single-stream proxy
+        generate_from_alpha=False,  # legacy generate-then-score path (alpha as scorer) under test
     )
     universe = {
         "AAALEADUSDT": _leader("AAALEADUSDT", n),

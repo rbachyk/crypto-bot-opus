@@ -36,7 +36,8 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from crypto_trading_bot.alpha.base import AlphaContext, AlphaModule, evaluate_setup
+from crypto_trading_bot.alpha.base import AlphaContext, AlphaModule, AlphaResult, evaluate_setup
+from crypto_trading_bot.alpha.generator import GenerationInputs, generate
 from crypto_trading_bot.backtest.models import BacktestTrade, ExitReason
 from crypto_trading_bot.backtest.timestamp_replay import TimestampReplay
 from crypto_trading_bot.data.timeframes import SymbolTimeframes, build_timeframes
@@ -63,6 +64,7 @@ from crypto_trading_bot.portfolio.risk_manager import (
 from crypto_trading_bot.regime.router_v2 import ProductionRegime, RegimeDecision, RegimeRouterV2
 from crypto_trading_bot.risk.models import AccountState, MarketConditions, TradeProposal
 from crypto_trading_bot.safety.ownership import build_client_order_id
+from crypto_trading_bot.scoring.hybrid_score import MLScores
 from crypto_trading_bot.signals.candidates import (
     CandidateSignal,
     SelectionStatus,
@@ -79,6 +81,19 @@ _THREE = Decimal("3")
 ProgressCallback = Callable[[float], None]
 # Called with (closed-trade count, realized P&L) so far, for live partial stats during a run.
 StatsCallback = Callable[[int, Decimal], None]
+
+
+class MLScorer:
+    """Advisory ML scorer: maps a candidate to :class:`MLScores`, or ``None`` (no opinion).
+
+    This is the injection point that removes the old ``ml_available=False`` hardcode (P2J). When a
+    scorer is provided the runner uses ML in ranking; with no scorer ranking is rules-only. ML is
+    never able to lift a candidate whose ``rules_score`` is below the gate - that invariant lives in
+    :func:`~crypto_trading_bot.scoring.hybrid_score.hybrid_score`, not here.
+    """
+
+    def score(self, candidate: CandidateSignal) -> MLScores | None:  # pragma: no cover - protocol
+        raise NotImplementedError
 
 
 def apply_breakeven_stop(
@@ -106,6 +121,10 @@ def apply_breakeven_stop(
     return False
 
 
+_RULES_GATE = Decimal("0.62")
+_FINAL_GATE = Decimal("0.66")
+
+
 @dataclass
 class _PendingEntry:
     """A selected candidate waiting to fill at the symbol's next candle open (next-bar timing)."""
@@ -114,6 +133,16 @@ class _PendingEntry:
     signal: Signal
     decision_time: datetime
     candidate_id: str
+    strategy_module: str = ""
+
+
+def _count_direction(result: PortfolioRunResult, candidate: CandidateSignal) -> None:
+    if candidate.direction == SignalType.long:
+        result.candidates_long += 1
+    elif candidate.direction == SignalType.short:
+        result.candidates_short += 1
+    m = candidate.strategy_module
+    result.candidates_by_module[m] = result.candidates_by_module.get(m, 0) + 1
 
 
 @dataclass
@@ -127,6 +156,14 @@ class PortfolioRunResult:
     rejections_by_reason: dict[str, int] = field(default_factory=dict)
     candidates_generated: int = 0
     candidates_hard_rejected: int = 0
+    # P2J explicit gating stages (diagnostic; counted even when thresholds are not enforced).
+    candidates_rules_passed: int = 0
+    candidates_final_passed: int = 0
+    candidates_selected: int = 0
+    candidates_executed: int = 0
+    candidates_long: int = 0
+    candidates_short: int = 0
+    candidates_by_module: dict[str, int] = field(default_factory=dict)
     starting_equity: Decimal = Decimal("100")
     ending_equity: Decimal = Decimal("100")
     realized_pnl: Decimal = _ZERO
@@ -144,6 +181,13 @@ class PortfolioRunResult:
             "rejections_by_reason": dict(self.rejections_by_reason),
             "candidates_generated": self.candidates_generated,
             "candidates_hard_rejected": self.candidates_hard_rejected,
+            "candidates_rules_passed": self.candidates_rules_passed,
+            "candidates_final_passed": self.candidates_final_passed,
+            "candidates_selected": self.candidates_selected,
+            "candidates_executed": self.candidates_executed,
+            "candidates_long": self.candidates_long,
+            "candidates_short": self.candidates_short,
+            "candidates_by_module": dict(self.candidates_by_module),
             "starting_equity": str(self.starting_equity),
             "ending_equity": str(self.ending_equity),
             "realized_pnl": str(self.realized_pnl),
@@ -171,6 +215,8 @@ class PortfolioPaperRunner:
         regime_router: RegimeRouterV2 | None = None,
         alpha_modules: Sequence[AlphaModule] | None = None,
         allow_single_stream_timeframe_proxy: bool = False,
+        ml_scorer: MLScorer | None = None,
+        generate_from_alpha: bool | None = None,
     ) -> None:
         self.manager = manager
         self.strategies = strategies
@@ -186,6 +232,15 @@ class PortfolioPaperRunner:
         self.regime_router = regime_router
         self.alpha_modules = tuple(alpha_modules) if alpha_modules is not None else None
         self.allow_single_stream_timeframe_proxy = allow_single_stream_timeframe_proxy
+        self.ml_scorer = ml_scorer
+        # Canonical (P2J): alpha modules GENERATE candidates (real long/short geometry + module
+        # name). Defaults on whenever alpha modules + a regime router are present; legacy
+        # strategy.evaluate generation is used otherwise (and kept for back-compat tests).
+        self.generate_from_alpha = (
+            generate_from_alpha
+            if generate_from_alpha is not None
+            else (self.alpha_modules is not None and regime_router is not None)
+        )
         self.brokers: dict[str, SimulatedBroker] = {
             symbol: SimulatedBroker(max_holding_bars=max_holding_bars) for symbol in strategies
         }
@@ -287,7 +342,10 @@ class PortfolioPaperRunner:
                 del pending[symbol]
                 if self.brokers[symbol].has_position():
                     continue
-                if self._try_open(symbol, entry.signal, candle, result, entry.candidate_id):
+                if self._try_open(
+                    symbol, entry.signal, candle, result, entry.candidate_id,
+                    entry.strategy_module,
+                ):
                     touched.add(symbol)
 
             # B) Resolve exits on this candle, then C) move winners to breakeven.
@@ -359,37 +417,39 @@ class PortfolioPaperRunner:
                 regimes[symbol] = self._regime_decision(replay, symbol, t, active_windows[symbol])
 
         candidates: list[CandidateSignal] = []
-        signal_by_id: dict[str, tuple[str, Signal]] = {}
+        signal_by_id: dict[str, tuple[str, Signal, str]] = {}
         for symbol in replay.symbols:
             if symbol in touched or symbol in pending:
                 continue
             if self.brokers[symbol].has_position() or not replay.is_active(symbol, t):
                 continue
             history = replay.history_until(symbol, t)
-            strat = self.strategies[symbol]
-            signal = strat.evaluate(history)
-            if not signal.is_entry or signal.stop_loss is None:
-                continue
             warmup_ok = self._warmup_ok(replay, symbol, t)
-            candidate, block_reason = self._evaluate_candidate(
-                symbol, signal, history, strat, universe.get(symbol), bias,
-                regimes.get(symbol), warmup_ok,
-            )
-            result.candidates_generated += 1
-            # Regime no-trade / transition / setup rejections never reach ranking; they are recorded
-            # (for diagnostics) and blocked here with their precise reason (gates beat scoring).
-            if block_reason is not None:
-                candidate.selection_status = SelectionStatus.rejected_hard_gate.value
-                candidate.hard_rejection_reason = block_reason
-                if self.candidate_sink is not None:
-                    self.candidate_sink.record(candidate)
-                result.candidates_hard_rejected += 1
-                continue
-            candidates.append(candidate)
-            signal_by_id[candidate.candidate_id] = (symbol, signal)
+            for candidate, signal, block_reason in self._symbol_candidates(
+                symbol, history, universe.get(symbol), bias, regimes.get(symbol), warmup_ok
+            ):
+                result.candidates_generated += 1
+                _count_direction(result, candidate)
+                # Regime no-trade / transition / setup rejections never reach ranking; recorded for
+                # diagnostics and blocked here with their precise reason (gates beat scoring).
+                if block_reason is not None:
+                    candidate.selection_status = SelectionStatus.rejected_hard_gate.value
+                    candidate.hard_rejection_reason = block_reason
+                    if self.candidate_sink is not None:
+                        self.candidate_sink.record(candidate)
+                    result.candidates_hard_rejected += 1
+                    continue
+                candidates.append(candidate)
+                signal_by_id[candidate.candidate_id] = (symbol, signal, candidate.strategy_module)
 
         if not candidates:
             return
+
+        # ML is advisory and injectable (P2J): populate each candidate's MLScores before ranking
+        # when a scorer is provided, else ranking is rules-only. No ml_available hardcode.
+        if self.ml_scorer is not None:
+            for candidate in candidates:
+                candidate.ml = self.ml_scorer.score(candidate)
 
         # Rolling 15-minute cap: how many more new entries may be initiated at this decision time.
         cutoff = t - timedelta(minutes=15)
@@ -401,20 +461,29 @@ class PortfolioPaperRunner:
         selection = rank_and_select(
             candidates,
             max_new=max_new,
-            ml_available=False,
+            ml_available=self.ml_scorer is not None,
             enforce_thresholds=self.enforce_score_thresholds,
         )
         result.candidates_hard_rejected += sum(
             1 for c in selection.rejected if c.hard_rejection_reason is not None
         )
+        # Explicit gating-stage diagnostics: how many would pass rules / final thresholds (computed
+        # for every scored candidate, independent of whether thresholds are enforced).
+        for candidate in candidates:
+            if candidate.rules_score is not None and candidate.rules_score >= _RULES_GATE:
+                result.candidates_rules_passed += 1
+            if candidate.final_score is not None and candidate.final_score >= _FINAL_GATE:
+                result.candidates_final_passed += 1
+        result.candidates_selected += len(selection.selected)
         # Persist EVERY generated candidate (selected, rejected, skipped) at decision time.
         if self.candidate_sink is not None:
             for candidate in (*selection.selected, *selection.rejected, *selection.skipped):
                 self.candidate_sink.record(candidate)
         for candidate in selection.selected:
-            symbol, signal = signal_by_id[candidate.candidate_id]
+            symbol, signal, module = signal_by_id[candidate.candidate_id]
             pending[symbol] = _PendingEntry(
-                symbol=symbol, signal=signal, decision_time=t, candidate_id=candidate.candidate_id
+                symbol=symbol, signal=signal, decision_time=t,
+                candidate_id=candidate.candidate_id, strategy_module=module,
             )
             recent_entry_times.append(t)
 
@@ -479,6 +548,108 @@ class PortfolioPaperRunner:
             return True
         frames = self._frames.get(symbol)
         return frames is not None and frames.has_warmup(self._cutoff(replay, symbol, t))
+
+    def _symbol_candidates(
+        self,
+        symbol: str,
+        history: Sequence[Kline],
+        scores: UniverseScores | None,
+        bias: Decimal | None,
+        regime: RegimeDecision | None,
+        warmup_ok: bool,
+    ) -> list[tuple[CandidateSignal, Signal, str | None]]:
+        """All candidates for one symbol this cycle: alpha-generated (P2J) or legacy strategy.
+
+        Canonical path: the alpha modules *generate* real long/short setups (geometry + module
+        name). Legacy path (no router / opt-out): the symbol's strategy emits one signal that the
+        alpha modules then score. Returns ``(candidate, execution_signal, block_reason)`` tuples;
+        a non-null block reason means the candidate is recorded but must not reach ranking.
+        """
+        if not self.generate_from_alpha or self.alpha_modules is None:
+            strat = self.strategies[symbol]
+            signal = strat.evaluate(history)
+            if not signal.is_entry or signal.stop_loss is None:
+                return []
+            candidate, block = self._evaluate_candidate(
+                symbol, signal, history, strat, scores, bias, regime, warmup_ok
+            )
+            return [(candidate, signal, block)]
+
+        if not warmup_ok or regime is None:
+            return []
+        us = scores if scores is not None else UniverseScores(symbol=symbol)
+        gi = GenerationInputs(
+            symbol=symbol,
+            active_regime=regime.active_regime,
+            regime_confidence=regime.regime_confidence,
+            blocks_entry=regime.blocks_entry,
+            candles=history,
+            rs_rank_1h=us.return_rank_1h,
+            rs_rank_4h=us.return_rank_4h,
+            volume_rank=us.volume_rank,
+        )
+        out: list[tuple[CandidateSignal, Signal, str | None]] = []
+        for r in generate(self.alpha_modules, gi):
+            signal = Signal(r.direction, stop_loss=r.stop_planned, take_profit=r.tp_planned)
+            candidate = self._candidate_from_alpha(symbol, r, history, us, bias, regime)
+            block = None if r.hard_gate_passed else (r.rejection_reason or "setup_rejected")
+            out.append((candidate, signal, block))
+        return out
+
+    def _candidate_from_alpha(
+        self,
+        symbol: str,
+        r: AlphaResult,
+        history: Sequence[Kline],
+        us: UniverseScores,
+        bias: Decimal | None,
+        regime: RegimeDecision,
+    ) -> CandidateSignal:
+        """Build a decision-time candidate from a generated alpha setup (real geometry + module)."""
+        entry = r.entry_planned
+        rr_score = _clamp01((r.rr_planned - _ONE) / _THREE)
+        components = to_components(
+            us,
+            r.direction,
+            rr_score=rr_score,
+            market_bias_value=bias,
+            regime_confidence=regime.regime_confidence,
+            setup_quality=r.setup_quality,
+        )
+        risk_pct = abs(entry - r.stop_planned) / entry if entry > 0 else None
+        snapshot: dict[str, float | None] = {
+            "relative_strength": float(components.relative_strength),
+            "liquidity": float(components.liquidity),
+            "volatility": float(components.volatility),
+            "market_alignment": float(components.market_alignment),
+            "rr": float(components.rr),
+            "setup_quality": float(r.setup_quality),
+            "trigger_quality": float(r.trigger_quality),
+            "market_bias": None if bias is None else float(bias),
+        }
+        return CandidateSignal(
+            candidate_id=new_id(),
+            timestamp=history[-1].open_time,
+            symbol=symbol,
+            strategy_module=r.strategy_module,
+            direction=r.direction,
+            entry_reference_price=entry,
+            stop_loss=r.stop_planned,
+            take_profit=r.tp_planned,
+            planned_rr=r.rr_planned,
+            risk_distance_pct=risk_pct,
+            active_regime=regime.active_regime.value,
+            regime_confidence=regime.regime_confidence,
+            regime_scores=_regime_scores_dict(regime),
+            is_transitioning=regime.transition_state,
+            components=components,
+            feature_snapshot=snapshot,
+            relative_strength_rank_1h=us.rs_rank_pos_1h,
+            relative_strength_rank_4h=us.rs_rank_pos_4h,
+            volume_rank=us.volume_rank_pos,
+            liquidity_rank=us.liquidity_rank_pos,
+            volatility_percentile=us.volatility_score,
+        )
 
     def _evaluate_candidate(
         self,
@@ -600,13 +771,16 @@ class PortfolioPaperRunner:
         candle: Kline,
         result: PortfolioRunResult,
         candidate_id: str,
+        strategy_module: str = "",
     ) -> bool:
         """Submit the (next-bar) entry to portfolio risk and open it if approved. Returns opened."""
+        # In alpha-generation mode the executing "strategy" is the alpha module that produced it.
+        strategy_name = strategy_module or self.strategies[symbol].name
         proposal = TradeProposal.from_signal(
             signal,
             symbol=symbol,
             entry_price=candle.open,
-            strategy_name=self.strategies[symbol].name,
+            strategy_name=strategy_name,
         )
         decision = self.manager.evaluate(
             proposal,
@@ -616,9 +790,12 @@ class PortfolioPaperRunner:
             portfolio=self._portfolio_state(),
         )
         if decision.approved and decision.decision.approved_quantity is not None:
-            intent = self._intent(symbol, signal, candle, decision.decision.approved_quantity)
+            intent = self._intent(
+                symbol, signal, candle, decision.decision.approved_quantity, strategy_name
+            )
             pos = self.brokers[symbol].open_position(intent, bar_index=0, when=candle.open_time)
             result.opened += 1
+            result.candidates_executed += 1
             # Track this position back to its candidate so the outcome labels its row on close.
             self._open_candidate[symbol] = candidate_id
             self._excursion[symbol] = [_ZERO, _ZERO]
@@ -723,7 +900,8 @@ class PortfolioPaperRunner:
         )
 
     def _intent(
-        self, symbol: str, signal: Signal, candle: Kline, quantity: Decimal
+        self, symbol: str, signal: Signal, candle: Kline, quantity: Decimal,
+        strategy_name: str = "",
     ) -> OrderIntent:
         assert signal.stop_loss is not None  # only entry signals (stop present) reach here
         return OrderIntent(
@@ -737,7 +915,7 @@ class PortfolioPaperRunner:
             reference_price=candle.open,  # next-bar fill: entry references THIS candle's open
             stop_loss=signal.stop_loss,
             take_profit=signal.take_profit,
-            strategy_name=self.strategies[symbol].name,
+            strategy_name=strategy_name or self.strategies[symbol].name,
             rationale=signal.rationale,
         )
 

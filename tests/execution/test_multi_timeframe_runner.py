@@ -126,6 +126,7 @@ def test_insufficient_warmup_blocks_candidate_execution() -> None:
         manager=_manager(["AAAUSDT"]), strategies={"AAAUSDT": _LongOnceFar()},
         trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
+        generate_from_alpha=False,  # legacy generate-then-score path (alpha as scorer) under test
     )
     result = runner.run_multi_timeframe({"AAAUSDT": _trend_1m("AAAUSDT", 600, 0.0005)})
     assert result.opened == 0
