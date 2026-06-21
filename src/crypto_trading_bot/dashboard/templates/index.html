@@ -245,6 +245,8 @@
           <div id="wf-readiness" class="muted" style="margin-top:6px"></div>
         </details>
         <div id="wf-worker" class="note" style="margin-bottom:6px"></div>
+        <!-- P2K: live event-stream status. Updates are server-pushed over SSE; no polling. -->
+        <div id="wf-conn" class="note" style="margin-bottom:6px">Stream: <span class="muted">idle</span></div>
         <div class="controls">
           <span class="muted">Mode</span>
           <select id="wf-mode" onchange="wfModeChange()">
@@ -270,10 +272,15 @@
             <div class="wf-progress-bar"><span id="wf-job-bar"></span></div>
             <div id="wf-job-msg" class="muted"></div>
           </div>
+          <!-- P2K control contract: start/pause/resume/cancel/delete. Pause/resume are advertised
+               but disabled-with-reason until they can safely interrupt a research step. -->
           <div class="wf-job-actions">
             <span id="wf-job-pct"></span>
             <span id="wf-job-hb" class="muted"></span>
+            <button id="wf-job-pause" disabled title="pause disabled: not_supported_for_this_step_yet">Pause</button>
+            <button id="wf-job-resume" disabled title="resume disabled: not_supported_for_this_step_yet">Resume</button>
             <button id="wf-job-cancel" class="danger" style="display:none">Cancel</button>
+            <button id="wf-job-delete" class="danger" style="display:none" title="Delete this finished job row">Delete job</button>
           </div>
         </div>
         <div class="controls">
@@ -288,6 +295,12 @@
         <div id="wf-preflight" class="muted" style="margin-top:6px"></div>
         <div class="note">Symbol Discovery → Selection → Historical Download (public market data only — no API key, no private account access) → Download Validation produce the 50-symbol dataset before Data Validation. Demo &amp; Mainnet stay locked until all evidence gates pass. Steps run only on explicit click; the next step never auto-runs.</div>
         <div id="wf-gates" class="muted" style="margin-top:8px"></div>
+        <!-- P2K universe panel: frozen versioned universe + source/lookback/demo-live eligibility +
+             per-symbol daily health (health never re-selects the 50). -->
+        <details id="wf-universe-panel" style="margin-top:8px"><summary>Universe (version · source · health)</summary>
+          <div id="wf-universe-info" class="muted" style="margin-top:6px">No universe built yet.</div>
+          <div id="wf-universe-health" class="muted" style="margin-top:6px"></div>
+        </details>
         <table id="wf-steps"><colgroup>
           <col style="width:15%"><col style="width:9%"><col style="width:16%"><col style="width:11%"><col style="width:23%"><col style="width:14%"><col style="width:12%">
         </colgroup><thead><tr>
@@ -531,10 +544,38 @@ async function loadPage(page){
   try{ await LOADERS[page]?.(); }catch(e){ console.error(page,e); }
 }
 
-// --- Research Workflow (P2B/P2C/P2D) ----------------------------------------
-let WF_RUN=null; let WF_POLL=null;
-function wfStartPoll(){ if(WF_POLL) return; WF_POLL=setInterval(()=>{ if(CURRENT==='workflow') wfRefresh(); else wfStopPoll(); },5000); }  // P2D: poll every 5s
-function wfStopPoll(){ if(WF_POLL){ clearInterval(WF_POLL); WF_POLL=null; } }
+// --- Research Workflow (P2B/P2C/P2D; P2K event-driven) -----------------------
+// P2K: NO polling. Job/workflow progress arrives over a single SSE stream and the UI updates from
+// the pushed event payloads. wfRefresh() is called only on terminal events, never on a timer.
+let WF_RUN=null; let WF_SSE=null;
+const WF_EVENT_TYPES=['workflow.created','workflow.updated','workflow.step.started','workflow.step.progress','workflow.step.passed','workflow.step.failed','workflow.step.blocked','workflow.step.stale','job.queued','job.started','job.progress','job.heartbeat','job.cancel_requested','job.cancelled','job.failed','job.passed','job.deleted','artifact.created','gate.updated'];
+const WF_REFRESH_EVENTS=new Set(['workflow.created','workflow.updated','workflow.step.passed','workflow.step.failed','workflow.step.stale','job.passed','job.failed','job.cancelled','job.deleted']);
+function wfConn(html){ const el=$('wf-conn'); if(el) el.innerHTML='Stream: '+html; }
+function wfStartStream(){
+  if(WF_SSE){ return; }  // a single subscription for the whole dashboard session
+  wfConn('<span style="color:#d9a">connecting…</span>');
+  const es=new EventSource('/api/events/stream');  // server-pushed; replaces the old 5s poll
+  WF_SSE=es;
+  es.onopen=()=>wfConn('<span class="pos">connected</span>');
+  es.onerror=()=>wfConn('<span class="neg">reconnecting…</span>');  // EventSource auto-reconnects
+  WF_EVENT_TYPES.forEach(t=>es.addEventListener(t,ev=>{ try{ wfOnEvent(t,JSON.parse(ev.data)); }catch(e){ console.error(e); } }));
+}
+let WF_REFRESH_PENDING=false;
+function wfOnEvent(type,data){
+  if(data.run_id && WF_RUN && data.run_id!==WF_RUN) return;  // ignore other runs' events
+  $('wf-conn') && wfConn('<span class="pos">connected</span> · '+type+(data.message?(' — '+data.message):''));
+  if(type==='job.progress'||type==='job.started'||type==='job.queued'||type==='job.heartbeat'){ wfRenderJobLive(data); }
+  if(WF_REFRESH_EVENTS.has(type) && CURRENT==='workflow' && !WF_REFRESH_PENDING){
+    WF_REFRESH_PENDING=true; setTimeout(()=>{ WF_REFRESH_PENDING=false; if(CURRENT==='workflow') wfRefresh().catch(()=>{}); },150);
+  }
+}
+function wfRenderJobLive(d){
+  const box=$('wf-job-status'); if(!box) return;
+  box.style.display='flex'; const pct=d.progress_percent||0;
+  $('wf-job-bar').style.width=pct+'%';
+  $('wf-job-msg').textContent=(d.step_id||'')+' '+(d.status||'')+' — '+(d.message||'');
+  $('wf-job-pct').textContent=pct+'%';
+}
 async function loadWorkflow(){
   try{
     wfModeChange();  // P2I: apply the default historical_csv mode (fixed path/universe)
@@ -543,7 +584,7 @@ async function loadWorkflow(){
     if(!WF_RUN && j.workflows.length) WF_RUN=j.workflows[0].run_id;
     if(WF_RUN){ await wfRefresh(); }
     else { $('wf-steps').querySelector('tbody').innerHTML='<tr><td colspan="7" class="muted">No workflow yet — click “New workflow”.</td></tr>'; $('wf-gates').textContent=''; wfNextAction(null); }
-    wfStartPoll();
+    wfStartStream();
   }catch(e){ console.error(e); }
 }
 async function wfReadiness(){
@@ -620,7 +661,27 @@ async function wfRefresh(){
   const arts=(await get('/api/research/workflows/'+WF_RUN+'/artifacts')).artifacts||[];
   const gates=await get('/api/research/workflows/'+WF_RUN+'/gates');
   const active=jobs.find(j=>['QUEUED','RUNNING','CANCEL_REQUESTED'].includes(j.status));
-  wfRender(run, active, gates); wfRenderArtifacts(arts); wfWorker(); wfNextAction(WF_RUN);
+  const latest=active||jobs[0]||null;  // show the most recent job so a finished one can be deleted
+  wfRender(run, active, gates, latest); wfRenderArtifacts(arts); wfWorker(); wfNextAction(WF_RUN);
+  wfUniverse();
+}
+async function wfUniverse(){
+  const info=$('wf-universe-info'), htbl=$('wf-universe-health'); if(!info) return;
+  try{
+    const u=await get('/api/research/workflows/'+WF_RUN+'/universe');
+    if(!u.available){ info.textContent='No versioned universe yet — run Universe Selection.'; htbl.innerHTML=''; return; }
+    const v=u.universe||{}, g=u.gate||{};
+    const eligible=v.is_demo_live_eligible?'<span class="pos">demo/live eligible</span>':'<span class="neg">not demo/live eligible</span>';
+    info.innerHTML='Version <code>'+(v.universe_id||'').slice(0,24)+'</code> · source <b>'+(v.source||'?')+'</b> · lookback '+(v.lookback_days||0)+'d · '
+      +'symbols '+(v.selected_count||0)+'/'+(v.target_size||50)+' · '+eligible
+      +' · Universe Gate '+(g.passed?'<span class="pos">pass</span>':'<span class="neg">'+((g.blockers||[]).join(', ')||'fail')+'</span>')
+      +(v.warnings&&v.warnings.length?' · <span style="color:#d9a">'+v.warnings.join('; ')+'</span>':'');
+    const h=(u.health&&u.health.health)||[];
+    const disabled=(u.health&&u.health.disabled_for_new_entries)||[];
+    htbl.innerHTML='Daily health (frozen — never re-selects): '
+      +Object.entries((u.health&&u.health.state_counts)||{}).map(([k,n])=>k+'='+n).join(' · ')
+      +(disabled.length?' · <span class="neg">no new entries: '+disabled.join(', ')+'</span>':' · <span class="pos">all healthy</span>');
+  }catch(e){ info.textContent='universe unavailable'; }
 }
 async function wfPreflight(){
   const u=encodeURIComponent($('wf-universe').value||'50');
@@ -678,25 +739,32 @@ async function wfRunStep(stepId){
 }
 async function wfCancel(jobId){
   await fetch('/api/research/workflows/'+WF_RUN+'/jobs/'+jobId+'/cancel',{method:'POST'});
-  $('wf-status').textContent='cancel requested'; wfRefresh();
+  $('wf-status').textContent='cancel requested';  // job.cancelled event will refresh the view
 }
-function wfRenderJob(active){
+async function wfDeleteJob(jobId){
+  if(!confirm('Delete this finished job row?')) return;
+  const r=await fetch('/api/research/workflows/'+WF_RUN+'/jobs/'+jobId,{method:'DELETE'});
+  const j=await r.json().catch(()=>({}));
+  if(r.ok){ $('wf-status').textContent='job deleted'; }  // job.deleted event refreshes the view
+  else { $('wf-status').innerHTML='<span class="neg">delete failed: '+(j.detail||r.status)+'</span>'; }
+}
+function wfRenderJob(job){
   const box=$('wf-job-status');
-  if(!active){ box.style.display='none'; return; }
+  if(!job){ box.style.display='none'; return; }
   box.style.display='flex';
-  const pct=active.progress_percent||0;
+  const pct=job.progress_percent||0; const activeState=['QUEUED','RUNNING','CANCEL_REQUESTED'].includes(job.status);
   $('wf-job-bar').style.width=pct+'%';
-  $('wf-job-msg').textContent=active.step_id+' '+active.status+' — '+(active.progress_message||'');
+  $('wf-job-msg').textContent=job.step_id+' '+job.status+' — '+(job.progress_message||job.error_message||'');
   $('wf-job-pct').textContent=pct+'%';
-  $('wf-job-hb').textContent=active.heartbeat_at?('hb '+tstamp(active.heartbeat_at)):'';
-  const cancel=$('wf-job-cancel');
-  if(['QUEUED','RUNNING'].includes(active.status)){
-    cancel.style.display='inline-block';
-    cancel.onclick=()=>wfCancel(active.job_id);
-  } else { cancel.style.display='none'; }
+  $('wf-job-hb').textContent=job.heartbeat_at?('hb '+tstamp(job.heartbeat_at)):'';
+  const cancel=$('wf-job-cancel'), del=$('wf-job-delete');
+  // Control contract: cancel an active job; delete a finished one (pause/resume stay disabled).
+  if(['QUEUED','RUNNING'].includes(job.status)){ cancel.style.display='inline-block'; cancel.onclick=()=>wfCancel(job.job_id); }
+  else { cancel.style.display='none'; }
+  if(del){ if(!activeState){ del.style.display='inline-block'; del.onclick=()=>wfDeleteJob(job.job_id); } else { del.style.display='none'; } }
 }
-function wfRender(run, active, gates){
-  wfRenderJob(active);
+function wfRender(run, active, gates, latestJob){
+  wfRenderJob(latestJob!==undefined?latestJob:active);
   const g=run.gate_results||{};
   const ga=(gates&&gates.gate_a)||{};
   $('wf-gates').innerHTML='Gates: '+[

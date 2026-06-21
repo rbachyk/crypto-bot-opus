@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Iterator
+import queue
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
@@ -19,6 +21,7 @@ from crypto_trading_bot.config.settings import Settings, get_settings
 from crypto_trading_bot.dashboard import performance
 from crypto_trading_bot.dashboard.auth import make_auth_dependency
 from crypto_trading_bot.dashboard.carry_jobs import CarryRunParams, CarryRunScheduler
+from crypto_trading_bot.dashboard.events import EventBus
 from crypto_trading_bot.dashboard.experiment_jobs import (
     ExperimentScheduler,
     ExperimentSpec,
@@ -56,6 +59,50 @@ _STATIC_DIR = Path(__file__).parent / "static"
 # from settings is a real-money safety assumption, deliberately separate from this measurement one.
 _DEFAULT_BACKTEST_EQUITY = Decimal("100000")
 
+# SSE keepalive: how long the live loop blocks on the queue before yielding a comment frame so the
+# connection (and proxy) stays open and client disconnects are detected promptly.
+_SSE_KEEPALIVE_SECONDS = 15.0
+
+
+def _last_event_seq(request: Request) -> int:
+    """Parse the SSE Last-Event-ID header (our seq) so a reconnect replays only what it missed."""
+    raw = request.headers.get("last-event-id")
+    try:
+        return int(raw) if raw is not None else 0
+    except ValueError:
+        return 0
+
+
+async def _sse_events(
+    bus: EventBus,
+    request: Request,
+    *,
+    run_id: str | None,
+    after_seq: int,
+    replay_only: bool,
+) -> AsyncIterator[str]:
+    """Yield SSE frames: first replay the missed backlog, then stream live events with keepalives.
+
+    ``replay_only`` returns the backlog and ends the stream (catch-up / deterministic tests).
+    """
+    sub = bus.subscribe(run_id)
+    try:
+        for event in bus.recent(run_id, after_seq=after_seq):
+            yield event.to_sse()
+        if replay_only:
+            return
+        while True:
+            if await request.is_disconnected():
+                return
+            try:
+                event = await asyncio.to_thread(sub.queue.get, True, _SSE_KEEPALIVE_SECONDS)
+            except queue.Empty:
+                yield ": keepalive\n\n"
+                continue
+            yield event.to_sse()
+    finally:
+        bus.unsubscribe(sub)
+
 
 def _parse_dt(value: str | None) -> datetime | None:
     if not value:
@@ -86,13 +133,20 @@ def create_app(
     carry_scheduler = carry_run_scheduler or CarryRunScheduler()
     exp_scheduler = experiment_scheduler or ExperimentScheduler()
     # Research workflow uses a modest synthetic universe by default (fast, all warmup-blocked -> the
-    # gates correctly read NOT ready); a real run is driven by passing input_data_path.
-    research = research_service or ResearchWorkflowService(
-        database, bot_instance_id=settings.bot_instance_id,
-        context=StepContext(
-            artifacts_dir=DEFAULT_ARTIFACTS_DIR, synthetic_bars=2400, synthetic_symbols=3
-        ),
-    )
+    # gates correctly read NOT ready); a real run is driven by passing input_data_path. The event
+    # bus (P2K) carries job/workflow updates to the browser over SSE so the dashboard never polls.
+    if research_service is not None:
+        research = research_service
+        event_bus = research.events if isinstance(research.events, EventBus) else EventBus()
+    else:
+        event_bus = EventBus()
+        research = ResearchWorkflowService(
+            database, bot_instance_id=settings.bot_instance_id,
+            context=StepContext(
+                artifacts_dir=DEFAULT_ARTIFACTS_DIR, synthetic_bars=2400, synthetic_symbols=3
+            ),
+            event_sink=event_bus,
+        )
     # Restore a durable pause BEFORE recovery so re-queued jobs don't start until resumed.
     with database.session() as _s:
         _paused = BotControlStateRepository(_s).experiments_paused(
@@ -732,6 +786,62 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"job not found: {job_id}") from exc
 
+    @app.delete(
+        "/api/research/workflows/{run_id}/jobs/{job_id}", dependencies=[Depends(require_auth)]
+    )
+    def research_delete_job(run_id: str, job_id: str) -> dict[str, Any]:
+        try:
+            research.delete_job(run_id, job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"job not found: {job_id}") from exc
+        except JobActiveError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"run_id": run_id, "job_id": job_id, "status": "DELETED"}
+
+    @app.post(
+        "/api/research/workflows/{run_id}/jobs/{job_id}/{action}",
+        dependencies=[Depends(require_auth)],
+    )
+    def research_job_control(run_id: str, job_id: str, action: str) -> dict[str, Any]:
+        # Pause/resume are part of the P2K control contract but are not safe to interrupt a
+        # research step mid-run, so they are advertised-but-disabled with an explicit reason.
+        if action in ("pause", "resume"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"{action} disabled: not_supported_for_this_step_yet",
+            )
+        raise HTTPException(status_code=404, detail=f"unknown job action: {action}")
+
+    @app.get("/api/events/stream", dependencies=[Depends(require_auth)])
+    async def events_stream(
+        request: Request,
+        run_id: str | None = Query(None),
+        replay_only: bool = Query(False),
+    ) -> StreamingResponse:
+        return StreamingResponse(
+            _sse_events(
+                event_bus, request, run_id=run_id,
+                after_seq=_last_event_seq(request), replay_only=replay_only,
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get(
+        "/api/research/workflows/{run_id}/events", dependencies=[Depends(require_auth)]
+    )
+    async def research_workflow_events(
+        request: Request, run_id: str, replay_only: bool = Query(False)
+    ) -> StreamingResponse:
+        return StreamingResponse(
+            _sse_events(
+                event_bus, request, run_id=run_id,
+                after_seq=_last_event_seq(request), replay_only=replay_only,
+            ),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
     @app.get("/api/research/workflows/{run_id}/artifacts", dependencies=[Depends(require_auth)])
     def research_artifacts(run_id: str) -> dict[str, Any]:
         _research_run_or_404(run_id)
@@ -792,8 +902,16 @@ def create_app(
                 "gate_a_blockers": gate_a["gate_a_blockers"],
                 "ml_ready": g.get("ml_ready", False),
                 "ml_blockers": g.get("ml_blockers", []),
+                "universe_source": g.get("universe_source"),
+                "universe_gate_passed": g.get("universe_gate_passed"),
+                "demo_universe_ready": g.get("demo_universe_ready", False),
             },
         }
+
+    @app.get("/api/research/workflows/{run_id}/universe", dependencies=[Depends(require_auth)])
+    def research_universe(run_id: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        return research.universe_panel(run_id)
 
     @app.get("/api/research/workflows/{run_id}/gate-a", dependencies=[Depends(require_auth)])
     def research_gate_a(run_id: str) -> dict[str, Any]:

@@ -36,6 +36,16 @@ from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research.gate_a import evaluate_gate_a, gate_a_report
+from crypto_trading_bot.research.universe_gate import evaluate_universe_gate
+from crypto_trading_bot.research.universe_policy import (
+    DEMO_LIVE_MIN_LOOKBACK_DAYS,
+    UniverseTier,
+    UniverseVersion,
+    liquidity_from_candles,
+)
+from crypto_trading_bot.research.universe_policy import (
+    build_universe as build_versioned_universe,
+)
 from crypto_trading_bot.research.workflow import StepStatus, WorkflowRun, WorkflowStep
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
@@ -458,21 +468,64 @@ def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) 
     data_dir = effective_historical_data_path(run, ctx)
     symbols = _required_symbols(run)
     results = load_directory(data_dir, symbols) if data_dir is not None else {}
-    prog(70, "selecting 50 symbols")
+    prog(60, "selecting 50 symbols")
     selection = build_universe({s: r.quality for s, r in results.items()}, size=required)
     selected = selection.selected
     # Must output exactly run.universe_size; quality-filtering away any symbol is a failure.
     passed = len(selected) == required
     payload = {"selected": selected, "selected_universe_size": len(selected), "required": required}
     name = _write_json(ctx, run, "universe_50.json", payload)
+    # P2K: also build the stable, versioned universe (test_24h / research_30d / stable_90d) so demo/
+    # live readiness can be reasoned about. Lookback from the run's window drives the tier.
+    prog(85, "building versioned universe")
+    versioned = _build_versioned_universe(
+        run, {s: r.candles for s, r in results.items() if r.candles}, size=required
+    )
+    vname = _write_json(ctx, run, "universe_50_versioned.json", versioned.to_dict())
+    gate = evaluate_universe_gate(versioned, required_size=required)
+    gname = _write_json(ctx, run, "universe_gate_report.json", gate.to_dict())
     prog(100, "done")
     return StepResult(
         passed=passed,
-        summary={"selected_universe_size": len(selected), "required": required},
-        artifacts={"universe_50": name},
-        gate_results={"selected_universe_size": len(selected)},
+        summary={
+            "selected_universe_size": len(selected), "required": required,
+            "universe_source": versioned.source,
+            "is_demo_live_eligible": versioned.is_demo_live_eligible,
+            "universe_gate_passed": gate.passed,
+        },
+        artifacts={
+            "universe_50": name, "universe_50_versioned": vname, "universe_gate_report": gname,
+        },
+        gate_results={
+            "selected_universe_size": len(selected),
+            "universe_source": versioned.source,
+            "universe_is_demo_live_eligible": versioned.is_demo_live_eligible,
+            "universe_gate_passed": gate.passed,
+            "demo_universe_ready": gate.demo_universe_ready,
+        },
         selected_symbols=selected if passed else [],
         error=None if passed else "selected_universe_size_below_50",
+    )
+
+
+def _build_versioned_universe(
+    run: WorkflowRun, candles: dict[str, list[Kline]], *, size: int
+) -> UniverseVersion:
+    """Build the P2K versioned universe from the run's downloaded candles + requested window."""
+    start, end = _run_dates(run)
+    lookback_days = (end - start).days if start is not None and end is not None else 0
+    tier = (
+        UniverseTier.stable_90d if lookback_days >= DEMO_LIVE_MIN_LOOKBACK_DAYS
+        else UniverseTier.research_30d if lookback_days >= 30
+        else UniverseTier.test_24h
+    )
+    liquidity = [
+        liquidity_from_candles(sym, c, lookback_days=max(1, lookback_days))
+        for sym, c in candles.items()
+    ]
+    return build_versioned_universe(
+        liquidity, size=size, tier=tier, lookback_days=lookback_days or None,
+        universe_id=f"{run.run_id}:{tier.value}",
     )
 
 

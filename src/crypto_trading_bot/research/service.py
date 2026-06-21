@@ -8,6 +8,7 @@ offline CLIs remain a manual fallback; this service is how research is meant to 
 
 from __future__ import annotations
 
+import json
 import shutil
 from datetime import timedelta
 from pathlib import Path
@@ -19,7 +20,8 @@ from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research import historical as hist
 from crypto_trading_bot.research import ops
 from crypto_trading_bot.research import workflow as wf
-from crypto_trading_bot.research.executor import ResearchJobExecutor
+from crypto_trading_bot.research.event_sink import EventSink
+from crypto_trading_bot.research.executor import JobActiveError, ResearchJobExecutor
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
 from crypto_trading_bot.research.jobs import WorkflowJob
 from crypto_trading_bot.research.reaper import (
@@ -33,6 +35,7 @@ from crypto_trading_bot.research.steps import (
     dry_run_candidate_generation,
     execute,
 )
+from crypto_trading_bot.research.universe_health import evaluate_universe_health
 from crypto_trading_bot.research.validation import (
     DEFAULT_HISTORICAL_ROOT,
     ArtifactPreview,
@@ -86,11 +89,13 @@ class ResearchWorkflowService:
         historical_root: Path = DEFAULT_HISTORICAL_ROOT,
         stale_after_seconds: int = DEFAULT_STALE_AFTER_SECONDS,
         required_universe_size: int = 50,
+        event_sink: EventSink | None = None,
     ) -> None:
         self.database = database
         self.instance = bot_instance_id
         self.artifacts_dir = artifacts_dir
         self.historical_root = historical_root
+        self.events = event_sink
         # Production = 50 (the hard universe gate). Tests pass a small value to exercise the full
         # chain cheaply; strict 50-symbol behaviour is proven by a dedicated universe_size=50 run.
         self.required_universe_size = required_universe_size
@@ -108,7 +113,7 @@ class ResearchWorkflowService:
             self.context.market_client_factory = acq.default_market_client
         self.executor = ResearchJobExecutor(
             database, self, context=self.context, bot_instance_id=bot_instance_id,
-            inline=inline_jobs,
+            inline=inline_jobs, event_sink=event_sink,
         )
         self.reaper = ResearchReaper(
             database, self, bot_instance_id=bot_instance_id,
@@ -164,6 +169,25 @@ class ResearchWorkflowService:
             if row is not None:
                 session.delete(row)
         shutil.rmtree(self.artifacts_dir / run_id, ignore_errors=True)
+        self._emit("workflow.updated", run_id=run_id, status="deleted")
+
+    def delete_job(self, run_id: str, job_id: str) -> None:
+        """Delete a finished job row (P2K control contract). Active jobs must be cancelled first."""
+        from crypto_trading_bot.db.repositories import ResearchWorkflowJobRepository
+
+        job = self.executor.get_job(job_id)
+        if job is None or job.run_id != run_id:
+            raise KeyError(job_id)
+        if job.is_active:
+            raise JobActiveError("cannot delete an active job; cancel it first")
+        with self.database.session() as session:
+            repo = ResearchWorkflowJobRepository(session)
+            row = repo.by_job_id(job_id, bot_instance_id=self.instance)
+            if row is not None:
+                session.delete(row)
+        self._emit(
+            "job.deleted", run_id=run_id, job_id=job_id, step_id=job.step_id, status="DELETED",
+        )
 
     def list_runs(self, *, limit: int = 100) -> list[WorkflowRun]:
         with self.database.session() as session:
@@ -196,7 +220,13 @@ class ResearchWorkflowService:
             end_date=end_date, universe_size=size,
         )
         self._persist(run, create=True)
+        self._emit("workflow.created", run_id=run.run_id, status="created")
         return run
+
+    def _emit(self, event_type: str, **payload: object) -> None:
+        """Publish a workflow-level event (no-op without an event sink)."""
+        if self.events is not None:
+            self.events.emit(event_type, **payload)
 
     def preflight(
         self,
@@ -366,6 +396,12 @@ class ResearchWorkflowService:
         folder_ok = root.is_dir()
         # P2H: acquisition steps download the data, so a missing folder is a WARN with a path
         # forward, never a dead-end FAIL.
+        # P2K: the dashboard is event-driven (no polling). Report whether the event bus is wired.
+        add(
+            "event_stream", "PASS" if self.events is not None else "WARN",
+            "SSE event bus wired (server-pushed updates; no polling)" if self.events is not None
+            else "no event sink wired; dashboard updates unavailable",
+        )
         add("symbol_discovery_available", "PASS", "public symbol discovery available (fallback ok)")
         add(
             "historical_download_available", "PASS",
@@ -515,6 +551,39 @@ class ResearchWorkflowService:
         if not path.is_file():
             raise FileNotFoundError(name)
         return build_preview(path, name)
+
+    def universe_panel(self, run_id: str) -> dict[str, object]:
+        """Universe panel for the dashboard (P2K §10): versioned universe + gate + daily health.
+
+        Reads the frozen ``universe_50_versioned.json`` (built by UNIVERSE_SELECTION) and reports
+        per-symbol health WITHOUT re-selecting. Health here uses the frozen baseline only (no live
+        feed in research), so symbols read healthy until a live signal says otherwise.
+        """
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        versioned = self._read_artifact_json(run_id, "universe_50_versioned.json")
+        gate = self._read_artifact_json(run_id, "universe_gate_report.json")
+        if versioned is None:
+            return {"run_id": run_id, "available": False, "reason": "universe_not_built_yet"}
+        raw_symbols = versioned.get("symbols")
+        symbols = [str(s) for s in raw_symbols] if isinstance(raw_symbols, list) else []
+        health = evaluate_universe_health(
+            universe_id=str(versioned.get("universe_id", run_id)), symbols=symbols, inputs=[],
+        )
+        return {
+            "run_id": run_id, "available": True,
+            "universe": versioned, "gate": gate, "health": health.to_dict(),
+        }
+
+    def _read_artifact_json(self, run_id: str, name: str) -> dict[str, object] | None:
+        path = safe_artifact_path(self.artifacts_dir, run_id, name)
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
 
     # ----------------------------------------------------- resumable list (P2D)
     def list_run_summaries(self, *, limit: int = 100) -> list[dict[str, object]]:

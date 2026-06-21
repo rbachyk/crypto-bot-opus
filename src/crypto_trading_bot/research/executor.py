@@ -30,6 +30,7 @@ from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.logging_config import get_logger
 from crypto_trading_bot.research import jobs as jb
 from crypto_trading_bot.research import workflow as wf
+from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.jobs import JobStatus, WorkflowJob
 from crypto_trading_bot.research.steps import (
     Progress,
@@ -72,6 +73,7 @@ class ResearchJobExecutor:
         bot_instance_id: str = "opus",
         worker_id: str = "research-worker",
         inline: bool = False,
+        event_sink: EventSink | None = None,
     ) -> None:
         self.database = database
         self.service = service
@@ -79,10 +81,21 @@ class ResearchJobExecutor:
         self.instance = bot_instance_id
         self.worker_id = worker_id
         self.inline = inline
+        self.events = event_sink
         self._inline_queue: deque[str] = deque()
         self._queue: queue.Queue[str] = queue.Queue()
         self._worker: threading.Thread | None = None
         self._lock = threading.Lock()
+
+    def _emit(self, event_type: str, job: WorkflowJob, **extra: object) -> None:
+        """Publish a job/step event (no-op without an event sink). Never raises."""
+        if self.events is None:
+            return
+        self.events.emit(
+            event_type, run_id=job.run_id, job_id=job.job_id, step_id=job.step_id,
+            status=job.status.value, progress_percent=job.progress_percent,
+            message=job.progress_message, **extra,
+        )
 
     # ------------------------------------------------------------- enqueue
     def enqueue(self, run_id: str, step: WorkflowStep) -> WorkflowJob:
@@ -109,6 +122,7 @@ class ResearchJobExecutor:
             created_at=utcnow(), progress_percent=0, progress_message="queued",
         )
         self._save_job(job, create=True)
+        self._emit("job.queued", job)
         if self.inline:
             self._inline_queue.append(job.job_id)
         else:
@@ -167,6 +181,8 @@ class ResearchJobExecutor:
             "research_step_started",
             run_id=job.run_id, step=step.value, job_id=job.job_id, worker_id=self.worker_id,
         )
+        self._emit("job.started", job)
+        self._emit("workflow.step.started", job)
 
         def on_update(pct: int, msg: str) -> None:
             job.progress_percent = max(job.progress_percent, pct)
@@ -178,6 +194,7 @@ class ResearchJobExecutor:
             if fresh is not None and fresh.cancel_requested:
                 job.cancel_requested = True
             self._save_job(job)
+            self._emit("job.progress", job)
 
         def on_cancel() -> bool:
             if job.cancel_requested:
@@ -215,6 +232,8 @@ class ResearchJobExecutor:
             "research_step_passed",
             run_id=job.run_id, step=step.value, job_id=job.job_id, summary=result.summary,
         )
+        self._emit("job.passed", job, summary=result.summary)
+        self._emit("workflow.step.passed", job, summary=result.summary)
 
     def _finish_failed(self, job: WorkflowJob, step: WorkflowStep, error: str) -> None:
         clean = sanitize_error(error)
@@ -231,6 +250,8 @@ class ResearchJobExecutor:
             run_id=job.run_id, step=step.value, job_id=job.job_id, error=clean,
             job_result=f"{job.run_id}/job_result.json",
         )
+        self._emit("job.failed", job, summary={"error": clean})
+        self._emit("workflow.step.failed", job, summary={"error": clean})
 
     def _finish_cancelled(self, job: WorkflowJob, step: WorkflowStep) -> None:
         self.service.apply_result(job.run_id, step, StepResult(passed=False), StepStatus.cancelled)
@@ -239,6 +260,7 @@ class ResearchJobExecutor:
         job.finished_at = utcnow()
         self._save_job(job)
         self._write_job_result(job)
+        self._emit("job.cancelled", job)
 
     # ------------------------------------------------------------ cancel
     def cancel(self, run_id: str, job_id: str) -> WorkflowJob:
@@ -257,6 +279,7 @@ class ResearchJobExecutor:
             job.cancel_requested = True
             job.status = JobStatus.cancel_requested
             self._save_job(job)
+            self._emit("job.cancel_requested", job)
         return self._load_job(job_id) or job
 
     def mark_stale(self, job: WorkflowJob) -> WorkflowJob:
@@ -273,6 +296,7 @@ class ResearchJobExecutor:
         job.finished_at = utcnow()
         self._save_job(job)
         self._write_job_result(job)
+        self._emit("workflow.step.stale", job, summary={"error": "job_heartbeat_stale"})
         return job
 
     def running_or_cancel_requested(self) -> list[WorkflowJob]:
