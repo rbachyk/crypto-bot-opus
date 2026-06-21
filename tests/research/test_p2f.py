@@ -41,6 +41,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     ctx = StepContext(
         artifacts_dir=tmp_path / "runs", synthetic_bars=1500, synthetic_symbols=2,
         historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
+        allow_synthetic_download=True,
     )
     try:
         yield ResearchWorkflowService(
@@ -164,6 +165,7 @@ def test_readiness_passes_universe_when_enough_symbols(service: ResearchWorkflow
 
 
 def test_gate_a_report_persisted_as_standalone_artifact(service: ResearchWorkflowService) -> None:
+    service.context.synthetic_bars = 7300  # warm the full chain through candidate generation
     run = service.create_run()
     for step in _IMPLEMENTED:
         service.enqueue_step(run.run_id, step)
@@ -175,6 +177,7 @@ def test_gate_a_report_persisted_as_standalone_artifact(service: ResearchWorkflo
 
 
 def test_gate_a_report_contains_all_required_fields(service: ResearchWorkflowService) -> None:
+    service.context.synthetic_bars = 7300
     run = service.create_run()
     for step in _IMPLEMENTED:
         service.enqueue_step(run.run_id, step)
@@ -272,6 +275,7 @@ def test_next_action_ml_locked_when_readiness_fails(service: ResearchWorkflowSer
 def test_dry_run_report_includes_complexity_and_categories(
     service: ResearchWorkflowService,
 ) -> None:
+    service.context.synthetic_bars = 7300
     run = service.create_run()
     run_acquisition_prereqs(service, run.run_id)
     for step in (W.data_validation, W.universe_selection, W.multi_timeframe_build):

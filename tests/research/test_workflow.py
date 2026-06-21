@@ -47,6 +47,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     ctx = StepContext(
         artifacts_dir=tmp_path / "runs", synthetic_bars=1500, synthetic_symbols=2,
         historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
+        allow_synthetic_download=True,
     )
     try:
         yield ResearchWorkflowService(db, artifacts_dir=tmp_path / "runs", context=ctx)
@@ -143,6 +144,7 @@ def test_data_validation_creates_quality_artifact(service: ResearchWorkflowServi
 
 
 def test_universe_and_candidate_and_readiness_artifacts(service: ResearchWorkflowService) -> None:
+    service.context.synthetic_bars = 7300  # enough 1m to warm 5m/15m/1h/4h for the full chain
     run = service.create_run()
     for step in _IMPLEMENTED_ORDER:
         run = service.run_step(run.run_id, step)
@@ -174,6 +176,7 @@ def test_running_a_step_never_auto_runs_the_next(service: ResearchWorkflowServic
 
 
 def test_ml_training_disabled_when_ml_ready_false(service: ResearchWorkflowService) -> None:
+    service.context.synthetic_bars = 7300
     run = service.create_run()
     for step in _IMPLEMENTED_ORDER:
         run = service.run_step(run.run_id, step)

@@ -81,6 +81,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     ctx = StepContext(
         artifacts_dir=tmp_path / "runs", synthetic_bars=1500, synthetic_symbols=2,
         historical_dir=hist, download_universe_size=3, min_download_days=1,
+        allow_synthetic_download=True,
     )
     try:
         yield ResearchWorkflowService(

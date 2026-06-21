@@ -35,7 +35,7 @@ from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research.gate_a import evaluate_gate_a, gate_a_report
-from crypto_trading_bot.research.workflow import WorkflowRun, WorkflowStep
+from crypto_trading_bot.research.workflow import StepStatus, WorkflowRun, WorkflowStep
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
 from crypto_trading_bot.scoring.diagnostics import (
@@ -77,6 +77,8 @@ class StepContext:
     download_universe_size: int = 50
     min_download_days: int = 30
     download_request_delay_seconds: float = 0.25
+    # Real dashboard runs require a public market client; only tests/dev may write synthetic CSVs.
+    allow_synthetic_download: bool = False
 
 
 class StepCancelledError(Exception):
@@ -117,27 +119,43 @@ class _AlwaysLong(Strategy):
 
 
 # --------------------------------------------------------------- data sources
-def _downloaded_symbols(data_dir: Path) -> list[str]:
-    """Symbols that have a downloaded ``<SYMBOL>_1m.csv`` file in ``data_dir``."""
-    if not data_dir.is_dir():
-        return []
-    return sorted(p.name[: -len("_1m.csv")] for p in data_dir.glob("*_1m.csv"))
+def effective_historical_data_path(run: WorkflowRun, ctx: StepContext) -> Path | None:
+    """The single canonical 1m-CSV source for all post-download steps (P2I).
+
+    A real run points at ``input_data_path``; otherwise, once DOWNLOAD_VALIDATION has passed, the
+    files HISTORICAL_DOWNLOAD wrote are canonical. There is **no** synthetic-universe fallback -
+    if neither is available the steps get ``None`` and fail rather than silently inventing data.
+    """
+    if run.input_data_path:
+        return Path(run.input_data_path)
+    if run.steps[WorkflowStep.download_validation].status == StepStatus.passed:
+        try:
+            out = _read_artifact(ctx, run, "historical_download_report.json").get("out_dir")
+        except (OSError, ValueError, KeyError):
+            out = None
+        if isinstance(out, str) and out:
+            return Path(out)
+        hd = _historical_dir(ctx)
+        if hd.exists():
+            return hd
+    return None
 
 
-def _data_symbols(run: WorkflowRun, ctx: StepContext) -> list[str]:
-    """The symbols downstream steps read - the selected universe, else whatever was downloaded."""
-    return run.selected_symbols or _downloaded_symbols(_historical_dir(ctx))
+def _required_symbols(run: WorkflowRun) -> list[str]:
+    """The selected universe every downstream step must fully account for (SYMBOL/UNIVERSE)."""
+    return list(run.selected_symbols)
 
 
 def _load_candles(run: WorkflowRun, ctx: StepContext) -> dict[str, list[Kline]]:
-    """Selected-universe 1m candles, read from the files HISTORICAL_DOWNLOAD wrote (P2H).
+    """Selected-universe 1m candles, read from the canonical downloaded files (P2I).
 
-    This is the same ``data/historical/<SYMBOL>_1m.csv`` set that DOWNLOAD_VALIDATION checked, so
-    every downstream step (data validation, universe, timeframes, candidates) sees one coherent
-    dataset - no separate synthetic universe.
+    Same ``<SYMBOL>_1m.csv`` set DOWNLOAD_VALIDATION checked - one coherent dataset for data
+    validation, universe, timeframes and candidates. Never a synthetic universe.
     """
-    data_dir = _historical_dir(ctx)
-    symbols = _data_symbols(run, ctx)[: run.universe_size]
+    data_dir = effective_historical_data_path(run, ctx)
+    if data_dir is None:
+        return {}
+    symbols = _required_symbols(run)[: run.universe_size]
     results = load_directory(data_dir, symbols)
     return {s: r.candles for s, r in results.items() if r.candles}
 
@@ -236,6 +254,12 @@ def step_historical_download(run: WorkflowRun, ctx: StepContext, prog: Progress)
     out_dir = _historical_dir(ctx)
     client = _market_client(ctx, run)
     if client is None:
+        if not ctx.allow_synthetic_download:
+            # Real dashboard runs must use public market data; never fabricate synthetic evidence.
+            return StepResult(
+                passed=False, error="public_market_client_unavailable",
+                summary={"reason": "no public market client and synthetic download disabled"},
+            )
         report = _synthetic_download(symbols, out_dir, ctx, prog)
     else:
         cfg = acq.DownloadConfig(
@@ -301,80 +325,112 @@ def step_download_validation(run: WorkflowRun, ctx: StepContext, prog: Progress)
 # ------------------------------------------------------------------- steps
 def step_data_validation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(10, "loading downloaded CSV files")
-    # Validate the very files HISTORICAL_DOWNLOAD wrote (P2H), so eligibility is coherent with the
-    # download/download-validation counts - no separate synthetic universe.
-    data_dir = _historical_dir(ctx)
-    symbols = _data_symbols(run, ctx)
+    # Validate exactly the selected universe, from the canonical downloaded files (P2I). Must NOT
+    # pass with fewer eligible symbols than were selected/downloaded.
+    data_dir = effective_historical_data_path(run, ctx)
+    symbols = _required_symbols(run)
+    required = len(symbols)
+    if data_dir is None or required == 0:
+        return StepResult(
+            passed=False, error="no_selected_universe_or_data_source",
+            summary={"eligible_symbols": 0, "required_symbols": required},
+        )
     results = load_directory(data_dir, symbols, start=None, end=None)
     prog(50, "validating symbols")
     report = aggregate_quality({s: r.quality for s, r in results.items()})
-    passed = bool(report["eligible_symbols"])
+    eligible = int(report["eligible_symbols"])  # type: ignore[call-overload]
+    quality_ok = not report.get("symbols_with_invalid_rows")
+    passed = eligible >= required and quality_ok
     prog(90, "writing historical_quality_report")
     name = _write_json(ctx, run, "historical_quality_report.json", report)
     prog(100, "done")
+    error = None
+    if not passed:
+        error = (
+            "eligible_symbols_below_50" if eligible < required
+            else "historical_data_quality_failed"
+        )
     return StepResult(
         passed=passed,
         summary={
-            "eligible_symbols": report["eligible_symbols"],
-            "historical_data_quality_passed": not report.get("symbols_with_invalid_rows"),
+            "eligible_symbols": eligible,
+            "required_symbols": required,
+            "historical_data_quality_passed": quality_ok,
         },
         artifacts={"historical_quality_report": name},
         gate_results={
-            "historical_data_quality_passed": not report.get("symbols_with_invalid_rows"),
-            "eligible_symbols": report["eligible_symbols"],
+            "historical_data_quality_passed": quality_ok,
+            "eligible_symbols": eligible,
         },
+        error=error,
     )
 
 
 def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(30, "loading quality report")
-    data_dir = _historical_dir(ctx)
-    symbols = _data_symbols(run, ctx)
-    results = load_directory(data_dir, symbols)
+    data_dir = effective_historical_data_path(run, ctx)
+    symbols = _required_symbols(run)
+    required = len(symbols)
+    results = load_directory(data_dir, symbols) if data_dir is not None else {}
     prog(70, "selecting 50 symbols")
     selection = build_universe(
-        {s: r.quality for s, r in results.items()}, size=run.universe_size
+        {s: r.quality for s, r in results.items()}, size=required or run.universe_size
     )
     selected = selection.selected
-    payload = {"selected": selected, "selected_universe_size": len(selected)}
+    # Must output exactly the selected universe; quality-filtering away any symbol is a failure.
+    passed = required > 0 and len(selected) == required
+    payload = {"selected": selected, "selected_universe_size": len(selected), "required": required}
     name = _write_json(ctx, run, "universe_50.json", payload)
     prog(100, "done")
     return StepResult(
-        passed=bool(selected),
-        summary={"selected_universe_size": len(selected)},
+        passed=passed,
+        summary={"selected_universe_size": len(selected), "required": required},
         artifacts={"universe_50": name},
         gate_results={"selected_universe_size": len(selected)},
-        selected_symbols=selected,
+        selected_symbols=selected if passed else [],
+        error=None if passed else "selected_universe_size_below_50",
     )
 
 
 def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(20, "loading candles")
     candles = _load_candles(run, ctx)
+    required = len(_required_symbols(run))
     prog(50, "resampling symbols")
     frames = build_timeframes(candles)
     prog(80, "computing timeframe quality")
     quality = timeframe_data_quality(frames)
     warmed = quality["symbols_with_sufficient_warmup"]
-    blocked = quality["symbols_blocked_by_insufficient_history"]
-    tf_passed = bool(warmed) and not blocked
+    built = len(frames)
+    n_warmed = len(warmed)  # type: ignore[arg-type]
+    # Every selected symbol must build and have sufficient warmup across 5m/15m/1h/4h.
+    tf_passed = required > 0 and built == required and n_warmed == required
     name = _write_json(ctx, run, "timeframe_quality_report.json", quality)
     prog(100, "done")
     return StepResult(
-        passed=bool(frames),
+        passed=tf_passed,
         summary={
-            "symbols_built": len(frames),
-            "warmed": len(warmed),  # type: ignore[arg-type]
+            "symbols_built": built,
+            "warmed": n_warmed,
+            "required": required,
             "timeframe_data_quality_passed": tf_passed,
         },
         artifacts={"timeframe_quality_report": name},
         gate_results={"timeframe_data_quality_passed": tf_passed},
+        error=None if tf_passed else "timeframe_warmup_below_50",
     )
 
 
 def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(10, "loading universe and candles")
     candles = _load_candles(run, ctx)
+    required = len(_required_symbols(run))
+    if required == 0 or len(candles) != required:
+        # Never generate a candidate dataset from an incomplete (non-50) universe.
+        return StepResult(
+            passed=False, error="candidate_generation_requires_50_symbols",
+            summary={"symbols_loaded": len(candles), "required": required},
+        )
     symbols = list(candles)
     sink = ListCandidateSink()
     runner = PortfolioPaperRunner(

@@ -15,6 +15,18 @@
       --tnum:"tnum" 1, "lnum" 1;
     }
     *{box-sizing:border-box}
+    /* P2I: workflow active-job status — flex blocks so Cancel never overlaps progress text. */
+    .wf-job-status{display:flex;gap:12px;align-items:center;justify-content:space-between;
+      padding:6px 10px;margin:4px 0;background:var(--panel2);border-radius:var(--radius-sm)}
+    .wf-job-main{min-width:0;flex:1 1 auto;display:flex;flex-direction:column;gap:4px}
+    .wf-job-actions{flex-shrink:0;display:flex;gap:8px;align-items:center}
+    .wf-progress-bar{height:8px;width:100%;background:var(--panel);border-radius:4px;overflow:hidden}
+    .wf-progress-bar>span{display:block;height:8px;background:var(--accent);border-radius:4px;width:0}
+    #wf-job-msg{overflow-wrap:anywhere}
+    #wf-steps{table-layout:fixed;width:100%}
+    #wf-steps td{overflow-wrap:anywhere;vertical-align:top}
+    #wf-steps td.wf-summary{max-width:280px;overflow-wrap:anywhere}
+    #wf-steps td.wf-action{min-width:130px;white-space:nowrap}
     body{margin:0;color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
       background:radial-gradient(1200px 600px at 80% -10%, #121a26 0%, var(--bg) 55%) fixed, var(--bg);
       -webkit-font-smoothing:antialiased;}
@@ -234,8 +246,8 @@
         <div class="controls">
           <span class="muted">Mode</span>
           <select id="wf-mode" onchange="wfModeChange()">
-            <option value="synthetic">synthetic</option>
-            <option value="historical_csv">historical_csv</option>
+            <option value="historical_csv" selected>historical_csv (public data)</option>
+            <option value="synthetic">synthetic (dev/test only)</option>
           </select>
           <span class="muted">Universe</span>
           <input id="wf-universe" type="number" value="50" min="1" max="200" size="3" style="width:4em"/>
@@ -248,7 +260,19 @@
           <button onclick="wfCoverage()">Coverage</button>
           <button onclick="wfPreflight()">Preflight</button>
           <button class="primary" id="wf-create-btn" onclick="wfCreate()">New workflow</button>
-          <span id="wf-status" class="muted"></span>
+        </div>
+        <div id="wf-status" class="muted" style="margin:4px 0;overflow-wrap:anywhere"></div>
+        <!-- P2I: active-job status is its own block so the Cancel button never overlaps text. -->
+        <div id="wf-job-status" class="wf-job-status" style="display:none">
+          <div class="wf-job-main">
+            <div class="wf-progress-bar"><span id="wf-job-bar"></span></div>
+            <div id="wf-job-msg" class="muted"></div>
+          </div>
+          <div class="wf-job-actions">
+            <span id="wf-job-pct"></span>
+            <span id="wf-job-hb" class="muted"></span>
+            <button id="wf-job-cancel" class="danger" style="display:none">Cancel</button>
+          </div>
         </div>
         <div class="controls">
           <span class="muted">Resume</span>
@@ -508,6 +532,7 @@ function wfStartPoll(){ if(WF_POLL) return; WF_POLL=setInterval(()=>{ if(CURRENT
 function wfStopPoll(){ if(WF_POLL){ clearInterval(WF_POLL); WF_POLL=null; } }
 async function loadWorkflow(){
   try{
+    wfModeChange();  // P2I: apply the default historical_csv mode (fixed path/universe)
     const j=await get('/api/research/workflows');
     wfRenderRuns(j.workflows||[]); wfRenderReaper(j.reaper||{}); wfWorker(); wfReadiness();
     if(!WF_RUN && j.workflows.length) WF_RUN=j.workflows[0].run_id;
@@ -643,15 +668,23 @@ async function wfCancel(jobId){
   await fetch('/api/research/workflows/'+WF_RUN+'/jobs/'+jobId+'/cancel',{method:'POST'});
   $('wf-status').textContent='cancel requested'; wfRefresh();
 }
+function wfRenderJob(active){
+  const box=$('wf-job-status');
+  if(!active){ box.style.display='none'; return; }
+  box.style.display='flex';
+  const pct=active.progress_percent||0;
+  $('wf-job-bar').style.width=pct+'%';
+  $('wf-job-msg').textContent=active.step_id+' '+active.status+' — '+(active.progress_message||'');
+  $('wf-job-pct').textContent=pct+'%';
+  $('wf-job-hb').textContent=active.heartbeat_at?('hb '+tstamp(active.heartbeat_at)):'';
+  const cancel=$('wf-job-cancel');
+  if(['QUEUED','RUNNING'].includes(active.status)){
+    cancel.style.display='inline-block';
+    cancel.onclick=()=>wfCancel(active.job_id);
+  } else { cancel.style.display='none'; }
+}
 function wfRender(run, active, gates){
-  if(active){
-    const pct=active.progress_percent||0;
-    $('wf-status').innerHTML='<b>'+active.step_id+'</b> '+active.status+' — '
-      +'<span style="display:inline-block;width:140px;height:8px;background:var(--panel2);border-radius:4px;vertical-align:middle"><span style="display:inline-block;width:'+pct+'%;height:8px;background:var(--accent);border-radius:4px"></span></span> '
-      +pct+'% '+(active.progress_message||'')
-      +(['QUEUED','RUNNING'].includes(active.status)?' <button class="danger" onclick="wfCancel(\''+active.job_id+'\')">Cancel</button>':'')
-      +(active.heartbeat_at?' <span class="muted">hb '+tstamp(active.heartbeat_at)+'</span>':'');
-  }
+  wfRenderJob(active);
   const g=run.gate_results||{};
   const ga=(gates&&gates.gate_a)||{};
   $('wf-gates').innerHTML='Gates: '+[
@@ -685,9 +718,9 @@ function wfRender(run, active, gates){
       +'<td class="'+stCls+'">'+s.status+'</td>'
       +'<td class="muted">'+(s.blocked_reason||'')+'</td>'
       +'<td class="muted">'+(s.last_run_at?tstamp(s.last_run_at):'—')+'</td>'
-      +'<td class="muted">'+(Object.keys(s.summary||{}).length?JSON.stringify(s.summary):'')+'</td>'
+      +'<td class="muted wf-summary">'+(Object.keys(s.summary||{}).length?JSON.stringify(s.summary):'')+'</td>'
       +'<td>'+artLinks+'</td>'
-      +'<td>'+btn+'</td>';
+      +'<td class="wf-action">'+btn+'</td>';
     tb.appendChild(tr);
   }
 }

@@ -33,6 +33,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     ctx = StepContext(
         artifacts_dir=tmp_path / "runs", synthetic_bars=1500, synthetic_symbols=2,
         historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
+        allow_synthetic_download=True,
     )
     try:
         yield ResearchWorkflowService(
@@ -218,6 +219,7 @@ def test_worker_status_warns_when_jobs_queued_but_no_worker(
 
 
 def _run_until_multi_timeframe(service: ResearchWorkflowService) -> str:
+    service.context.synthetic_bars = 7300  # warm 5m/15m/1h/4h for the multi-timeframe gate
     run = service.create_run()
     run_acquisition_prereqs(service, run.run_id)
     for step in (W.data_validation, W.universe_selection, W.multi_timeframe_build):

@@ -68,6 +68,7 @@ def ctx(tmp_path: Path) -> Iterator[Ctx]:
     sctx = StepContext(
         artifacts_dir=tmp_path / "runs", synthetic_bars=1500, synthetic_symbols=2,
         historical_dir=hist, download_universe_size=2, min_download_days=1,
+        allow_synthetic_download=True,
     )
     research = ResearchWorkflowService(
         db, bot_instance_id=settings.bot_instance_id, artifacts_dir=tmp_path / "runs",
@@ -163,6 +164,7 @@ def test_cancel_queued_job_marks_cancelled(ctx: Ctx) -> None:
 
 
 def test_ml_readiness_via_api_not_ready_keeps_ml_training_locked(ctx: Ctx) -> None:
+    ctx.research.context.synthetic_bars = 7300  # warm the full chain
     run_id = _create(ctx)
     for step in _IMPLEMENTED:
         ctx.run(run_id, step)
@@ -288,6 +290,7 @@ def test_dry_run_blocked_before_multi_timeframe(ctx: Ctx) -> None:
 
 
 def test_dry_run_after_multi_timeframe(ctx: Ctx) -> None:
+    ctx.research.context.synthetic_bars = 7300  # warm the multi-timeframe gate
     run_id = _create_ready(ctx)
     for step in ("DATA_VALIDATION", "UNIVERSE_SELECTION", "MULTI_TIMEFRAME_BUILD"):
         ctx.run(run_id, step)
@@ -335,6 +338,7 @@ def test_next_action_endpoint_after_create(ctx: Ctx) -> None:
 
 
 def test_gate_a_report_artifact_listed(ctx: Ctx) -> None:
+    ctx.research.context.synthetic_bars = 7300
     run_id = _create(ctx)
     for step in _IMPLEMENTED:
         ctx.run(run_id, step)
