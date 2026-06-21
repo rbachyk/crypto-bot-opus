@@ -146,3 +146,24 @@ def session(migrated_database: Database) -> Iterator[Session]:
         if transaction.is_active:
             transaction.rollback()
         connection.close()
+
+
+# --- P2H: research acquisition prerequisites (offline) -----------------------
+
+#: The four acquisition steps that now precede DATA_VALIDATION (P2H).
+ACQUISITION_PREREQS = (
+    "SYMBOL_DISCOVERY", "SYMBOL_SELECTION", "HISTORICAL_DOWNLOAD", "DOWNLOAD_VALIDATION",
+)
+
+
+def run_acquisition_prereqs(service: object, run_id: str) -> None:
+    """Enqueue+drain the four offline acquisition steps so DATA_VALIDATION becomes enabled.
+
+    Synthetic (no input_data_path) runs use the offline download path - no network, no client.
+    Use a small ``download_universe_size`` on the service's StepContext to keep this fast.
+    """
+    from crypto_trading_bot.research.workflow import WorkflowStep
+
+    for step in ACQUISITION_PREREQS:
+        service.enqueue_step(run_id, WorkflowStep(step))  # type: ignore[attr-defined]
+        service.executor.drain()  # type: ignore[attr-defined]

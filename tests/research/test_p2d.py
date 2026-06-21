@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 from alembic import command
-from tests.conftest import alembic_config
+from tests.conftest import alembic_config, run_acquisition_prereqs
 
 import crypto_trading_bot.research.executor as ex_mod
 from crypto_trading_bot.db.base import new_id, utcnow
@@ -35,7 +35,10 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     db = Database(url)
     hist = tmp_path / "historical"
     hist.mkdir()
-    ctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
+    ctx = StepContext(
+        artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2,
+        historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
+    )
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True,
@@ -171,6 +174,7 @@ def test_preview_rejects_absolute_path(service: ResearchWorkflowService) -> None
 
 def test_json_artifact_preview_returns_parsed_content(service: ResearchWorkflowService) -> None:
     run = service.create_run()
+    run_acquisition_prereqs(service, run.run_id)
     service.enqueue_step(run.run_id, W.data_validation)
     service.executor.drain()
     preview = service.artifact_preview(run.run_id, "historical_quality_report.json")
@@ -208,7 +212,7 @@ def test_preview_enforces_max_bytes_on_large_json(service: ResearchWorkflowServi
 
 def test_workflow_list_includes_active_job_status(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)  # queued, active (not drained)
+    service.enqueue_step(run.run_id, W.symbol_discovery)  # queued, active (not drained)
     summary = next(r for r in service.list_run_summaries() if r["run_id"] == run.run_id)
     assert summary["active_job"] is not None
     assert summary["active_job"]["status"] == "QUEUED"  # type: ignore[index]
@@ -216,13 +220,13 @@ def test_workflow_list_includes_active_job_status(service: ResearchWorkflowServi
 
 def test_opening_existing_run_restores_step_lock_state(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     service.executor.drain()
     reopened = service.get(run.run_id)  # fresh load from DB -> recompute()
     assert reopened is not None
-    assert reopened.steps[W.universe_selection].enabled is True
-    assert reopened.steps[W.multi_timeframe_build].enabled is False
-    assert reopened.steps[W.multi_timeframe_build].blocked_reason is not None
+    assert reopened.steps[W.symbol_selection].enabled is True
+    assert reopened.steps[W.historical_download].enabled is False
+    assert reopened.steps[W.historical_download].blocked_reason is not None
 
 
 # --- rerun safety + artifact supersession ------------------------------------
@@ -237,51 +241,51 @@ def test_rerun_failed_step_creates_a_new_job(
         raise ValueError("intentional failure")
 
     monkeypatch.setattr(ex_mod, "execute", boom)
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     service.executor.drain()
-    assert (service.get(run.run_id) or run).steps[W.data_validation].status == StepStatus.failed
+    assert (service.get(run.run_id) or run).steps[W.symbol_discovery].status == StepStatus.failed
     monkeypatch.undo()
-    service.enqueue_step(run.run_id, W.data_validation)  # rerun the failed step
+    service.enqueue_step(run.run_id, W.symbol_discovery)  # rerun the failed step
     service.executor.drain()
-    dv_jobs = [j for j in service.list_jobs(run.run_id) if j.step_id == "DATA_VALIDATION"]
+    dv_jobs = [j for j in service.list_jobs(run.run_id) if j.step_id == "SYMBOL_DISCOVERY"]
     assert len(dv_jobs) == 2
-    assert (service.get(run.run_id) or run).steps[W.data_validation].status == StepStatus.passed
+    assert (service.get(run.run_id) or run).steps[W.symbol_discovery].status == StepStatus.passed
 
 
 def test_failed_rerun_does_not_mark_downstream_stale(
     service: ResearchWorkflowService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     service.executor.drain()
-    service.enqueue_step(run.run_id, W.universe_selection)
+    service.enqueue_step(run.run_id, W.symbol_selection)
     service.executor.drain()
-    assert (service.get(run.run_id) or run).steps[W.universe_selection].status == StepStatus.passed
+    assert (service.get(run.run_id) or run).steps[W.symbol_selection].status == StepStatus.passed
 
     def boom(step: object, r: object, ctx: object, prog: object) -> StepResult:
         raise ValueError("rerun failed")
 
     monkeypatch.setattr(ex_mod, "execute", boom)
-    service.enqueue_step(run.run_id, W.data_validation)  # rerun, fails
+    service.enqueue_step(run.run_id, W.symbol_discovery)  # rerun, fails
     service.executor.drain()
     after = service.get(run.run_id)
     assert after is not None
-    assert after.steps[W.data_validation].status == StepStatus.failed
+    assert after.steps[W.symbol_discovery].status == StepStatus.failed
     # The previously-passed downstream step is untouched (still PASSED, not STALE).
-    assert after.steps[W.universe_selection].status == StepStatus.passed
+    assert after.steps[W.symbol_selection].status == StepStatus.passed
 
 
 def test_successful_rerun_marks_previous_artifact_superseded(
     service: ResearchWorkflowService,
 ) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     service.executor.drain()
-    service.enqueue_step(run.run_id, W.data_validation)  # rerun, succeeds
+    service.enqueue_step(run.run_id, W.symbol_discovery)  # rerun, succeeds
     service.executor.drain()
     recs = [
         r for r in service.artifact_records(run.run_id)
-        if r["name"] == "historical_quality_report.json"
+        if r["name"] == "symbol_discovery.json"
     ]
     assert len(recs) == 2
     assert sum(1 for r in recs if r["current"]) == 1
@@ -292,10 +296,10 @@ def test_artifact_metadata_exposes_current_and_created_by_job(
     service: ResearchWorkflowService,
 ) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     service.executor.drain()
-    meta = service.artifact_metadata(run.run_id, "historical_quality_report.json")
-    assert meta["step_id"] == "DATA_VALIDATION"
+    meta = service.artifact_metadata(run.run_id, "symbol_discovery.json")
+    assert meta["step_id"] == "SYMBOL_DISCOVERY"
     assert meta["created_by_job_id"] and meta["current"] is True
 
 

@@ -26,6 +26,10 @@ from typing import Any
 class WorkflowStep(StrEnum):
     """The ordered research/promotion steps (CLAUDE.md gates A-E mapped onto a workflow)."""
 
+    symbol_discovery = "SYMBOL_DISCOVERY"
+    symbol_selection = "SYMBOL_SELECTION"
+    historical_download = "HISTORICAL_DOWNLOAD"
+    download_validation = "DOWNLOAD_VALIDATION"
     data_validation = "DATA_VALIDATION"
     universe_selection = "UNIVERSE_SELECTION"
     multi_timeframe_build = "MULTI_TIMEFRAME_BUILD"
@@ -50,9 +54,13 @@ class StepStatus(StrEnum):
     cancelled = "CANCELLED"
 
 
-# Exact dependency graph (each step -> its single required predecessor; DATA_VALIDATION has none).
+# Exact dependency graph (each step -> its single required predecessor; SYMBOL_DISCOVERY has none).
 DEPENDENCIES: dict[WorkflowStep, WorkflowStep | None] = {
-    WorkflowStep.data_validation: None,
+    WorkflowStep.symbol_discovery: None,
+    WorkflowStep.symbol_selection: WorkflowStep.symbol_discovery,
+    WorkflowStep.historical_download: WorkflowStep.symbol_selection,
+    WorkflowStep.download_validation: WorkflowStep.historical_download,
+    WorkflowStep.data_validation: WorkflowStep.download_validation,
     WorkflowStep.universe_selection: WorkflowStep.data_validation,
     WorkflowStep.multi_timeframe_build: WorkflowStep.universe_selection,
     WorkflowStep.candidate_generation: WorkflowStep.multi_timeframe_build,
@@ -66,9 +74,13 @@ DEPENDENCIES: dict[WorkflowStep, WorkflowStep | None] = {
     WorkflowStep.mainnet_gate: WorkflowStep.demo_gate,
 }
 
-# The steps P2B actually executes; the rest are visible-but-disabled (ML/trading - later phases).
+# The steps the workflow actually executes; the rest are visible-but-disabled (ML/trading - later).
 IMPLEMENTED_STEPS: frozenset[WorkflowStep] = frozenset(
     {
+        WorkflowStep.symbol_discovery,
+        WorkflowStep.symbol_selection,
+        WorkflowStep.historical_download,
+        WorkflowStep.download_validation,
         WorkflowStep.data_validation,
         WorkflowStep.universe_selection,
         WorkflowStep.multi_timeframe_build,
@@ -83,10 +95,30 @@ ORDER: tuple[WorkflowStep, ...] = tuple(WorkflowStep)
 
 # Plain-language "what to do next" guidance shown per step in the dashboard (P2E).
 STEP_GUIDANCE: dict[WorkflowStep, dict[str, str]] = {
+    WorkflowStep.symbol_discovery: {
+        "purpose": "List Bybit USDT linear perpetuals from public market metadata (no API key).",
+        "next_if_passed": "Run Symbol Selection.",
+        "blocked_if": "Always available first; uses a static fallback if the public API is down.",
+    },
+    WorkflowStep.symbol_selection: {
+        "purpose": "Deterministically select exactly 50 eligible symbols (BTC/ETH included).",
+        "next_if_passed": "Run Historical Download.",
+        "blocked_if": "Symbol discovery has not passed, or fewer than 50 eligible symbols.",
+    },
+    WorkflowStep.historical_download: {
+        "purpose": "Download 1m public klines for the 50 symbols into data/historical/.",
+        "next_if_passed": "Run Download Validation. This can take long; a worker must be active.",
+        "blocked_if": "Symbol selection has not passed, or the date range is < 30 days.",
+    },
+    WorkflowStep.download_validation: {
+        "purpose": "Verify all 50 files exist, cover the range, and pass integrity checks.",
+        "next_if_passed": "Run Data Validation.",
+        "blocked_if": "Historical download has not passed, or a symbol failed validation.",
+    },
     WorkflowStep.data_validation: {
         "purpose": "Verify historical CSV files and date coverage.",
         "next_if_passed": "Run Universe Selection.",
-        "blocked_if": "No valid CSV files or an invalid date range.",
+        "blocked_if": "Download validation has not passed.",
     },
     WorkflowStep.universe_selection: {
         "purpose": "Select exactly 50 eligible symbols by liquidity and continuity.",
@@ -145,6 +177,10 @@ STEP_GUIDANCE: dict[WorkflowStep, dict[str, str]] = {
     },
 }
 _ACTION_LABELS: dict[WorkflowStep, str] = {
+    WorkflowStep.symbol_discovery: "Discover Bybit USDT perpetuals",
+    WorkflowStep.symbol_selection: "Select 50 symbols",
+    WorkflowStep.historical_download: "Download 1m history",
+    WorkflowStep.download_validation: "Validate downloaded data",
     WorkflowStep.data_validation: "Validate historical data",
     WorkflowStep.universe_selection: "Select 50-symbol universe",
     WorkflowStep.multi_timeframe_build: "Build 5m/15m/1h/4h",
@@ -392,6 +428,8 @@ def blocked_reason(
     dep = DEPENDENCIES[step]
     if dep is not None and run.steps[dep].status != StepStatus.passed:
         return f"requires_{dep.value}_passed"
+    if step == WorkflowStep.ml_training and not run.gate_results.get("gate_a_passed", False):
+        return "requires_gate_a_passed"
     if step == WorkflowStep.ml_training and not run.gate_results.get("ml_ready", False):
         return "requires_ml_ready_true"
     if step == WorkflowStep.mainnet_gate and not manual_approval:

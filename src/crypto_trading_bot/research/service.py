@@ -14,6 +14,7 @@ from pathlib import Path
 from crypto_trading_bot.db.base import new_id, utcnow
 from crypto_trading_bot.db.repositories import ResearchWorkflowRunRepository
 from crypto_trading_bot.db.session import Database
+from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research import historical as hist
 from crypto_trading_bot.research import ops
 from crypto_trading_bot.research import workflow as wf
@@ -89,6 +90,11 @@ class ResearchWorkflowService:
         self.artifacts_dir = artifacts_dir
         self.historical_root = historical_root
         self.context = context or StepContext(artifacts_dir=artifacts_dir)
+        # P2H: downloads land in the historical root; the public client is created lazily on demand.
+        if self.context.historical_dir is None:
+            self.context.historical_dir = historical_root
+        if self.context.market_client_factory is None:
+            self.context.market_client_factory = acq.default_market_client
         self.executor = ResearchJobExecutor(
             database, self, context=self.context, bot_instance_id=bot_instance_id,
             inline=inline_jobs,
@@ -315,9 +321,30 @@ class ResearchWorkflowService:
 
         root = self.historical_root
         folder_ok = root.is_dir()
+        # P2H: acquisition steps download the data, so a missing folder is a WARN with a path
+        # forward, never a dead-end FAIL.
+        add("symbol_discovery_available", "PASS", "public symbol discovery available (fallback ok)")
         add(
-            "historical_data_folder_exists", "PASS" if folder_ok else "FAIL",
-            f"{root} exists" if folder_ok else f"{root} is missing - create it and add CSVs",
+            "historical_download_available", "PASS",
+            "dashboard downloader available (public market data only)",
+        )
+        latest = self.list_runs(limit=1)
+        run0 = latest[0] if latest else None
+        sel_ok = run0 is not None and "selected_symbols_50" in run0.artifacts
+        add(
+            "selected_symbols_50_exists", "PASS" if sel_ok else "WARN",
+            "50 symbols selected" if sel_ok else "run Symbol Discovery -> Symbol Selection",
+        )
+        dlv_ok = bool(run0 and run0.gate_results.get("download_validation_passed"))
+        add(
+            "download_validation_passed", "PASS" if dlv_ok else "WARN",
+            "download validated" if dlv_ok else "run Historical Download -> Download Validation",
+        )
+        add(
+            "historical_data_folder_exists", "PASS" if folder_ok else "WARN",
+            f"{root} exists" if folder_ok
+            else "Historical data not downloaded yet. Run Symbol Discovery -> Symbol Selection -> "
+            "Historical Download.",
         )
         disc = hist.discover(root)
         csv_count = _coerce_int(disc["files_found"])

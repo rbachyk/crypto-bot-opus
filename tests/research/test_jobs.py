@@ -36,7 +36,10 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     url = f"sqlite:///{tmp_path / 'jobs.db'}"
     command.upgrade(alembic_config(url), "head")
     db = Database(url)
-    ctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
+    ctx = StepContext(
+        artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2,
+        historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
+    )
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True
@@ -79,7 +82,7 @@ def test_enqueue_returns_queued_then_worker_runs_to_passed(
     service: ResearchWorkflowService,
 ) -> None:
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
     assert job.status == JobStatus.queued and job.progress_percent == 0
     _drain(service)
     done = service.get_job(job.job_id)
@@ -92,19 +95,19 @@ def test_enqueue_returns_queued_then_worker_runs_to_passed(
 
 def test_workflow_state_updates_after_job_success(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
     fresh = service.get(run.run_id)
     assert fresh is not None
-    assert fresh.steps[W.data_validation].status == StepStatus.passed
-    assert "historical_quality_report" in fresh.artifacts
+    assert fresh.steps[W.symbol_discovery].status == StepStatus.passed
+    assert "symbol_discovery" in fresh.artifacts
 
 
 def test_only_one_active_job_per_run(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)  # queued, not drained -> active
+    service.enqueue_step(run.run_id, W.symbol_discovery)  # queued, not drained -> active
     with pytest.raises(JobActiveError):
-        service.enqueue_step(run.run_id, W.data_validation)
+        service.enqueue_step(run.run_id, W.symbol_discovery)
 
 
 def test_blocked_step_raises_and_creates_no_job(service: ResearchWorkflowService) -> None:
@@ -116,12 +119,12 @@ def test_blocked_step_raises_and_creates_no_job(service: ResearchWorkflowService
 
 def test_running_a_job_does_not_auto_run_the_next(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
     fresh = service.get(run.run_id)
     assert fresh is not None
-    assert fresh.steps[W.universe_selection].enabled is True
-    assert fresh.steps[W.universe_selection].status == StepStatus.not_started
+    assert fresh.steps[W.symbol_selection].enabled is True
+    assert fresh.steps[W.symbol_selection].status == StepStatus.not_started
 
 
 # --- executor: failure handling ----------------------------------------------
@@ -135,13 +138,13 @@ def test_step_returning_error_marks_job_and_step_failed_with_sanitized_error(
 
     monkeypatch.setattr(ex_mod, "execute", fake_execute)
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
     done = service.get_job(job.job_id)
     assert done is not None and done.status == JobStatus.failed
     assert "topsecret" not in (done.error_message or "")
     fresh = service.get(run.run_id)
-    assert fresh is not None and fresh.steps[W.data_validation].status == StepStatus.failed
+    assert fresh is not None and fresh.steps[W.symbol_discovery].status == StepStatus.failed
 
 
 def test_step_that_does_not_pass_is_marked_failed_not_passed(
@@ -153,11 +156,11 @@ def test_step_that_does_not_pass_is_marked_failed_not_passed(
 
     monkeypatch.setattr(ex_mod, "execute", fake_execute)
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
     assert (service.get_job(job.job_id) or job).status == JobStatus.failed
     fresh = service.get(run.run_id)
-    assert fresh is not None and fresh.steps[W.data_validation].status == StepStatus.failed
+    assert fresh is not None and fresh.steps[W.symbol_discovery].status == StepStatus.failed
 
 
 def test_raised_exception_is_caught_sanitized_and_marks_failed(
@@ -168,7 +171,7 @@ def test_raised_exception_is_caught_sanitized_and_marks_failed(
 
     monkeypatch.setattr(ex_mod, "execute", fake_execute)
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
     done = service.get_job(job.job_id)
     assert done is not None and done.status == JobStatus.failed
@@ -180,19 +183,19 @@ def test_raised_exception_is_caught_sanitized_and_marks_failed(
 
 def test_cancel_queued_job_marks_step_cancelled(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)  # queued, not drained
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)  # queued, not drained
     cancelled = service.cancel_job(run.run_id, job.job_id)
     assert cancelled.status == JobStatus.cancelled
     fresh = service.get(run.run_id)
     assert fresh is not None
-    assert fresh.steps[W.data_validation].status == StepStatus.cancelled
+    assert fresh.steps[W.symbol_discovery].status == StepStatus.cancelled
 
 
 def test_cancel_requested_mid_run_cancels_at_checkpoint(
     service: ResearchWorkflowService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
 
     def fake_execute(step: object, run: object, ctx: object, prog: Progress) -> StepResult:
         prog(10, "first checkpoint")  # cancel flag still clear here
@@ -207,7 +210,7 @@ def test_cancel_requested_mid_run_cancels_at_checkpoint(
     fresh = service.get(run.run_id)
     assert fresh is not None
     # A cancelled step is never PASSED.
-    assert fresh.steps[W.data_validation].status == StepStatus.cancelled
+    assert fresh.steps[W.symbol_discovery].status == StepStatus.cancelled
 
 
 def test_progress_checkpoint_raises_when_cancel_requested() -> None:
@@ -232,7 +235,7 @@ def test_progress_is_monotonic_and_reaches_100(service: ResearchWorkflowService)
     prog = Progress(on_update=lambda pct, msg: seen.append(pct))
     from crypto_trading_bot.research.steps import execute
 
-    result = execute(W.data_validation, run, service.context, prog)
+    result = execute(W.symbol_discovery, run, service.context, prog)
     assert result.passed
     assert seen == sorted(seen)  # monotonic non-decreasing
     assert len(seen) >= 2  # multiple checkpoints -> heartbeat fires repeatedly
@@ -241,7 +244,7 @@ def test_progress_is_monotonic_and_reaches_100(service: ResearchWorkflowService)
 
 def test_heartbeat_is_set_while_and_after_running(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
     done = service.get_job(job.job_id)
     assert done is not None
@@ -257,7 +260,7 @@ def test_completed_job_writes_job_result_artifact(
     service: ResearchWorkflowService, tmp_path: Path
 ) -> None:
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
     result_file = tmp_path / "runs" / run.run_id / "jobs" / job.job_id / "job_result.json"
     assert result_file.is_file()
@@ -267,10 +270,10 @@ def test_artifacts_stay_under_research_runs_run_dir(
     service: ResearchWorkflowService, tmp_path: Path
 ) -> None:
     run = service.create_run()
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
     run_dir = (tmp_path / "runs" / run.run_id).resolve()
-    assert (run_dir / "historical_quality_report.json").is_file()
+    assert (run_dir / "symbol_discovery.json").is_file()
     done = service.get_job(job.job_id)
     assert done is not None
     for rel in done.artifact_paths:
@@ -282,17 +285,17 @@ def test_artifacts_stay_under_research_runs_run_dir(
 
 def test_param_change_marks_completed_step_stale(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)  # DATA_VALIDATION now PASSED, no active job
     service.set_params(run.run_id, universe_size=25)
     fresh = service.get(run.run_id)
     assert fresh is not None
-    assert fresh.steps[W.data_validation].status == StepStatus.stale
+    assert fresh.steps[W.symbol_discovery].status == StepStatus.stale
 
 
 def test_param_change_cancels_active_job(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)  # queued, still active
+    service.enqueue_step(run.run_id, W.symbol_discovery)  # queued, still active
     assert service.active_job(run.run_id) is not None
     service.set_params(run.run_id, universe_size=25)
     assert service.active_job(run.run_id) is None  # the in-flight job was cancelled
@@ -302,20 +305,20 @@ def test_rerun_passed_step_creates_new_job_and_marks_downstream_stale(
     service: ResearchWorkflowService,
 ) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
-    service.enqueue_step(run.run_id, W.universe_selection)
+    service.enqueue_step(run.run_id, W.symbol_selection)
     _drain(service)
     fresh = service.get(run.run_id)
-    assert fresh is not None and fresh.steps[W.universe_selection].status == StepStatus.passed
+    assert fresh is not None and fresh.steps[W.symbol_selection].status == StepStatus.passed
     # Rerun the first step -> a new job, and the downstream passed step goes STALE.
-    job = service.enqueue_step(run.run_id, W.data_validation)
+    job = service.enqueue_step(run.run_id, W.symbol_discovery)
     _drain(service)
-    assert len([j for j in service.list_jobs(run.run_id) if j.step_id == "DATA_VALIDATION"]) == 2
+    assert len([j for j in service.list_jobs(run.run_id) if j.step_id == "SYMBOL_DISCOVERY"]) == 2
     assert service.get_job(job.job_id) is not None
     after = service.get(run.run_id)
     assert after is not None
-    assert after.steps[W.universe_selection].status == StepStatus.stale
+    assert after.steps[W.symbol_selection].status == StepStatus.stale
 
 
 # --- safety -------------------------------------------------------------------

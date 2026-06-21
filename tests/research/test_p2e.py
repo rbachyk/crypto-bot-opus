@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from alembic import command
-from tests.conftest import alembic_config
+from tests.conftest import alembic_config, run_acquisition_prereqs
 
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
@@ -30,7 +30,10 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     db = Database(url)
     hist = tmp_path / "historical"
     hist.mkdir()
-    ctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
+    ctx = StepContext(
+        artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2,
+        historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
+    )
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True,
@@ -173,6 +176,7 @@ def test_ml_training_stays_locked_without_ml_ready_even_if_gate_a_evidence_prese
         run.steps[step].status = StepStatus.passed
         run.steps[step].params_hash = run.params_hash()
     run.gate_results.update(_GATE_A_PASSING)  # Gate A evidence present...
+    run.gate_results["gate_a_passed"] = True  # ...Gate A passes...
     run.gate_results["ml_ready"] = False      # ...but readiness says not ready
     from crypto_trading_bot.research.workflow import recompute
 
@@ -204,7 +208,7 @@ def test_worker_status_warns_when_jobs_queued_but_no_worker(
     service: ResearchWorkflowService,
 ) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)  # QUEUED, inline -> no worker thread
+    service.enqueue_step(run.run_id, W.symbol_discovery)  # QUEUED, inline -> no worker thread
     status = service.worker_status()
     assert status["active_worker_detected"] is False
     assert status["warning"] is not None and "worker" in status["warning"].lower()
@@ -215,6 +219,7 @@ def test_worker_status_warns_when_jobs_queued_but_no_worker(
 
 def _run_until_multi_timeframe(service: ResearchWorkflowService) -> str:
     run = service.create_run()
+    run_acquisition_prereqs(service, run.run_id)
     for step in (W.data_validation, W.universe_selection, W.multi_timeframe_build):
         service.enqueue_step(run.run_id, step)
         service.executor.drain()
@@ -243,6 +248,7 @@ def test_dry_run_blocked_before_multi_timeframe_passed(service: ResearchWorkflow
 
 def test_evidence_preview_returns_key_summary_fields(service: ResearchWorkflowService) -> None:
     run = service.create_run()
+    run_acquisition_prereqs(service, run.run_id)
     service.enqueue_step(run.run_id, W.data_validation)
     service.executor.drain()
     preview = service.artifact_preview(run.run_id, "historical_quality_report.json")

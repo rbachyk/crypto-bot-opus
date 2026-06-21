@@ -22,7 +22,11 @@ with warnings.catch_warnings():
 
 AUTH = ("admin", "secret")
 pytestmark = pytest.mark.unit
+_ACQUISITION = [
+    "SYMBOL_DISCOVERY", "SYMBOL_SELECTION", "HISTORICAL_DOWNLOAD", "DOWNLOAD_VALIDATION",
+]
 _IMPLEMENTED = [
+    *_ACQUISITION,
     "DATA_VALIDATION", "UNIVERSE_SELECTION", "MULTI_TIMEFRAME_BUILD", "CANDIDATE_GENERATION",
     "DATASET_EVIDENCE_GATE", "THRESHOLD_DIAGNOSTICS", "ML_READINESS_GATE",
 ]
@@ -43,6 +47,12 @@ class Ctx:
         self.research.executor.drain()
         return out
 
+    def prereqs(self, run_id: str) -> None:
+        """Run the four offline acquisition steps so DATA_VALIDATION becomes enabled (P2H)."""
+        for step in ("SYMBOL_DISCOVERY", "SYMBOL_SELECTION", "HISTORICAL_DOWNLOAD",
+                     "DOWNLOAD_VALIDATION"):
+            self.run(run_id, step)
+
     def get(self, path: str) -> dict:
         return self.client.get(path, auth=AUTH).json()
 
@@ -53,9 +63,12 @@ def ctx(tmp_path: Path) -> Iterator[Ctx]:
     command.upgrade(alembic_config(url), "head")
     db = Database(url)
     settings = make_settings(dashboard_auth_password="secret")
-    sctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
     hist = tmp_path / "historical"
     hist.mkdir()
+    sctx = StepContext(
+        artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2,
+        historical_dir=hist, download_universe_size=2, min_download_days=1,
+    )
     research = ResearchWorkflowService(
         db, bot_instance_id=settings.bot_instance_id, artifacts_dir=tmp_path / "runs",
         context=sctx, inline_jobs=True, historical_root=hist,
@@ -71,22 +84,30 @@ def _create(ctx: Ctx) -> str:
     return ctx.client.post("/api/research/workflows", auth=AUTH).json()["run_id"]
 
 
+def _create_ready(ctx: Ctx) -> str:
+    """Create a run and run the acquisition prereqs so DATA_VALIDATION is enabled."""
+    run_id = _create(ctx)
+    ctx.prereqs(run_id)
+    return run_id
+
+
 def test_research_api_requires_auth(ctx: Ctx) -> None:
     assert ctx.client.get("/api/research/workflows").status_code == 401
     assert ctx.client.post("/api/research/workflows").status_code == 401
 
 
-def test_create_workflow_starts_with_only_data_validation_enabled(ctx: Ctx) -> None:
+def test_create_workflow_starts_with_only_symbol_discovery_enabled(ctx: Ctx) -> None:
     run = ctx.client.post("/api/research/workflows?universe_size=50", auth=AUTH).json()
     by_id = {s["step"]: s for s in run["steps"]}
-    assert by_id["DATA_VALIDATION"]["enabled"] is True
-    assert by_id["UNIVERSE_SELECTION"]["enabled"] is False
+    assert by_id["SYMBOL_DISCOVERY"]["enabled"] is True
+    assert by_id["DATA_VALIDATION"]["enabled"] is False  # gated behind acquisition (P2H)
+    assert by_id["DATA_VALIDATION"]["blocked_reason"] == "requires_DOWNLOAD_VALIDATION_passed"
     assert by_id["MAINNET_GATE"]["enabled"] is False and by_id["MAINNET_GATE"]["blocked_reason"]
 
 
 def test_run_step_returns_202_with_job_id(ctx: Ctx) -> None:
     run_id = _create(ctx)
-    out = ctx.enqueue(run_id, "DATA_VALIDATION")
+    out = ctx.enqueue(run_id, "SYMBOL_DISCOVERY")
     assert out["status_code"] == 202
     assert out["body"]["job_id"] and out["body"]["status"] == "QUEUED"
 
@@ -101,23 +122,23 @@ def test_blocked_step_returns_409_and_creates_no_job(ctx: Ctx) -> None:
 
 def test_cannot_start_second_job_while_one_active(ctx: Ctx) -> None:
     run_id = _create(ctx)
-    ctx.enqueue(run_id, "DATA_VALIDATION")  # queued, not drained -> still active
-    out = ctx.enqueue(run_id, "DATA_VALIDATION")
+    ctx.enqueue(run_id, "SYMBOL_DISCOVERY")  # queued, not drained -> still active
+    out = ctx.enqueue(run_id, "SYMBOL_DISCOVERY")
     assert out["status_code"] == 409 and "active" in out["body"]["detail"]
 
 
 def test_run_step_does_not_auto_run_the_next(ctx: Ctx) -> None:
     run_id = _create(ctx)
-    ctx.run(run_id, "DATA_VALIDATION")
+    ctx.run(run_id, "SYMBOL_DISCOVERY")
     run = ctx.get(f"/api/research/workflows/{run_id}")
     by_id = {s["step"]: s for s in run["steps"]}
-    assert by_id["DATA_VALIDATION"]["status"] == "PASSED"
-    assert by_id["UNIVERSE_SELECTION"]["enabled"] is True
-    assert by_id["UNIVERSE_SELECTION"]["status"] == "NOT_STARTED"  # not auto-run
+    assert by_id["SYMBOL_DISCOVERY"]["status"] == "PASSED"
+    assert by_id["SYMBOL_SELECTION"]["enabled"] is True
+    assert by_id["SYMBOL_SELECTION"]["status"] == "NOT_STARTED"  # not auto-run
 
 
 def test_jobs_and_artifacts_and_gates_endpoints(ctx: Ctx) -> None:
-    run_id = _create(ctx)
+    run_id = _create_ready(ctx)
     ctx.run(run_id, "DATA_VALIDATION")
     jobs = ctx.get(f"/api/research/workflows/{run_id}/jobs")["jobs"]
     assert jobs and jobs[0]["status"] == "PASSED" and jobs[0]["progress_percent"] == 100
@@ -132,13 +153,13 @@ def test_jobs_and_artifacts_and_gates_endpoints(ctx: Ctx) -> None:
 
 def test_cancel_queued_job_marks_cancelled(ctx: Ctx) -> None:
     run_id = _create(ctx)
-    job_id = ctx.enqueue(run_id, "DATA_VALIDATION")["body"]["job_id"]  # queued, not drained
+    job_id = ctx.enqueue(run_id, "SYMBOL_DISCOVERY")["body"]["job_id"]  # queued, not drained
     out = ctx.client.post(
         f"/api/research/workflows/{run_id}/jobs/{job_id}/cancel", auth=AUTH
     ).json()
     assert out["status"] == "CANCELLED"
     run = ctx.get(f"/api/research/workflows/{run_id}")
-    assert {s["step"]: s for s in run["steps"]}["DATA_VALIDATION"]["status"] == "CANCELLED"
+    assert {s["step"]: s for s in run["steps"]}["SYMBOL_DISCOVERY"]["status"] == "CANCELLED"
 
 
 def test_ml_readiness_via_api_not_ready_keeps_ml_training_locked(ctx: Ctx) -> None:
@@ -149,7 +170,8 @@ def test_ml_readiness_via_api_not_ready_keeps_ml_training_locked(ctx: Ctx) -> No
     assert gates["ml_ready"] is False
     run = ctx.get(f"/api/research/workflows/{run_id}")
     ml = {s["step"]: s for s in run["steps"]}["ML_TRAINING"]
-    assert ml["enabled"] is False and ml["blocked_reason"] == "requires_ml_ready_true"
+    # On the tiny synthetic fixture Gate A also fails, so that is the first reported blocker.
+    assert ml["enabled"] is False and ml["blocked_reason"] == "requires_gate_a_passed"
 
 
 # --- P2D: preflight, validation, reaper, preview, resume ---------------------
@@ -191,7 +213,7 @@ def test_reap_stale_endpoint_returns_count(ctx: Ctx) -> None:
 
 def test_workflow_list_summary_exposes_active_job(ctx: Ctx) -> None:
     run_id = _create(ctx)
-    ctx.enqueue(run_id, "DATA_VALIDATION")  # queued, active
+    ctx.enqueue(run_id, "SYMBOL_DISCOVERY")  # queued, active
     summary = next(
         r for r in ctx.get("/api/research/workflows")["workflows"] if r["run_id"] == run_id
     )
@@ -200,7 +222,7 @@ def test_workflow_list_summary_exposes_active_job(ctx: Ctx) -> None:
 
 
 def test_artifact_preview_endpoint_returns_json(ctx: Ctx) -> None:
-    run_id = _create(ctx)
+    run_id = _create_ready(ctx)
     ctx.run(run_id, "DATA_VALIDATION")
     body = ctx.get(
         f"/api/research/workflows/{run_id}/artifacts/historical_quality_report.json/preview"
@@ -209,7 +231,7 @@ def test_artifact_preview_endpoint_returns_json(ctx: Ctx) -> None:
 
 
 def test_artifact_preview_endpoint_rejects_traversal(ctx: Ctx) -> None:
-    run_id = _create(ctx)
+    run_id = _create_ready(ctx)
     ctx.run(run_id, "DATA_VALIDATION")
     r = ctx.client.get(
         f"/api/research/workflows/{run_id}/artifacts/..%2Fsecret.json/preview", auth=AUTH
@@ -218,7 +240,7 @@ def test_artifact_preview_endpoint_rejects_traversal(ctx: Ctx) -> None:
 
 
 def test_artifact_metadata_endpoint(ctx: Ctx) -> None:
-    run_id = _create(ctx)
+    run_id = _create_ready(ctx)
     ctx.run(run_id, "DATA_VALIDATION")
     body = ctx.get(
         f"/api/research/workflows/{run_id}/artifacts/historical_quality_report.json/metadata"
@@ -249,7 +271,7 @@ def test_worker_status_endpoint(ctx: Ctx) -> None:
 
 
 def test_gates_endpoint_includes_gate_a(ctx: Ctx) -> None:
-    run_id = _create(ctx)
+    run_id = _create_ready(ctx)
     ctx.run(run_id, "DATA_VALIDATION")
     gates = ctx.get(f"/api/research/workflows/{run_id}/gates")
     assert "gate_a" in gates and gates["gate_a"]["gate_a_passed"] is False
@@ -257,7 +279,7 @@ def test_gates_endpoint_includes_gate_a(ctx: Ctx) -> None:
 
 
 def test_dry_run_blocked_before_multi_timeframe(ctx: Ctx) -> None:
-    run_id = _create(ctx)
+    run_id = _create_ready(ctx)
     ctx.run(run_id, "DATA_VALIDATION")
     r = ctx.client.post(
         f"/api/research/workflows/{run_id}/candidate-generation/dry-run", auth=AUTH
@@ -266,7 +288,7 @@ def test_dry_run_blocked_before_multi_timeframe(ctx: Ctx) -> None:
 
 
 def test_dry_run_after_multi_timeframe(ctx: Ctx) -> None:
-    run_id = _create(ctx)
+    run_id = _create_ready(ctx)
     for step in ("DATA_VALIDATION", "UNIVERSE_SELECTION", "MULTI_TIMEFRAME_BUILD"):
         ctx.run(run_id, step)
     body = ctx.client.post(
@@ -283,7 +305,7 @@ def test_step_model_includes_guidance(ctx: Ctx) -> None:
 
 
 def test_evidence_preview_includes_summary(ctx: Ctx) -> None:
-    run_id = _create(ctx)
+    run_id = _create_ready(ctx)
     ctx.run(run_id, "DATA_VALIDATION")
     body = ctx.get(
         f"/api/research/workflows/{run_id}/artifacts/historical_quality_report.json/preview"
@@ -309,7 +331,7 @@ def test_next_action_endpoint_no_run(ctx: Ctx) -> None:
 def test_next_action_endpoint_after_create(ctx: Ctx) -> None:
     run_id = _create(ctx)
     body = ctx.get(f"/api/research/next-action?run_id={run_id}")
-    assert body["action"] == "run_step" and body["target_step"] == "DATA_VALIDATION"
+    assert body["action"] == "run_step" and body["target_step"] == "SYMBOL_DISCOVERY"
 
 
 def test_gate_a_report_artifact_listed(ctx: Ctx) -> None:

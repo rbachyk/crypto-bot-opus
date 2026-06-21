@@ -22,6 +22,10 @@ from crypto_trading_bot.research.workflow import (
 
 # Which artifact to inspect when a given step fails.
 _FAIL_ARTIFACT: dict[WorkflowStep, str] = {
+    WorkflowStep.symbol_discovery: "symbol_discovery.json",
+    WorkflowStep.symbol_selection: "selected_symbols_50.json",
+    WorkflowStep.historical_download: "historical_download_report.json",
+    WorkflowStep.download_validation: "download_validation_report.json",
     WorkflowStep.data_validation: "historical_quality_report.json",
     WorkflowStep.universe_selection: "universe_50.json",
     WorkflowStep.multi_timeframe_build: "timeframe_quality_report.json",

@@ -15,7 +15,7 @@ import pytest
 from alembic import command
 from scripts.run_research_ops import main as ops_main
 from scripts.run_research_ops import run_ops_once, supervise
-from tests.conftest import alembic_config
+from tests.conftest import alembic_config, run_acquisition_prereqs
 
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.research.service import ResearchWorkflowService
@@ -25,6 +25,7 @@ from crypto_trading_bot.research.workflow import StepStatus, WorkflowStep, new_r
 W = WorkflowStep
 pytestmark = pytest.mark.unit
 _IMPLEMENTED = [
+    W.symbol_discovery, W.symbol_selection, W.historical_download, W.download_validation,
     W.data_validation, W.universe_selection, W.multi_timeframe_build, W.candidate_generation,
     W.dataset_evidence_gate, W.threshold_diagnostics, W.ml_readiness_gate,
 ]
@@ -37,7 +38,10 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     db = Database(url)
     hist = tmp_path / "historical"
     hist.mkdir()
-    ctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
+    ctx = StepContext(
+        artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2,
+        historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
+    )
     try:
         yield ResearchWorkflowService(
             db, artifacts_dir=tmp_path / "runs", context=ctx, inline_jobs=True,
@@ -70,12 +74,12 @@ def test_ops_help_works() -> None:
 
 def test_run_ops_once_runs_without_exchange_calls(service: ResearchWorkflowService) -> None:
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)  # one QUEUED job to drain
+    service.enqueue_step(run.run_id, W.symbol_discovery)  # one QUEUED job to drain
     result = run_ops_once(service)
     assert result["worker_jobs_processed"] == 1
     assert result["reaped_stale_jobs"] == 0
     fresh = service.get(run.run_id)
-    assert fresh is not None and fresh.steps[W.data_validation].status == StepStatus.passed
+    assert fresh is not None and fresh.steps[W.symbol_discovery].status == StepStatus.passed
 
 
 def test_ops_supervisor_runs_reaper_on_interval(
@@ -126,13 +130,15 @@ def test_readiness_returns_pass_warn_fail_items(service: ResearchWorkflowService
         assert item["status"] in ("PASS", "WARN", "FAIL")
 
 
-def test_readiness_fails_when_historical_folder_missing(
+def test_readiness_warns_with_download_path_when_historical_folder_missing(
     service: ResearchWorkflowService,
 ) -> None:
     service.historical_root.rmdir()  # remove the folder
     r = service.operational_readiness()
     folder = next(i for i in r["items"] if i["name"] == "historical_data_folder_exists")
-    assert folder["status"] == "FAIL" and r["overall"] == "FAIL"
+    # P2H: a missing folder is a WARN with a path forward (download steps), never a dead-end FAIL.
+    assert folder["status"] == "WARN"
+    assert "Historical Download" in folder["message"]
 
 
 def test_readiness_warns_when_fewer_than_50_symbols(service: ResearchWorkflowService) -> None:
@@ -221,10 +227,11 @@ def test_next_action_create_workflow_when_no_run(service: ResearchWorkflowServic
     assert service.next_action(None)["action"] == "create_workflow"
 
 
-def test_next_action_run_data_validation_after_create(service: ResearchWorkflowService) -> None:
+def test_next_action_run_symbol_discovery_after_create(service: ResearchWorkflowService) -> None:
     run = service.create_run()
     a = service.next_action(run.run_id)
-    assert a["action"] == "run_step" and a["target_step"] == "DATA_VALIDATION"
+    # P2H: the first action is now Symbol Discovery, not Data Validation.
+    assert a["action"] == "run_step" and a["target_step"] == "SYMBOL_DISCOVERY"
 
 
 def test_next_action_inspect_artifact_after_validation_failure(
@@ -238,11 +245,11 @@ def test_next_action_inspect_artifact_after_validation_failure(
         lambda *a, **k: StepResult(passed=False, summary={"reason": "bad data"}),
     )
     run = service.create_run()
-    service.enqueue_step(run.run_id, W.data_validation)
+    service.enqueue_step(run.run_id, W.symbol_discovery)
     service.executor.drain()
     a = service.next_action(run.run_id)
     assert a["action"] == "inspect_artifact"
-    assert "historical_quality_report.json" in str(a["detail"])
+    assert "symbol_discovery.json" in str(a["detail"])
 
 
 def test_next_action_ml_locked_when_readiness_fails(service: ResearchWorkflowService) -> None:
@@ -266,6 +273,7 @@ def test_dry_run_report_includes_complexity_and_categories(
     service: ResearchWorkflowService,
 ) -> None:
     run = service.create_run()
+    run_acquisition_prereqs(service, run.run_id)
     for step in (W.data_validation, W.universe_selection, W.multi_timeframe_build):
         service.enqueue_step(run.run_id, step)
         service.executor.drain()

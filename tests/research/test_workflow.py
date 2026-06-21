@@ -23,10 +23,20 @@ from crypto_trading_bot.research.workflow import (
 
 W = WorkflowStep
 pytestmark = pytest.mark.unit
+_ACQUISITION = [
+    W.symbol_discovery, W.symbol_selection, W.historical_download, W.download_validation,
+]
 _IMPLEMENTED_ORDER = [
+    *_ACQUISITION,
     W.data_validation, W.universe_selection, W.multi_timeframe_build, W.candidate_generation,
     W.dataset_evidence_gate, W.threshold_diagnostics, W.ml_readiness_gate,
 ]
+
+
+def _run_acquisition(service: ResearchWorkflowService, run_id: str) -> None:
+    """Synchronously run the four acquisition steps so DATA_VALIDATION becomes enabled (P2H)."""
+    for step in _ACQUISITION:
+        service.run_step(run_id, step)
 
 
 @pytest.fixture()
@@ -34,7 +44,10 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     url = f"sqlite:///{tmp_path / 'wf.db'}"
     command.upgrade(alembic_config(url), "head")
     db = Database(url)
-    ctx = StepContext(artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2)
+    ctx = StepContext(
+        artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2,
+        historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
+    )
     try:
         yield ResearchWorkflowService(db, artifacts_dir=tmp_path / "runs", context=ctx)
     finally:
@@ -44,12 +57,15 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
 # --- domain: locking ---------------------------------------------------------
 
 
-def test_new_workflow_starts_with_only_data_validation_enabled() -> None:
+def test_new_workflow_starts_with_only_symbol_discovery_enabled() -> None:
     run = new_run("r1", datetime.now(UTC))
-    assert run.steps[W.data_validation].enabled is True
-    assert run.steps[W.data_validation].status == StepStatus.not_started
+    assert run.steps[W.symbol_discovery].enabled is True
+    assert run.steps[W.symbol_discovery].status == StepStatus.not_started
+    # DATA_VALIDATION is now gated behind the acquisition steps (P2H).
+    assert run.steps[W.data_validation].enabled is False
+    assert run.steps[W.data_validation].blocked_reason == "requires_DOWNLOAD_VALIDATION_passed"
     for step in WorkflowStep:
-        if step != W.data_validation:
+        if step != W.symbol_discovery:
             assert run.steps[step].enabled is False
             assert run.steps[step].status == StepStatus.blocked
 
@@ -80,6 +96,7 @@ def test_ml_training_enabled_only_when_readiness_passed_and_ml_ready_true() -> N
     for step in _IMPLEMENTED_ORDER:
         run.steps[step].status = StepStatus.passed
         run.steps[step].params_hash = run.params_hash()
+    run.gate_results["gate_a_passed"] = True  # Gate A evidence is in; ML readiness still governs.
     recompute(run)
     # Gate ran but the dataset is NOT ready -> ML training stays locked.
     assert run.steps[W.ml_training].enabled is False
@@ -119,6 +136,7 @@ def test_step_run_fails_when_dependency_is_missing(service: ResearchWorkflowServ
 
 def test_data_validation_creates_quality_artifact(service: ResearchWorkflowService) -> None:
     run = service.create_run()
+    _run_acquisition(service, run.run_id)
     run = service.run_step(run.run_id, W.data_validation)
     assert run.steps[W.data_validation].status == StepStatus.passed
     assert "historical_quality_report" in run.artifacts
@@ -139,6 +157,7 @@ def test_artifacts_written_under_research_runs_run_id(
     service: ResearchWorkflowService, tmp_path: Path
 ) -> None:
     run = service.create_run()
+    _run_acquisition(service, run.run_id)
     service.run_step(run.run_id, W.data_validation)
     run_dir = tmp_path / "runs" / run.run_id
     assert (run_dir / "historical_quality_report.json").is_file()
@@ -146,6 +165,7 @@ def test_artifacts_written_under_research_runs_run_id(
 
 def test_running_a_step_never_auto_runs_the_next(service: ResearchWorkflowService) -> None:
     run = service.create_run()
+    _run_acquisition(service, run.run_id)
     run = service.run_step(run.run_id, W.data_validation)
     # DATA_VALIDATION passed and UNIVERSE_SELECTION is now enabled - but NOT executed.
     assert run.steps[W.data_validation].status == StepStatus.passed
@@ -159,20 +179,23 @@ def test_ml_training_disabled_when_ml_ready_false(service: ResearchWorkflowServi
         run = service.run_step(run.run_id, step)
     assert run.gate_results["ml_ready"] is False  # tiny synthetic fixture is not ready
     assert run.steps[W.ml_training].enabled is False
-    with pytest.raises(StepBlockedError, match="requires_ml_ready_true"):
+    # On the tiny synthetic fixture Gate A also fails, so that is the first reported blocker.
+    with pytest.raises(StepBlockedError, match="requires_gate_a_passed"):
         service.run_step(run.run_id, W.ml_training)
 
 
 def test_artifact_marked_stale_when_input_params_change(service: ResearchWorkflowService) -> None:
     run = service.create_run()
+    _run_acquisition(service, run.run_id)
     run = service.run_step(run.run_id, W.data_validation)
     assert run.steps[W.data_validation].status == StepStatus.passed
     run = service.set_params(run.run_id, universe_size=25)
     assert run.steps[W.data_validation].status == StepStatus.stale
 
 
-def test_only_the_first_seven_steps_are_implemented() -> None:
+def test_implemented_steps_are_acquisition_through_ml_readiness() -> None:
     assert frozenset(_IMPLEMENTED_ORDER) == IMPLEMENTED_STEPS
+    assert len(_IMPLEMENTED_ORDER) == 11
 
 
 # --- safety: no live exchange client, CLI fallback still works ----------------

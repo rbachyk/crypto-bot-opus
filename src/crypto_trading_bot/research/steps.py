@@ -33,6 +33,7 @@ from crypto_trading_bot.ml.candidate_dataset import candidate_to_event
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
+from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research.gate_a import evaluate_gate_a, gate_a_report
 from crypto_trading_bot.research.workflow import WorkflowRun, WorkflowStep
 from crypto_trading_bot.risk.config import RiskConfig
@@ -64,11 +65,18 @@ class StepResult:
 
 @dataclass
 class StepContext:
-    """Execution config: where artifacts go and how big the synthetic universe is (offline only)."""
+    """Execution config: where artifacts go, the synthetic universe size, and download settings."""
 
     artifacts_dir: Path
     synthetic_bars: int = 7500
     synthetic_symbols: int = 5
+    # P2H acquisition: where downloaded <SYMBOL>_1m.csv files go, the public client factory, and
+    # the (prod-default 50/30) download universe size + minimum days. Tests shrink these.
+    historical_dir: Path | None = None
+    market_client_factory: Callable[[], object] | None = None
+    download_universe_size: int = 50
+    min_download_days: int = 30
+    download_request_delay_seconds: float = 0.25
 
 
 class StepCancelledError(Exception):
@@ -162,6 +170,150 @@ def _write_json(ctx: StepContext, run: WorkflowRun, name: str, payload: object) 
 
 def _read_report(ctx: StepContext, run: WorkflowRun) -> dict[str, object]:
     return json.loads((ctx.artifacts_dir / run.run_id / _REPORT_FILE).read_text())
+
+
+# ------------------------------------------------------- acquisition (P2H)
+def _historical_dir(ctx: StepContext) -> Path:
+    return ctx.historical_dir or (ctx.artifacts_dir.parent / "historical")
+
+
+def _read_artifact(ctx: StepContext, run: WorkflowRun, name: str) -> dict[str, object]:
+    return json.loads((ctx.artifacts_dir / run.run_id / name).read_text())
+
+
+def _as_str_list(value: object) -> list[str]:
+    return [str(x) for x in value] if isinstance(value, list) else []
+
+
+def _run_dates(run: WorkflowRun) -> tuple[datetime | None, datetime | None]:
+    def parse(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        return datetime.fromisoformat(value).replace(tzinfo=UTC) if "T" not in value else (
+            datetime.fromisoformat(value)
+        )
+
+    return parse(run.start_date), parse(run.end_date)
+
+
+def _market_client(ctx: StepContext, run: WorkflowRun) -> object | None:
+    """The public client - only for a real historical run; offline runs never hit the network."""
+    if not run.input_data_path:
+        return None
+    return ctx.market_client_factory() if ctx.market_client_factory else None
+
+
+def step_symbol_discovery(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(30, "fetching public USDT-perpetual instruments")
+    discovery = acq.discover_symbols(_market_client(ctx, run))  # type: ignore[arg-type]
+    prog(70, "writing symbol_discovery")
+    name = _write_json(ctx, run, "symbol_discovery.json", discovery)
+    prog(100, "done")
+    symbols = discovery["usdt_perpetual_symbols"]
+    return StepResult(
+        passed=bool(symbols),
+        summary={
+            "symbols_found": discovery["symbols_found"],
+            "usdt_perpetual_symbols": len(symbols),  # type: ignore[arg-type]
+            "source": discovery["source"],
+        },
+        artifacts={"symbol_discovery": name},
+        gate_results={"symbol_discovery_source": discovery["source"]},
+    )
+
+
+def step_symbol_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(40, "reading discovery")
+    discovery = _read_artifact(ctx, run, "symbol_discovery.json")
+    selection = acq.select_symbols(discovery, size=ctx.download_universe_size)
+    prog(80, "writing selected_symbols_50")
+    name = _write_json(ctx, run, "selected_symbols_50.json", selection)
+    prog(100, "done")
+    passed = bool(selection["passed"])
+    return StepResult(
+        passed=passed,
+        summary={
+            "selected_count": selection["selected_count"],
+            "includes_btc": selection.get("includes_btc"),
+            "includes_eth": selection.get("includes_eth"),
+            "reason": selection.get("reason"),
+        },
+        artifacts={"selected_symbols_50": name},
+        error=None if passed else str(selection.get("reason")),
+    )
+
+
+def step_historical_download(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(5, "loading selected symbols")
+    selection = _read_artifact(ctx, run, "selected_symbols_50.json")
+    symbols = _as_str_list(selection["selected"])
+    start, end = _run_dates(run)
+    if start is not None and end is not None and (end - start).days < ctx.min_download_days:
+        return StepResult(passed=False, error="date_range_less_than_30_days")
+
+    out_dir = _historical_dir(ctx)
+    client = _market_client(ctx, run)
+    if client is None:
+        report = _synthetic_download(symbols, out_dir, ctx, prog)
+    else:
+        cfg = acq.DownloadConfig(
+            start=start, end=end,
+            request_delay_seconds=ctx.download_request_delay_seconds,
+        )
+        report = acq.download_1m(
+            client, symbols, out_dir, cfg,  # type: ignore[arg-type]
+            progress=lambda pct, msg: prog(pct, msg),
+        ).to_dict()
+    prog(100, "writing completion report")
+    name = _write_json(ctx, run, "historical_download_report.json", report)
+    failed = report["failed_symbols"]
+    return StepResult(
+        passed=not failed and bool(symbols),
+        summary={"downloaded_symbols": report["downloaded_symbols"], "failed_symbols": failed},
+        artifacts={"historical_download_report": name},
+        error=None if not failed else f"download_failed: {failed}",
+    )
+
+
+def _synthetic_download(
+    symbols: list[str], out_dir: Path, ctx: StepContext, prog: Progress
+) -> dict[str, object]:
+    """Offline download path (no public client): write deterministic synthetic 1m CSVs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    drifts = [0.0008, 0.0002, 0.0, -0.0002, -0.0006, 0.0005, -0.0003]
+    per: list[dict[str, object]] = []
+    n = len(symbols)
+    for idx, symbol in enumerate(symbols):
+        prog(10 + int((idx / max(1, n)) * 85), f"Downloading {symbol} {idx + 1}/{n}")
+        klines = acq.synthetic_1m(symbol, ctx.synthetic_bars, drifts[idx % len(drifts)], _T0)
+        acq._write_csv(out_dir / acq.historical_filename(symbol), klines)
+        per.append({"symbol": symbol, "rows_written": len(klines), "status": "downloaded"})
+    return {
+        "out_dir": str(out_dir), "requested_start": None, "requested_end": None,
+        "downloaded_symbols": len(symbols), "failed_symbols": [], "per_symbol": per,
+        "source": "synthetic_offline",
+    }
+
+
+def step_download_validation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    prog(40, "loading selected symbols")
+    selection = _read_artifact(ctx, run, "selected_symbols_50.json")
+    symbols = _as_str_list(selection["selected"])
+    start, end = _run_dates(run)
+    prog(70, "validating downloaded files")
+    report = acq.validate_download(_historical_dir(ctx), symbols, start=start, end=end)
+    name = _write_json(ctx, run, "download_validation_report.json", report)
+    prog(100, "done")
+    return StepResult(
+        passed=bool(report["passed"]),
+        summary={
+            "validated_symbols": report["validated_symbols"],
+            "failing_symbols": report["failing_symbols"],
+        },
+        artifacts={"download_validation_report": name},
+        gate_results={"download_validation_passed": bool(report["passed"])},
+        error=None if report["passed"] else "download_validation_failed",
+    )
 
 
 # ------------------------------------------------------------------- steps
@@ -421,6 +573,10 @@ def step_ml_readiness_gate(run: WorkflowRun, ctx: StepContext, prog: Progress) -
 
 
 EXECUTORS = {
+    WorkflowStep.symbol_discovery: step_symbol_discovery,
+    WorkflowStep.symbol_selection: step_symbol_selection,
+    WorkflowStep.historical_download: step_historical_download,
+    WorkflowStep.download_validation: step_download_validation,
     WorkflowStep.data_validation: step_data_validation,
     WorkflowStep.universe_selection: step_universe_selection,
     WorkflowStep.multi_timeframe_build: step_multi_timeframe_build,
