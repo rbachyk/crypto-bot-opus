@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     enable_mainnet_trading: bool = False
     mainnet_acknowledgement: str = ""
     emergency_stop_active: bool = False
+    # --- Demo gate (P2P) — demo is a safe mode but still disabled by default --
+    enable_demo_trading: bool = False
 
     # --- Exchange credentials (mainnet; never logged) ----------------------
     bybit_api_key: SecretStr | None = None

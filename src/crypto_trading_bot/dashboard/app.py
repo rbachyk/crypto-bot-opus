@@ -34,6 +34,7 @@ from crypto_trading_bot.db.models import CarryRun, StrategyExperiment
 from crypto_trading_bot.db.repositories import BotControlStateRepository
 from crypto_trading_bot.db.session import Database
 from crypto_trading_bot.domain.market_data import Timeframe
+from crypto_trading_bot.execution.demo_gates import evaluate_demo_gates
 from crypto_trading_bot.research.executor import JobActiveError
 from crypto_trading_bot.research.service import (
     DEFAULT_ARTIFACTS_DIR,
@@ -975,6 +976,34 @@ def create_app(
         # P2O: Gate C (shadow -> demo) readiness over accumulated shadow sessions; demo locked.
         _research_run_or_404(run_id)
         return research.gate_c(run_id)
+
+    @app.get(
+        "/api/research/workflows/{run_id}/demo-readiness", dependencies=[Depends(require_auth)]
+    )
+    def research_demo_readiness(run_id: str) -> dict[str, Any]:
+        # P2P: report whether the canonical demo runner COULD place demo orders (all hard gates).
+        # Read-only — this never places an order; demo is disabled by default and never mainnet.
+        _research_run_or_404(run_id)
+        gate_c = research.gate_c(run_id)["gate_c"]
+        gate_c_passed = bool(gate_c.get("passed")) if isinstance(gate_c, dict) else False
+        universe = research.universe_panel(run_id).get("universe")
+        demo_eligible = bool(universe.get("is_demo_live_eligible")) if isinstance(universe, dict) \
+            else False
+        gates = evaluate_demo_gates(
+            trading_mode=settings.trading_mode, environment=settings.environment,
+            enable_demo_trading=settings.enable_demo_trading,
+            has_demo_credentials=settings.has_demo_credentials,
+            order_client_id_prefix=settings.order_client_id_prefix,
+            bot_instance_id=settings.bot_instance_id,
+            emergency_stop_active=settings.emergency_stop_active,
+            gate_c_passed=gate_c_passed,
+            universe_demo_eligible=demo_eligible,
+        )
+        return {
+            "run_id": run_id, "demo_gates": gates.to_dict(),
+            "demo_locked": not gates.allowed, "mainnet": False,
+            "note": "demo places test orders only on Bybit demo; mainnet is never permitted here",
+        }
 
     @app.get("/api/research/workflows/{run_id}/gate-a", dependencies=[Depends(require_auth)])
     def research_gate_a(run_id: str) -> dict[str, Any]:

@@ -309,6 +309,9 @@
           <div style="margin-top:6px"><button id="wf-shadow-btn" onclick="wfShadowSession()">Run shadow session (intents only)</button> <span id="wf-shadow-status" class="muted"></span></div>
           <div id="wf-shadow-report" class="muted" style="margin-top:6px"></div>
           <div id="wf-gate-c" class="muted" style="margin-top:6px"></div>
+          <!-- P2P: demo readiness — read-only. Demo is a SAFE mode (test orders only) but stays
+               disabled by default and gated; mainnet is never permitted here. -->
+          <div id="wf-demo-readiness" class="muted" style="margin-top:6px"></div>
         </details>
         <table id="wf-steps"><colgroup>
           <col style="width:15%"><col style="width:9%"><col style="width:16%"><col style="width:11%"><col style="width:23%"><col style="width:14%"><col style="width:12%">
@@ -792,6 +795,16 @@ async function wfGateC(){
       +' · emergency-stop '+(g.emergency_stop_works?'<span class="pos">ok</span>':'<span class="neg">FAIL</span>')
       +' · isolation '+(g.instance_isolation_ok?'<span class="pos">ok</span>':'<span class="neg">FAIL</span>')
       +' · demo <span class="pos">locked</span>'
+      +(g.blockers&&g.blockers.length?' · <span class="neg">'+g.blockers.join(', ')+'</span>':'');
+  }catch(e){}
+  wfDemoReadiness();
+}
+async function wfDemoReadiness(){
+  const el=$('wf-demo-readiness'); if(!el||!WF_RUN) return;
+  try{
+    const j=await get('/api/research/workflows/'+WF_RUN+'/demo-readiness'); const g=j.demo_gates||{};
+    el.innerHTML='Demo (Bybit demo · test orders only): '+(j.demo_locked?'<span class="neg">LOCKED</span>':'<span class="pos">gates pass</span>')
+      +' · mainnet <span class="pos">never</span>'
       +(g.blockers&&g.blockers.length?' · <span class="neg">'+g.blockers.join(', ')+'</span>':'');
   }catch(e){}
 }
