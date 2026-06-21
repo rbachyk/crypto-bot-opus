@@ -66,7 +66,7 @@ def ctx(tmp_path: Path) -> Iterator[Ctx]:
     hist = tmp_path / "historical"
     hist.mkdir()
     sctx = StepContext(
-        artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2,
+        artifacts_dir=tmp_path / "runs", synthetic_bars=1500, synthetic_symbols=2,
         historical_dir=hist, download_universe_size=2, min_download_days=1,
     )
     research = ResearchWorkflowService(

@@ -39,7 +39,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     hist = tmp_path / "historical"
     hist.mkdir()
     ctx = StepContext(
-        artifacts_dir=tmp_path / "runs", synthetic_bars=400, synthetic_symbols=2,
+        artifacts_dir=tmp_path / "runs", synthetic_bars=1500, synthetic_symbols=2,
         historical_dir=tmp_path / "historical", download_universe_size=2, min_download_days=1,
     )
     try:

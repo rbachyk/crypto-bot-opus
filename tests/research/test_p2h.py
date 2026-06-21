@@ -79,7 +79,7 @@ def service(tmp_path: Path) -> Iterator[ResearchWorkflowService]:
     hist = tmp_path / "historical"
     hist.mkdir()
     ctx = StepContext(
-        artifacts_dir=tmp_path / "runs", synthetic_bars=200, synthetic_symbols=2,
+        artifacts_dir=tmp_path / "runs", synthetic_bars=1500, synthetic_symbols=2,
         historical_dir=hist, download_universe_size=3, min_download_days=1,
     )
     try:
@@ -293,6 +293,26 @@ def test_download_validation_blocks_data_validation_when_failed(
     fresh = service.get(run.run_id)
     assert fresh.steps[W.download_validation].status == StepStatus.failed
     assert fresh.steps[W.data_validation].enabled is False
+
+
+def test_data_validation_eligible_matches_downloaded_count(
+    service: ResearchWorkflowService,
+) -> None:
+    # Regression: download/validation counted 50 but DATA_VALIDATION used a separate synthetic
+    # universe and reported 3. They must now agree - DATA_VALIDATION reads the downloaded files.
+    from tests.conftest import run_acquisition_prereqs
+
+    service.context.download_universe_size = 2  # offline: 2 symbols downloaded
+    run = service.create_run()  # synthetic (no input path) -> offline download path
+    run_acquisition_prereqs(service, run.run_id)
+    dlv = _read(service, run.run_id, "download_validation_report.json")
+    service.enqueue_step(run.run_id, W.data_validation)
+    service.executor.drain()
+    fresh = service.get(run.run_id)
+    assert fresh.steps[W.data_validation].status == StepStatus.passed
+    dv = _read(service, run.run_id, "historical_quality_report.json")
+    assert dlv["validated_symbols"] == 2
+    assert dv["eligible_symbols"] == 2  # coherent with what was downloaded/validated
 
 
 # --- next action + readiness -------------------------------------------------

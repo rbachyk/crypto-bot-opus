@@ -17,16 +17,16 @@ import json
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
 from crypto_trading_bot.alpha import PRODUCTION_MODULES
 from crypto_trading_bot.data.historical_csv import aggregate_quality, load_directory
 from crypto_trading_bot.data.timeframes import build_timeframes
-from crypto_trading_bot.data.universe import build_universe, load_fallback_universe
+from crypto_trading_bot.data.universe import build_universe
 from crypto_trading_bot.domain.enums import TradingMode
-from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
+from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner
 from crypto_trading_bot.ml.candidate_dataset import candidate_to_event
@@ -117,48 +117,29 @@ class _AlwaysLong(Strategy):
 
 
 # --------------------------------------------------------------- data sources
-def _synthetic_1m(symbol: str, n: int, drift: float) -> list[Kline]:
-    out: list[Kline] = []
-    p = 100.0
-    for i in range(n):
-        nxt = p * (1 + drift)
-        t = _T0 + timedelta(minutes=i)
-        out.append(
-            Kline(
-                exchange=Exchange.bybit, symbol=symbol, timeframe=Timeframe.m1,
-                open_time=t, close_time=t + timedelta(minutes=1),
-                open=D(str(round(p, 4))), high=D(str(round(max(p, nxt) * 1.0003, 4))),
-                low=D(str(round(min(p, nxt) * 0.9997, 4))), close=D(str(round(nxt, 4))),
-                volume=D(str(1 + i % 10)), turnover=D("100"),
-            )
-        )
-        p = nxt
-    return out
+def _downloaded_symbols(data_dir: Path) -> list[str]:
+    """Symbols that have a downloaded ``<SYMBOL>_1m.csv`` file in ``data_dir``."""
+    if not data_dir.is_dir():
+        return []
+    return sorted(p.name[: -len("_1m.csv")] for p in data_dir.glob("*_1m.csv"))
 
 
-def _synthetic_symbols(n: int) -> list[str]:
-    return [f"SYN{i:03d}USDT" for i in range(n)]
-
-
-def _synthetic_universe(ctx: StepContext) -> dict[str, list[Kline]]:
-    drifts = [0.0008, 0.0002, 0.0, -0.0002, -0.0006, 0.0005, -0.0003]
-    syms = _synthetic_symbols(ctx.synthetic_symbols)
-    return {
-        s: _synthetic_1m(s, ctx.synthetic_bars, drifts[i % len(drifts)])
-        for i, s in enumerate(syms)
-    }
+def _data_symbols(run: WorkflowRun, ctx: StepContext) -> list[str]:
+    """The symbols downstream steps read - the selected universe, else whatever was downloaded."""
+    return run.selected_symbols or _downloaded_symbols(_historical_dir(ctx))
 
 
 def _load_candles(run: WorkflowRun, ctx: StepContext) -> dict[str, list[Kline]]:
-    """Selected-universe 1m candles (real CSV if input_data_path given, else synthetic)."""
-    if run.input_data_path:
-        symbols = run.selected_symbols or load_fallback_universe()[: run.universe_size]
-        results = load_directory(Path(run.input_data_path), symbols)
-        return {s: r.candles for s, r in results.items() if r.candles}
-    universe = _synthetic_universe(ctx)
-    if run.selected_symbols:
-        return {s: universe[s] for s in run.selected_symbols if s in universe}
-    return universe
+    """Selected-universe 1m candles, read from the files HISTORICAL_DOWNLOAD wrote (P2H).
+
+    This is the same ``data/historical/<SYMBOL>_1m.csv`` set that DOWNLOAD_VALIDATION checked, so
+    every downstream step (data validation, universe, timeframes, candidates) sees one coherent
+    dataset - no separate synthetic universe.
+    """
+    data_dir = _historical_dir(ctx)
+    symbols = _data_symbols(run, ctx)[: run.universe_size]
+    results = load_directory(data_dir, symbols)
+    return {s: r.candles for s, r in results.items() if r.candles}
 
 
 def _write_json(ctx: StepContext, run: WorkflowRun, name: str, payload: object) -> str:
@@ -239,6 +220,7 @@ def step_symbol_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) ->
             "reason": selection.get("reason"),
         },
         artifacts={"selected_symbols_50": name},
+        selected_symbols=_as_str_list(selection["selected"]) if passed else [],
         error=None if passed else str(selection.get("reason")),
     )
 
@@ -318,24 +300,15 @@ def step_download_validation(run: WorkflowRun, ctx: StepContext, prog: Progress)
 
 # ------------------------------------------------------------------- steps
 def step_data_validation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
-    prog(10, "loading CSV files")
-    if run.input_data_path:
-        symbols = list(run.selected_symbols or load_fallback_universe())
-        results = load_directory(
-            Path(run.input_data_path), symbols, start=None, end=None
-        )
-        prog(50, "validating symbols")
-        report = aggregate_quality({s: r.quality for s, r in results.items()})
-        passed = bool(report["eligible_symbols"])
-    else:
-        prog(50, "validating symbols")
-        universe = _synthetic_universe(ctx)
-        report = {
-            "source": "synthetic", "total_symbols_found": len(universe),
-            "eligible_symbols": len(universe), "rejected_symbols": 0,
-            "symbols_with_gaps": [], "symbols_with_invalid_rows": [],
-        }
-        passed = True
+    prog(10, "loading downloaded CSV files")
+    # Validate the very files HISTORICAL_DOWNLOAD wrote (P2H), so eligibility is coherent with the
+    # download/download-validation counts - no separate synthetic universe.
+    data_dir = _historical_dir(ctx)
+    symbols = _data_symbols(run, ctx)
+    results = load_directory(data_dir, symbols, start=None, end=None)
+    prog(50, "validating symbols")
+    report = aggregate_quality({s: r.quality for s, r in results.items()})
+    passed = bool(report["eligible_symbols"])
     prog(90, "writing historical_quality_report")
     name = _write_json(ctx, run, "historical_quality_report.json", report)
     prog(100, "done")
@@ -355,17 +328,14 @@ def step_data_validation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> 
 
 def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
     prog(30, "loading quality report")
-    if run.input_data_path:
-        symbols = load_fallback_universe()
-        results = load_directory(Path(run.input_data_path), symbols)
-        prog(70, "selecting 50 symbols")
-        selection = build_universe(
-            {s: r.quality for s, r in results.items()}, size=run.universe_size
-        )
-        selected = selection.selected
-    else:
-        prog(70, "selecting 50 symbols")
-        selected = list(_synthetic_universe(ctx))[: run.universe_size]
+    data_dir = _historical_dir(ctx)
+    symbols = _data_symbols(run, ctx)
+    results = load_directory(data_dir, symbols)
+    prog(70, "selecting 50 symbols")
+    selection = build_universe(
+        {s: r.quality for s, r in results.items()}, size=run.universe_size
+    )
+    selected = selection.selected
     payload = {"selected": selected, "selected_universe_size": len(selected)}
     name = _write_json(ctx, run, "universe_50.json", payload)
     prog(100, "done")

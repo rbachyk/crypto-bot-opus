@@ -224,7 +224,10 @@ class ResearchWorkflowService:
                 run, step, result.artifacts, job_id=job_id, created_at=now.isoformat()
             )
             run.gate_results.update(result.gate_results)
-            if step == WorkflowStep.universe_selection and result.selected_symbols:
+            if (
+                step in (WorkflowStep.symbol_selection, WorkflowStep.universe_selection)
+                and result.selected_symbols
+            ):
                 run.selected_symbols = result.selected_symbols
             wf.mark_downstream_stale(run, step)
         run.error_message = result.error
