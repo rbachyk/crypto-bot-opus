@@ -19,10 +19,18 @@ from crypto_trading_bot.data.historical_csv import load_directory
 from crypto_trading_bot.db.base import new_id, utcnow
 from crypto_trading_bot.db.repositories import ResearchWorkflowRunRepository
 from crypto_trading_bot.db.session import Database
+from crypto_trading_bot.domain.enums import TradingMode
+from crypto_trading_bot.execution.canonical_demo_runner import CanonicalDemoRunner
+from crypto_trading_bot.execution.demo_execution_adapter import DemoExecutionAdapter
+from crypto_trading_bot.execution.demo_gates import DemoGateResult
 from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research import historical as hist
 from crypto_trading_bot.research import ops
 from crypto_trading_bot.research import workflow as wf
+from crypto_trading_bot.research.canonical_pipeline import (
+    build_research_manager,
+    selected_candidates,
+)
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.executor import JobActiveError, ResearchJobExecutor
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
@@ -59,6 +67,7 @@ from crypto_trading_bot.research.validation import (
     validate_create,
 )
 from crypto_trading_bot.research.workflow import StepStatus, WorkflowRun, WorkflowStep
+from crypto_trading_bot.risk.models import AccountState
 
 DEFAULT_ARTIFACTS_DIR = Path("data/research_runs")
 
@@ -789,6 +798,85 @@ class ResearchWorkflowService:
     def _gate_b_passed(self, run_id: str) -> bool:
         gb = self.gate_b(run_id).get("gate_b")
         return bool(gb.get("passed")) if isinstance(gb, dict) else False
+
+    def start_demo_session(
+        self,
+        run_id: str,
+        *,
+        demo_gates: DemoGateResult,
+        adapter: DemoExecutionAdapter,
+        place: bool = False,
+        starting_equity: Decimal = Decimal("100"),
+    ) -> dict[str, object]:
+        """Run the CANONICAL demo path (P2P-wire): selected candidates -> PortfolioRiskManager ->
+        demo adapter, double-latched by ``demo_gates`` and ``place``.
+
+        The caller (dashboard, which has Settings) builds ``demo_gates`` and supplies the adapter
+        (the real Bybit demo client only when gated + enabled + place; otherwise a no-op/fake so
+        nothing reaches the network). Dry-run by default; demo/mainnet stay locked.
+        """
+        run = self.get(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        versioned = self._read_artifact_json(run_id, "universe_50_versioned.json")
+        if versioned is None:
+            return {"run_id": run_id, "started": False, "reason": "universe_not_built_yet"}
+        raw_symbols = versioned.get("symbols")
+        symbols = [str(s) for s in raw_symbols] if isinstance(raw_symbols, list) else []
+        disabled = _disabled_symbols(self.universe_health_check(run_id))
+        data_dir = effective_historical_data_path(run, self.context)
+        candles = (
+            {s: r.candles for s, r in load_directory(data_dir, symbols).items() if r.candles}
+            if data_dir is not None else {}
+        )
+        session_id = new_id()
+        universe_id = str(versioned.get("universe_id", run_id))
+        place_effective = place and demo_gates.allowed
+
+        def _work() -> None:
+            try:
+                selected, excluded = selected_candidates(candles, disabled_symbols=sorted(disabled))
+                manager = build_research_manager(symbols or ["BTCUSDT"], TradingMode.bybit_demo)
+                runner = CanonicalDemoRunner(
+                    adapter=adapter, manager=manager, gates=demo_gates,
+                    order_prefix="CBOT_OPUS", event_sink=self.events, place=place,
+                )
+                outcome = runner.run(selected, account=AccountState.fresh(starting_equity))
+                report = {
+                    "session_id": session_id, "universe_id": universe_id,
+                    "trading_mode": TradingMode.bybit_demo.value, "demo_enabled": False,
+                    "place_requested": place, "place_effective": place_effective,
+                    "gates_allowed": demo_gates.allowed, "gate_blockers": demo_gates.blockers,
+                    "health_excluded_symbols": excluded,
+                    "candidates_selected": len(selected), "result": outcome.to_dict(),
+                    "mainnet": False,
+                }
+                self._write_artifact_json(run_id, "demo_session_report.json", report)
+            except Exception as exc:
+                self._emit("demo.runner.failed", runner_id=session_id, status="failed",
+                           summary={"error": str(exc)[:200]})
+
+        if self.inline_jobs:
+            _work()
+        else:
+            threading.Thread(
+                target=_work, name=f"demo-session-{session_id}", daemon=True
+            ).start()
+        return {
+            "run_id": run_id, "started": True, "session_id": session_id,
+            "universe_id": universe_id, "gates_allowed": demo_gates.allowed,
+            "gate_blockers": demo_gates.blockers, "place_requested": place,
+            "place_effective": place_effective, "demo_enabled": False, "mainnet": False,
+        }
+
+    def demo_session_report(self, run_id: str) -> dict[str, object]:
+        """The latest persisted canonical demo session report (P2P-wire), or available=False."""
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        report = self._read_artifact_json(run_id, "demo_session_report.json")
+        if report is None:
+            return {"run_id": run_id, "available": False}
+        return {"run_id": run_id, "available": True, "report": report}
 
     def _shadow_sessions(self, run_id: str) -> list[dict[str, object]]:
         return self._accumulated_sessions(run_id, "shadow_sessions.json")

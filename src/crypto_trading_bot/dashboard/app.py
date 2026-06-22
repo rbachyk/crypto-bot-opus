@@ -1005,6 +1005,50 @@ def create_app(
             "note": "demo places test orders only on Bybit demo; mainnet is never permitted here",
         }
 
+    def _demo_gates_for(run_id: str):  # type: ignore[no-untyped-def]
+        gate_c = research.gate_c(run_id)["gate_c"]
+        gate_c_passed = bool(gate_c.get("passed")) if isinstance(gate_c, dict) else False
+        universe = research.universe_panel(run_id).get("universe")
+        demo_eligible = bool(universe.get("is_demo_live_eligible")) \
+            if isinstance(universe, dict) else False
+        return evaluate_demo_gates(
+            trading_mode=settings.trading_mode, environment=settings.environment,
+            enable_demo_trading=settings.enable_demo_trading,
+            has_demo_credentials=settings.has_demo_credentials,
+            order_client_id_prefix=settings.order_client_id_prefix,
+            bot_instance_id=settings.bot_instance_id,
+            emergency_stop_active=settings.emergency_stop_active,
+            gate_c_passed=gate_c_passed, universe_demo_eligible=demo_eligible,
+        )
+
+    @app.post(
+        "/api/research/workflows/{run_id}/demo-session", dependencies=[Depends(require_auth)]
+    )
+    def research_demo_session_start(run_id: str, place: bool = Query(False)) -> dict[str, Any]:
+        # P2P-wire: canonical demo path (candidate -> portfolio risk -> demo adapter), DRY-RUN by
+        # default. A real demo order is sent only when ALL gates pass AND ?place=true; otherwise an
+        # in-memory adapter is used so nothing reaches the network. Mainnet is never reachable.
+        _research_run_or_404(run_id)
+        gates = _demo_gates_for(run_id)
+        if gates.allowed and place:
+            from crypto_trading_bot.exchange.bybit.demo import BybitDemoExecutionClient
+            adapter: Any = BybitDemoExecutionClient.from_settings(settings)
+        else:
+            from crypto_trading_bot.execution.demo_execution_adapter import (
+                FakeDemoExecutionAdapter,
+            )
+            adapter = FakeDemoExecutionAdapter(order_prefix=settings.order_client_id_prefix)
+        return research.start_demo_session(
+            run_id, demo_gates=gates, adapter=adapter, place=place,
+        )
+
+    @app.get(
+        "/api/research/workflows/{run_id}/demo-session", dependencies=[Depends(require_auth)]
+    )
+    def research_demo_session_report(run_id: str) -> dict[str, Any]:
+        _research_run_or_404(run_id)
+        return research.demo_session_report(run_id)
+
     @app.get("/api/research/workflows/{run_id}/gate-a", dependencies=[Depends(require_auth)])
     def research_gate_a(run_id: str) -> dict[str, Any]:
         _research_run_or_404(run_id)

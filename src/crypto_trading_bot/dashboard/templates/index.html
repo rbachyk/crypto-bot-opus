@@ -312,6 +312,10 @@
           <!-- P2P: demo readiness — read-only. Demo is a SAFE mode (test orders only) but stays
                disabled by default and gated; mainnet is never permitted here. -->
           <div id="wf-demo-readiness" class="muted" style="margin-top:6px"></div>
+          <!-- P2P-wire: canonical demo session — DRY-RUN from the dashboard (no ?place). Real demo
+               orders require all gates + ENABLE_DEMO_TRADING + explicit place; never mainnet. -->
+          <div style="margin-top:6px"><button id="wf-demo-btn" onclick="wfDemoSession()">Run demo session (dry-run)</button> <span id="wf-demo-status" class="muted"></span></div>
+          <div id="wf-demo-report" class="muted" style="margin-top:6px"></div>
         </details>
         <table id="wf-steps"><colgroup>
           <col style="width:15%"><col style="width:9%"><col style="width:16%"><col style="width:11%"><col style="width:23%"><col style="width:14%"><col style="width:12%">
@@ -601,6 +605,12 @@ function onRunnerEvent(type,data){
     $('wf-shadow-status') && ($('wf-shadow-status').textContent=type.replace('shadow.runner.','shadow session: ')+(data.progress_percent!=null?(' '+data.progress_percent+'%'):''));
     return;
   }
+  // P2P-wire: demo.runner.* belongs to a workflow's canonical demo session.
+  if(type.startsWith('demo.runner.') && CURRENT==='workflow'){
+    if(['demo.runner.completed','demo.runner.failed','demo.runner.locked'].includes(type)) wfDemoReport();
+    $('wf-demo-status') && ($('wf-demo-status').textContent=type.replace('demo.runner.','demo session: '));
+    return;
+  }
   if(!['experiments','carry','overview'].includes(CURRENT) || RUNNER_REFRESH_PENDING) return;
   RUNNER_REFRESH_PENDING=true;
   setTimeout(()=>{ RUNNER_REFRESH_PENDING=false; loadPage(CURRENT).catch(()=>{}); },200);
@@ -806,6 +816,28 @@ async function wfDemoReadiness(){
     el.innerHTML='Demo (Bybit demo · test orders only): '+(j.demo_locked?'<span class="neg">LOCKED</span>':'<span class="pos">gates pass</span>')
       +' · mainnet <span class="pos">never</span>'
       +(g.blockers&&g.blockers.length?' · <span class="neg">'+g.blockers.join(', ')+'</span>':'');
+  }catch(e){}
+  wfDemoReport();
+}
+async function wfDemoSession(){
+  const st=$('wf-demo-status'); if(!WF_RUN){ st.textContent='no run selected'; return; }
+  st.textContent='launching demo session (dry-run)…';
+  try{
+    const r=await fetch('/api/research/workflows/'+WF_RUN+'/demo-session',{method:'POST'});  // no ?place -> dry-run
+    const j=await r.json();
+    if(!j.started){ st.textContent='not started: '+(j.reason||r.status); return; }
+    st.innerHTML='session <code>'+(j.session_id||'').slice(0,8)+'</code> · place_effective '+(j.place_effective?'<span class="neg">YES</span>':'<span class="pos">dry-run</span>')+' · demo <span class="pos">'+(j.gates_allowed?'gates pass':'locked')+'</span> · mainnet <span class="pos">never</span>';
+  }catch(e){ st.textContent='demo session failed: '+e; }
+}
+async function wfDemoReport(){
+  const el=$('wf-demo-report'); if(!el||!WF_RUN) return;
+  try{
+    const j=await get('/api/research/workflows/'+WF_RUN+'/demo-session');
+    if(!j.available){ el.textContent=''; return; }
+    const r=j.report||{}, res=r.result||{};
+    el.innerHTML='Demo session ('+r.trading_mode+' · demo <span class="pos">'+(r.demo_enabled?'ON':'locked')+'</span>): selected '+r.candidates_selected
+      +' · placed '+(res.placed!=null?res.placed:'—')+' · place_effective '+(r.place_effective?'<span class="neg">YES</span>':'<span class="pos">dry-run</span>')
+      +(r.gate_blockers&&r.gate_blockers.length?' · <span class="neg">'+r.gate_blockers.join(', ')+'</span>':'');
   }catch(e){}
 }
 async function wfPreflight(){

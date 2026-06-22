@@ -16,15 +16,11 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from crypto_trading_bot.alpha import PRODUCTION_MODULES
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
-from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
-from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner
-from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
+from crypto_trading_bot.research.canonical_pipeline import selected_candidates
 from crypto_trading_bot.research.event_sink import EventSink
-from crypto_trading_bot.research.steps import _manager, _WarmupOnly
-from crypto_trading_bot.signals.candidates import CandidateSignal, SelectionStatus
+from crypto_trading_bot.signals.candidates import CandidateSignal
 
 _MAX_INTENTS_PERSISTED = 200  # sample kept in the report; the count is exact
 
@@ -76,36 +72,13 @@ def run_shadow_session(
 ) -> ShadowSessionResult:
     """Generate validated theoretical order intents over the frozen universe (no fills, no PnL)."""
     created = datetime.now(UTC).isoformat()
-    disabled = set(disabled_symbols)
-    excluded = sorted(s for s in candles_by_symbol if s in disabled)
-    in_scope = {s: c for s, c in candles_by_symbol.items() if s not in disabled and c}
+    in_scope_count = len(
+        [s for s, c in candles_by_symbol.items() if s not in set(disabled_symbols) and c]
+    )
     _emit(event_sink, "started", session_id,
-          message=f"shadow session · {len(in_scope)} symbols in scope")
+          message=f"shadow session · {in_scope_count} symbols in scope")
 
     warnings: list[str] = []
-    if not in_scope:
-        warnings.append("no_symbols_in_scope_after_health_gating")
-        result = ShadowSessionResult(
-            session_id=session_id, created_at=created, universe_id=universe_id,
-            trading_mode=TradingMode.shadow.value, symbols_total=len(candles_by_symbol),
-            symbols_in_scope=0, health_excluded_symbols=excluded, shadow_signals=0,
-            valid_intents=0, invalid_intents=0, intents=[], warnings=warnings,
-        )
-        _emit(event_sink, "completed", session_id, progress_percent=100,
-              summary={"shadow_signals": 0})
-        return result
-
-    sink = ListCandidateSink()
-    runner = PortfolioPaperRunner(
-        manager=_manager(list(in_scope)),
-        strategies={s: _WarmupOnly() for s in in_scope},
-        trading_mode=TradingMode.backtest,  # canonical pipeline drives selection; we emit intents
-        market_context_symbols=(),
-        regime_router=RegimeRouterV2(),
-        alpha_modules=PRODUCTION_MODULES,
-        candidate_sink=sink,
-    )
-
     last_pct = [-1]
 
     def _progress(frac: float) -> None:
@@ -117,14 +90,28 @@ def run_shadow_session(
             _emit(event_sink, "progress", session_id, progress_percent=pct,
                   message="shadow decision loop")
 
-    runner.run_multi_timeframe(in_scope, progress_cb=_progress)
-    selected = sink.by_status(SelectionStatus.selected.value)
+    selected, excluded = selected_candidates(
+        candles_by_symbol, disabled_symbols=disabled_symbols, progress_cb=_progress
+    )
+    symbols_in_scope = len(candles_by_symbol) - len(excluded)
+    if symbols_in_scope == 0:
+        warnings.append("no_symbols_in_scope_after_health_gating")
+        result = ShadowSessionResult(
+            session_id=session_id, created_at=created, universe_id=universe_id,
+            trading_mode=TradingMode.shadow.value, symbols_total=len(candles_by_symbol),
+            symbols_in_scope=0, health_excluded_symbols=excluded, shadow_signals=0,
+            valid_intents=0, invalid_intents=0, intents=[], warnings=warnings,
+        )
+        _emit(event_sink, "completed", session_id, progress_percent=100,
+              summary={"shadow_signals": 0})
+        return result
+
     intents = [_to_intent(c) for c in selected]
     valid = sum(1 for c in selected if _intent_valid(c))
     result = ShadowSessionResult(
         session_id=session_id, created_at=created, universe_id=universe_id,
         trading_mode=TradingMode.shadow.value, symbols_total=len(candles_by_symbol),
-        symbols_in_scope=len(in_scope), health_excluded_symbols=excluded,
+        symbols_in_scope=symbols_in_scope, health_excluded_symbols=excluded,
         shadow_signals=len(selected), valid_intents=valid,
         invalid_intents=len(selected) - valid, intents=intents[:_MAX_INTENTS_PERSISTED],
         warnings=warnings,
