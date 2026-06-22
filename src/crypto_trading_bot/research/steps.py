@@ -577,7 +577,7 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
     symbols = list(candles)
     sink = ListCandidateSink()
     runner = PortfolioPaperRunner(
-        manager=_manager(symbols), strategies={s: _WarmupOnly() for s in symbols},
+        manager=build_research_manager(symbols), strategies={s: _WarmupOnly() for s in symbols},
         trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
     )
@@ -776,11 +776,18 @@ def execute(
 
 
 # --------------------------------------------------------------- helpers
-def _manager(symbols: list[str]) -> PortfolioRiskManager:
+def build_research_manager(
+    symbols: list[str], mode: TradingMode = TradingMode.backtest
+) -> PortfolioRiskManager:
+    """The single permissive research portfolio-risk manager builder (backtest/paper/demo).
+
+    Its registry allows exactly ``mode`` for each symbol, so the manager's mode check lines up with
+    whichever runner mode the caller uses (candidate-gen/backtest, paper, shadow, or bybit_demo).
+    """
     from dataclasses import replace
 
     reg = build_symbol_registry(symbols=symbols)
-    modes = frozenset({TradingMode.backtest})
+    modes = frozenset({mode})
     for s in symbols:
         cfg = reg.get(s)
         if cfg is not None:

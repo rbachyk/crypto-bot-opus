@@ -7,7 +7,6 @@ disabled by default, dry-run is the default even when gated, and mainnet is neve
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -18,10 +17,8 @@ from crypto_trading_bot.domain.enums import Environment, PositionSide, TradingMo
 from crypto_trading_bot.execution.canonical_demo_runner import CanonicalDemoRunner
 from crypto_trading_bot.execution.demo_execution_adapter import FakeDemoExecutionAdapter
 from crypto_trading_bot.execution.demo_gates import DemoGateResult, evaluate_demo_gates
-from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
-from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
-from crypto_trading_bot.risk.config import RiskConfig
-from crypto_trading_bot.risk.engine import RiskEngine
+from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskManager
+from crypto_trading_bot.research.steps import build_research_manager
 from crypto_trading_bot.risk.models import AccountState
 from crypto_trading_bot.safety.ownership import OrderOwnershipError
 from crypto_trading_bot.signals.candidates import CandidateSignal, ScoreComponents
@@ -49,19 +46,7 @@ def _candidate(symbol: str = "BTCUSDT", direction: SignalType = SignalType.long)
 
 
 def _demo_manager(symbols: list[str]) -> PortfolioRiskManager:
-    reg = build_symbol_registry(symbols=symbols)
-    modes = frozenset({TradingMode.bybit_demo})
-    for s in symbols:
-        cfg = reg.get(s)
-        if cfg is not None:
-            reg.upsert(replace(cfg, enabled=True, allowed_trading_modes=modes))
-    return PortfolioRiskManager(
-        reg, engine=RiskEngine(RiskConfig(max_open_positions=9)),
-        config=PortfolioRiskConfig(
-            max_total_positions=9, max_total_open_positions=9,
-            max_total_risk_pct=_D("9"), max_correlated_risk_pct=_D("9"),
-        ),
-    )
+    return build_research_manager(symbols, TradingMode.bybit_demo)
 
 
 def _runner(*, gates: DemoGateResult | None = None, place: bool = False, event_sink=None):  # type: ignore[no-untyped-def]

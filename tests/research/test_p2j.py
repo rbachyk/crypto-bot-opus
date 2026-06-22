@@ -20,7 +20,7 @@ from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import MLScorer, PortfolioPaperRunner
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
-from crypto_trading_bot.research.steps import _manager, _WarmupOnly
+from crypto_trading_bot.research.steps import _WarmupOnly, build_research_manager
 from crypto_trading_bot.scoring.hybrid_score import MLScores
 from crypto_trading_bot.scoring.rules_score import ScoreComponents
 from crypto_trading_bot.signals.candidates import (
@@ -64,7 +64,7 @@ def _candles() -> dict[str, list[Kline]]:
 def _runner(sink: ListCandidateSink, *, ml_scorer: MLScorer | None = None) -> PortfolioPaperRunner:
     syms = ["AAAUSDT", "BBBUSDT", "CCCUSDT"]
     return PortfolioPaperRunner(
-        manager=_manager(syms), strategies={s: _WarmupOnly() for s in syms},
+        manager=build_research_manager(syms), strategies={s: _WarmupOnly() for s in syms},
         trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES, ml_scorer=ml_scorer,
     )

@@ -27,10 +27,7 @@ from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research import historical as hist
 from crypto_trading_bot.research import ops
 from crypto_trading_bot.research import workflow as wf
-from crypto_trading_bot.research.canonical_pipeline import (
-    build_research_manager,
-    selected_candidates,
-)
+from crypto_trading_bot.research.canonical_pipeline import selected_candidates
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.executor import JobActiveError, ResearchJobExecutor
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
@@ -52,6 +49,7 @@ from crypto_trading_bot.research.shadow_session import run_shadow_session
 from crypto_trading_bot.research.steps import (
     StepContext,
     StepResult,
+    build_research_manager,
     dry_run_candidate_generation,
     effective_historical_data_path,
     execute,

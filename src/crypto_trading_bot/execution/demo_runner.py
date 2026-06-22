@@ -1,5 +1,14 @@
 """Directional **demo** execution runner — strategy → risk → real Bybit-demo orders.
 
+.. deprecated::
+    Superseded by the **canonical** demo path
+    :class:`~crypto_trading_bot.execution.canonical_demo_runner.CanonicalDemoRunner`
+    (candidate → :class:`PortfolioRiskManager` → demo adapter), reached via the dashboard
+    ``/demo-session`` endpoint. This single-symbol ``strategy.evaluate`` → ``RiskEngine`` runner is
+    kept only for the standalone ``scripts/run_demo.py`` loop; both now honour the
+    ``ENABLE_DEMO_TRADING`` master switch (placement degrades to dry-run when it is off). Prefer the
+    canonical path for new work.
+
 The live counterpart of the paper :class:`~crypto_trading_bot.execution.runner.TradingRunner`: each
 ``step`` evaluates the strategy on the latest history, lets the **deterministic risk engine** size
 or reject the entry, and (if approved) places a **real demo order** via

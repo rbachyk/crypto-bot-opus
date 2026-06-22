@@ -11,43 +11,17 @@ backtest mode to drive selection); each caller applies its own execution semanti
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import replace
-from decimal import Decimal
 
 from crypto_trading_bot.alpha import PRODUCTION_MODULES
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner
-from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
-from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
-from crypto_trading_bot.research.steps import _manager, _WarmupOnly
-from crypto_trading_bot.risk.config import RiskConfig
-from crypto_trading_bot.risk.engine import RiskEngine
+from crypto_trading_bot.research.steps import _WarmupOnly, build_research_manager
 from crypto_trading_bot.signals.candidates import CandidateSignal, SelectionStatus
 
-
-def build_research_manager(
-    symbols: Sequence[str], mode: TradingMode
-) -> PortfolioRiskManager:
-    """A permissive research portfolio-risk manager whose registry allows ``mode`` (P2P-wire).
-
-    The single mode-parametrised builder behind the backtest/paper/demo research paths.
-    """
-    reg = build_symbol_registry(symbols=list(symbols))
-    modes = frozenset({mode})
-    for s in symbols:
-        cfg = reg.get(s)
-        if cfg is not None:
-            reg.upsert(replace(cfg, enabled=True, allowed_trading_modes=modes))
-    return PortfolioRiskManager(
-        reg, engine=RiskEngine(RiskConfig(max_open_positions=9)),
-        config=PortfolioRiskConfig(
-            max_total_positions=9, max_total_open_positions=9,
-            max_total_risk_pct=Decimal("9"), max_correlated_risk_pct=Decimal("9"),
-        ),
-    )
+__all__ = ["build_research_manager", "selected_candidates"]
 
 
 def selected_candidates(
@@ -69,7 +43,7 @@ def selected_candidates(
 
     sink = ListCandidateSink()
     runner = PortfolioPaperRunner(
-        manager=_manager(list(in_scope)),
+        manager=build_research_manager(list(in_scope)),
         strategies={s: _WarmupOnly() for s in in_scope},
         trading_mode=TradingMode.backtest,
         market_context_symbols=(),

@@ -15,7 +15,7 @@ summarises the result + emits ``paper.runner.*`` events.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -25,13 +25,9 @@ from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner
-from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
-from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.research.event_sink import EventSink
-from crypto_trading_bot.research.steps import _WarmupOnly
-from crypto_trading_bot.risk.config import RiskConfig
-from crypto_trading_bot.risk.engine import RiskEngine
+from crypto_trading_bot.research.steps import _WarmupOnly, build_research_manager
 from crypto_trading_bot.signals.candidates import CandidateSignal, SelectionStatus
 
 _D = Decimal
@@ -112,7 +108,7 @@ def run_paper_session(
 
     sink = ListCandidateSink()
     runner = PortfolioPaperRunner(
-        manager=_paper_manager(list(enabled)),
+        manager=build_research_manager(list(enabled), TradingMode.paper),
         strategies={s: _WarmupOnly() for s in enabled},
         trading_mode=TradingMode.paper,
         starting_equity=starting_equity,
@@ -161,23 +157,6 @@ def _empty_result(
         trading_mode=TradingMode.paper.value, symbols_total=total, symbols_traded=0,
         health_excluded_symbols=excluded, opened=0, closed=0, trade_count=0,
         metrics=metrics.to_dict(), run={}, warnings=warnings,
-    )
-
-
-def _paper_manager(symbols: list[str]) -> PortfolioRiskManager:
-    """Risk manager whose registry allows TradingMode.paper (mirrors the research backtest one)."""
-    reg = build_symbol_registry(symbols=symbols)
-    modes = frozenset({TradingMode.paper})
-    for s in symbols:
-        cfg = reg.get(s)
-        if cfg is not None:
-            reg.upsert(replace(cfg, enabled=True, allowed_trading_modes=modes))
-    return PortfolioRiskManager(
-        reg, engine=RiskEngine(RiskConfig(max_open_positions=9)),
-        config=PortfolioRiskConfig(
-            max_total_positions=9, max_total_open_positions=9,
-            max_total_risk_pct=_D("9"), max_correlated_risk_pct=_D("9"),
-        ),
     )
 
 
