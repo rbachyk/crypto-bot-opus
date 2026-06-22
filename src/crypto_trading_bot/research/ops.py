@@ -34,7 +34,11 @@ _FAIL_ARTIFACT: dict[WorkflowStep, str] = {
     WorkflowStep.threshold_diagnostics: "threshold_diagnostics.json",
     WorkflowStep.ml_readiness_gate: "ml_readiness_report.json",
 }
-_IMPLEMENTED_ORDER = tuple(s for s in ORDER if s in IMPLEMENTED_STEPS)
+# The linear chain to ML readiness. ML_TRAINING is implemented but gated by ml_ready + gate_a, so
+# it is recommended only after those checks below, never as "the next unfinished step".
+_IMPLEMENTED_ORDER = tuple(
+    s for s in ORDER if s in IMPLEMENTED_STEPS and s != WorkflowStep.ml_training
+)
 
 
 def _action(action: str, detail: str, target: str | None = None) -> dict[str, str | None]:
@@ -88,7 +92,12 @@ def recommended_next_action(
             "ml_locked",
             "Inspect ml_readiness_report.json - ML training remains locked until ml_ready is true.",
         )
+    # Gate A passed AND the dataset is ready -> ML training (R6) can run (or is done).
+    if run.steps[WorkflowStep.ml_training].status == StepStatus.passed:
+        return _action(
+            "ml_training_complete",
+            "ML training complete - the signal-quality model is trained and ranks candidates only.",
+        )
     return _action(
-        "ml_unlockable_next_phase",
-        "Gate A passed and ML is ready - ML training can be unlocked in the next phase.",
+        "run_step", "Run Train ML (offline signal-quality model).", WorkflowStep.ml_training.value
     )

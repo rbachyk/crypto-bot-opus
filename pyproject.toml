@@ -19,6 +19,9 @@ dependencies = [
     "uvicorn[standard]>=0.29",
     "bcrypt>=4.1",
     "jinja2>=3.1",
+    # ML signal-quality scorer (CLAUDE.md §4/§12) — offline candidate-quality models only.
+    "scikit-learn>=1.4",
+    "numpy>=1.26",
 ]
 
 [project.optional-dependencies]
@@ -82,3 +85,8 @@ warn_redundant_casts = true
 warn_unused_ignores = true
 check_untyped_defs = true
 files = ["src", "tests"]
+
+# scikit-learn ships no type stubs (CLAUDE.md §12 ML signal-quality model).
+[[tool.mypy.overrides]]
+module = ["sklearn.*"]
+ignore_missing_imports = true

@@ -88,6 +88,9 @@ IMPLEMENTED_STEPS: frozenset[WorkflowStep] = frozenset(
         WorkflowStep.dataset_evidence_gate,
         WorkflowStep.threshold_diagnostics,
         WorkflowStep.ml_readiness_gate,
+        # R6 (P2Q): offline ML signal-quality training. Still gated behind ml_ready + gate_a_passed
+        # (see blocked_reason); the model only ranks candidates, never trades.
+        WorkflowStep.ml_training,
     }
 )
 
@@ -188,7 +191,7 @@ _ACTION_LABELS: dict[WorkflowStep, str] = {
     WorkflowStep.dataset_evidence_gate: "Run evidence gate",
     WorkflowStep.threshold_diagnostics: "Run threshold diagnostics",
     WorkflowStep.ml_readiness_gate: "Check ML readiness",
-    WorkflowStep.ml_training: "Train ML (locked)",
+    WorkflowStep.ml_training: "Train ML",
     WorkflowStep.backtest_gate: "Backtest promotion (locked)",
     WorkflowStep.paper_gate: "Paper gate (locked)",
     WorkflowStep.demo_gate: "Demo gate (locked)",

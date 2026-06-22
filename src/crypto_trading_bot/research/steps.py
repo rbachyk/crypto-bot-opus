@@ -31,6 +31,12 @@ from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner, PortfolioRunResult
 from crypto_trading_bot.logging_config import get_logger
 from crypto_trading_bot.ml.candidate_dataset import candidate_to_event
+from crypto_trading_bot.ml.signal_quality import (
+    FEATURE_SET_VERSION,
+    MODEL_VERSION,
+    SIGNAL_QUALITY_FEATURES,
+    SignalQualityModel,
+)
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
@@ -56,6 +62,7 @@ from crypto_trading_bot.scoring.diagnostics import (
     timeframe_data_quality,
     validate_outcome_labels,
 )
+from crypto_trading_bot.scoring.hybrid_score import ml_score
 from crypto_trading_bot.signals.candidates import SelectionStatus
 from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
 
@@ -744,6 +751,109 @@ def step_ml_readiness_gate(run: WorkflowRun, ctx: StepContext, prog: Progress) -
     )
 
 
+ML_TRAIN_MIN_LABELED_ROWS = 300  # Gate A requires >= 300 executed/OOS; mirror it for training
+_ML_WALK_FORWARD_TRAIN_FRACTION = 0.7
+
+
+def step_ml_training(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    """Train the offline ML signal-quality model on candidate snapshots (CLAUDE.md §12, R6).
+
+    Gated (defence in depth; the workflow also locks this): runs only when Gate A passed AND the
+    readiness gate reported ml_ready. Walk-forward by time (train earlier, validate later) and pass
+    only if the model's ml_score is monotone OOS - the top score bucket's average realised R must
+    beat the bottom's. The model NEVER trades and cannot bypass the rules/risk gates.
+    """
+    prog(5, "checking ML gate")
+    if not run.gate_results.get("gate_a_passed", False):
+        return StepResult(passed=False, error="requires_gate_a_passed")
+    if not run.gate_results.get("ml_ready", False):
+        return StepResult(passed=False, error="requires_ml_ready_true")
+    csv_path = ctx.artifacts_dir / run.run_id / "candidate_events.csv"
+    if not csv_path.is_file():
+        return StepResult(passed=False, error="candidate_events_csv_missing")
+
+    prog(20, "loading labelled candidate snapshots")
+    with csv_path.open() as fh:
+        rows = list(csv.DictReader(fh))
+    labelled = [r for r in rows if (r.get("outcome_R") or "") != ""]
+    if len(labelled) < ML_TRAIN_MIN_LABELED_ROWS:
+        return StepResult(
+            passed=False, error="insufficient_labeled_rows",
+            summary={"labeled_rows": len(labelled), "required": ML_TRAIN_MIN_LABELED_ROWS},
+        )
+    header = set(rows[0].keys()) if rows else set()
+    features = tuple(f for f in SIGNAL_QUALITY_FEATURES if f in header)
+    labelled.sort(key=lambda r: r.get("timestamp", ""))
+    cut = int(len(labelled) * _ML_WALK_FORWARD_TRAIN_FRACTION)
+    train_rows, val_rows = labelled[:cut], labelled[cut:]
+
+    prog(45, "training signal-quality model (walk-forward)")
+    model = SignalQualityModel.train(train_rows, features=features)
+    prog(80, "out-of-sample score-bucket evaluation")
+    buckets = _ml_oos_buckets(model, val_rows)
+    ordered = _buckets_monotone(buckets)
+
+    run_dir = ctx.artifacts_dir / run.run_id
+    model.save(run_dir / "signal_quality_model.pkl")
+    report = {
+        "model_version": MODEL_VERSION, "feature_set_version": FEATURE_SET_VERSION,
+        "features_used": list(features), "labeled_rows": len(labelled),
+        "n_train": len(train_rows), "n_validation": len(val_rows),
+        "oos_score_buckets": buckets, "oos_score_buckets_ordered": ordered,
+        "ml_never_trades": True, "ml_cannot_bypass_rules_gate": True,
+    }
+    name = _write_json(ctx, run, "ml_training_report.json", report)
+    prog(100, "done")
+    return StepResult(
+        passed=ordered,
+        summary={
+            "n_train": len(train_rows), "n_validation": len(val_rows),
+            "oos_score_buckets_ordered": ordered,
+        },
+        artifacts={"ml_training_report": name, "signal_quality_model": "signal_quality_model.pkl"},
+        gate_results={"ml_trained": ordered, "ml_oos_score_buckets_ordered": ordered},
+        error=None if ordered else "oos_score_buckets_not_ordered",
+    )
+
+
+def _ml_oos_buckets(model: SignalQualityModel, rows: list[dict[str, str]]) -> dict[str, object]:
+    """Validation rows split into low/mid/high by predicted ml_score, with each bucket's avg R."""
+    scored: list[tuple[float, float]] = []
+    for r in rows:
+        outcome = _to_float(r.get("outcome_R"))
+        if outcome is None:
+            continue
+        s = float(ml_score(model.predict(r)))
+        scored.append((s, outcome))
+    if len(scored) < 3:
+        return {"low": None, "mid": None, "high": None, "n": len(scored)}
+    scored.sort(key=lambda t: t[0])
+    third = len(scored) // 3
+    low, high = scored[:third], scored[-third:]
+    mid = scored[third:-third] if len(scored) > 2 * third else []
+    return {
+        "low": _avg_r(low), "mid": _avg_r(mid), "high": _avg_r(high), "n": len(scored),
+    }
+
+
+def _buckets_monotone(buckets: dict[str, object]) -> bool:
+    high, low = buckets.get("high"), buckets.get("low")
+    return isinstance(high, int | float) and isinstance(low, int | float) and high >= low
+
+
+def _avg_r(pairs: list[tuple[float, float]]) -> float | None:
+    return round(sum(p[1] for p in pairs) / len(pairs), 6) if pairs else None
+
+
+def _to_float(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
 EXECUTORS = {
     WorkflowStep.symbol_discovery: step_symbol_discovery,
     WorkflowStep.symbol_selection: step_symbol_selection,
@@ -756,6 +866,7 @@ EXECUTORS = {
     WorkflowStep.dataset_evidence_gate: step_dataset_evidence_gate,
     WorkflowStep.threshold_diagnostics: step_threshold_diagnostics,
     WorkflowStep.ml_readiness_gate: step_ml_readiness_gate,
+    WorkflowStep.ml_training: step_ml_training,
 }
 
 
@@ -899,7 +1010,12 @@ def _date_range_days(run: WorkflowRun, candles_1m: dict[str, list[Kline]]) -> fl
 
 _CSV_COLUMNS = [
     "candidate_id", "timestamp", "symbol", "strategy_module", "direction", "active_regime",
-    "regime_confidence", "rules_score", "hybrid_score", "setup_quality", "selection_status",
+    "regime_confidence", "rules_score", "hybrid_score", "setup_quality",
+    # ML signal-quality numeric features (CLAUDE.md §12) so ML_TRAINING has the full snapshot.
+    "risk_R", "rr_planned", "trend_score", "range_score", "breakout_score", "chop_score",
+    "relative_strength_rank_1h", "relative_strength_rank_4h", "volume_rank", "liquidity_rank",
+    "volatility_percentile",
+    "selection_status",
     "selected_for_execution", "hard_rejection_reason", "outcome_R", "positive_R", "hit_stop_first",
     "time_to_exit",
 ]
