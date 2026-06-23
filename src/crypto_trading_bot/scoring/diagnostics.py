@@ -218,14 +218,21 @@ def validate_outcome_labels(
     an outcome.
     """
     selected_ids = {c.candidate_id for c in candidates if _selected(c)}
-    rejected_ids = {
-        c.candidate_id for c in candidates if c.selection_status.startswith("rejected")
+    # CLAUDE.md §11-§12: every valid candidate is independently labelled for the unbiased dataset,
+    # so a label on a non-selected (rules/score/portfolio-filtered or lower-ranked) candidate is
+    # EXPECTED, not leakage. The only genuine leak is a label on a HARD-GATE-rejected candidate -
+    # one whose setup was invalid (missing stop, non-tradeable regime, stale data) and so can never
+    # be a real trade. (Future-info leakage is prevented structurally: labels use forward candles
+    # strictly after the decision bar.)
+    hard_rejected_ids = {
+        c.candidate_id for c in candidates
+        if c.selection_status == "rejected_hard_gate" or c.hard_rejection_reason
     }
     labeled_ids = set(outcomes)
-    rejected_marked_executed = sorted(labeled_ids & rejected_ids)
+    rejected_marked_executed = sorted(labeled_ids & hard_rejected_ids)
     labels_from_non_selected = sorted(labeled_ids - selected_ids)
     executed_selected = sorted(selected_ids & labeled_ids)
-    leakage_ok = not rejected_marked_executed and not labels_from_non_selected
+    leakage_ok = not rejected_marked_executed
     return {
         "selected_candidates": len(selected_ids),
         "executed_selected_candidates": len(executed_selected),

@@ -30,7 +30,10 @@ from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner, PortfolioRunResult
 from crypto_trading_bot.logging_config import get_logger
-from crypto_trading_bot.ml.candidate_dataset import candidate_to_event
+from crypto_trading_bot.ml.candidate_dataset import (
+    candidate_to_event,
+    simulate_candidate_outcome,
+)
 from crypto_trading_bot.ml.signal_quality import (
     FEATURE_SET_VERSION,
     MODEL_VERSION,
@@ -588,17 +591,25 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
         trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
         regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
     )
-    # Map the runner's 0..1 progress onto 20-90% (prog() raises StepCancelledError on cancel).
+    # Map the runner's 0..1 progress onto 20-85% (prog() raises StepCancelledError on cancel).
     run_result = runner.run_multi_timeframe(
         candles,
-        progress_cb=lambda frac: prog(20 + int(frac * 70), "processing symbols/time windows"),
+        progress_cb=lambda frac: prog(20 + int(frac * 65), "processing symbols/time windows"),
     )
+
+    # The runner only labels EXECUTED candidates (those it opened). For an UNBIASED ML dataset
+    # (CLAUDE.md §11-§12) every candidate must be labelled by independently simulating it on its own
+    # forward candles - otherwise training sees only the tiny, selection-biased executed subset and
+    # has far too few rows. Capture the executed set first so the Gate-A metric stays honest.
+    prog(88, "labelling all candidates (independent simulation)")
+    executed_ids = set(sink.outcomes)
+    _label_all_candidates(sink, candles)
 
     prog(95, "writing candidate_events.csv")
     run_dir = ctx.artifacts_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     _export_csv(sink, run_dir / "candidate_events.csv")
-    report = _build_report(run, sink, candles, run_result)
+    report = _build_report(run, sink, candles, run_result, executed_ids=executed_ids)
     _write_json(ctx, run, _REPORT_FILE, report)
     prog(100, "done")
     return StepResult(
@@ -917,11 +928,19 @@ def _build_report(
     sink: ListCandidateSink,
     candles_1m: dict[str, list[Kline]],
     run_result: PortfolioRunResult | None = None,
+    *,
+    executed_ids: set[str] | None = None,
 ) -> dict[str, object]:
     recorded = sink.recorded
     outcomes = sink.outcomes
     selected = [c for c in recorded if c.selection_status == SelectionStatus.selected.value]
-    executed = [c for c in selected if c.candidate_id in outcomes]
+    # "Executed" = candidates the runner actually opened (Gate-A evidence). After independent
+    # labelling every candidate has an outcome, so this must use the captured executed set, not
+    # mere presence of a label. Falls back to label-presence when not provided (older callers).
+    if executed_ids is not None:
+        executed = [c for c in selected if c.candidate_id in executed_ids]
+    else:
+        executed = [c for c in selected if c.candidate_id in outcomes]
     score_report = score_bucket_report(recorded)
     labels = validate_outcome_labels(recorded, outcomes)
     eligible_symbols = run.universe_size if run.input_data_path else len(candles_1m)
@@ -1019,6 +1038,34 @@ _CSV_COLUMNS = [
     "selected_for_execution", "hard_rejection_reason", "outcome_R", "positive_R", "hit_stop_first",
     "time_to_exit",
 ]
+
+
+def _label_all_candidates(
+    sink: ListCandidateSink, candles_by_symbol: dict[str, list[Kline]]
+) -> None:
+    """Independently label EVERY recorded candidate that still lacks an outcome (CLAUDE.md §11-§12).
+
+    Each candidate is simulated on its own symbol's candles strictly after its decision bar
+    (next-bar fill, conservative broker), so non-executed candidates are labelled too - removing the
+    executed-only selection bias and giving ML training the full unbiased dataset. The runner's real
+    executed outcomes are kept as-is.
+    """
+    for candidate in sink.recorded:
+        if candidate.candidate_id in sink.outcomes:
+            continue  # keep the runner's realised outcome for an actually-executed candidate
+        # Never label an invalid (hard-gate-rejected) candidate - it could never be a real trade.
+        if (
+            candidate.selection_status == SelectionStatus.rejected_hard_gate.value
+            or candidate.hard_rejection_reason
+        ):
+            continue
+        forward = [
+            k for k in candles_by_symbol.get(candidate.symbol, ())
+            if k.open_time > candidate.timestamp
+        ]
+        outcome = simulate_candidate_outcome(candidate, forward)
+        if outcome is not None:
+            sink.update_outcome(candidate.candidate_id, outcome)
 
 
 def _export_csv(sink: ListCandidateSink, path: Path) -> None:
