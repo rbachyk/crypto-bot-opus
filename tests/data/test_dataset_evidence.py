@@ -61,16 +61,24 @@ def test_executed_selected_candidates_receive_labels() -> None:
     assert report["label_leakage_check_passed"] is True
 
 
-def test_rejected_candidates_are_not_marked_executed() -> None:
+def test_context_rejected_candidate_with_a_stop_may_be_labelled() -> None:
+    # CLAUDE.md §11: non-selected/context-rejected candidates ARE labelled (unbiased dataset). A
+    # hard-gate candidate that still has valid geometry carrying an independent label isn't leakage.
     cands = [
         _cand("s1", final="0.70", status=SelectionStatus.selected),
         _cand("r1", final="0.30", status=SelectionStatus.rejected_hard_gate, reason="x"),
     ]
-    # A rejected candidate carrying an outcome is a leakage/logic error -> flagged, check fails.
-    bad = {"s1": _outcome("1.0"), "r1": _outcome("2.0")}
-    report = validate_outcome_labels(cands, bad)
-    assert report["rejected_marked_executed"] == ["r1"]
+    report = validate_outcome_labels(cands, {"s1": _outcome("1.0"), "r1": _outcome("2.0")})
+    assert report["label_leakage_check_passed"] is True
+
+
+def test_labelled_candidate_without_a_stop_is_flagged() -> None:
+    # The genuine leak: an outcome attributed to a candidate that has no stop (could never trade).
+    c = _cand("s1", final="0.70", status=SelectionStatus.selected)
+    c.stop_loss = None
+    report = validate_outcome_labels([c], {"s1": _outcome("1.0")})
     assert report["label_leakage_check_passed"] is False
+    assert report["labels_without_geometry"] == ["s1"]
 
 
 # --- outcome bucket diagnostics ---------------------------------------------

@@ -25,6 +25,9 @@ from typing import Any
 
 from crypto_trading_bot.backtest.multi_symbol import run_multi_symbol_oos
 from crypto_trading_bot.config.settings import Settings
+from crypto_trading_bot.dashboard.events import (
+    emit_backtest_runner_event as _emit_runner,
+)
 from crypto_trading_bot.data.carry_fetch import fetch_all_klines
 from crypto_trading_bot.db.base import utcnow
 from crypto_trading_bot.db.repositories import (
@@ -163,12 +166,6 @@ def backtest_portfolio_manager(symbols: list[str]) -> PortfolioRiskManager:
             max_correlated_risk_pct=Decimal("999"),
         ),
     )
-
-
-def _emit_runner(sink: EventSink | None, action: str, run_id: str, **extra: object) -> None:
-    """Publish a backtest.runner.* event (P2L). No-op without a sink; never raises to the caller."""
-    if sink is not None:
-        sink.emit(f"backtest.runner.{action}", runner_id=run_id, **extra)
 
 
 def execute_strategy_experiment(

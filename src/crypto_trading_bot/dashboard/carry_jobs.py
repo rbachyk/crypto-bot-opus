@@ -19,6 +19,9 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 from crypto_trading_bot.config.settings import Settings
+from crypto_trading_bot.dashboard.events import (
+    emit_backtest_runner_event as _emit_runner,
+)
 from crypto_trading_bot.data.carry_fetch import fetch_all_funding, fetch_all_klines
 from crypto_trading_bot.db.base import utcnow
 from crypto_trading_bot.db.repositories import CarryRunRepository
@@ -85,12 +88,6 @@ def default_carry_fetch(
         perp.close()
         spot.close()
     return rates, perp_k, spot_k
-
-
-def _emit_runner(sink: EventSink | None, action: str, run_id: str, **extra: object) -> None:
-    """Publish a backtest.runner.* event for a carry run (P2L). No-op without a sink."""
-    if sink is not None:
-        sink.emit(f"backtest.runner.{action}", runner_id=run_id, **extra)
 
 
 def execute_carry_run(
@@ -175,11 +172,14 @@ class CarryRunScheduler:
 
     def __init__(
         self, *, fetch: CarryFetch = default_carry_fetch, inline: bool = False,
-        event_sink: EventSink | None = None,
+        event_sink: EventSink | None = None, max_concurrent: int = 2,
     ) -> None:
         self.fetch = fetch
         self.inline = inline
         self.events = event_sink
+        # Cap concurrent carry runs so a burst of POST /carry/run can't fan out unbounded CPU-bound
+        # backtests + network fetches; excess runs block on the semaphore rather than all executing.
+        self._slots = threading.Semaphore(max(1, max_concurrent))
 
     def set_event_sink(self, sink: EventSink) -> None:
         """Attach the shared event bus after construction (the app owns the single bus)."""
@@ -189,10 +189,11 @@ class CarryRunScheduler:
         self, *, database: Database, settings: Settings, run_id: str, params: CarryRunParams
     ) -> None:
         def _work() -> None:
-            execute_carry_run(
-                database, settings, run_id=run_id, params=params, fetch=self.fetch,
-                event_sink=self.events,
-            )
+            with self._slots:
+                execute_carry_run(
+                    database, settings, run_id=run_id, params=params, fetch=self.fetch,
+                    event_sink=self.events,
+                )
 
         if self.inline:
             _work()

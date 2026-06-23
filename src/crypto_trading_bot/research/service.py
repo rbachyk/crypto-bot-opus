@@ -845,8 +845,9 @@ class ResearchWorkflowService:
                 )
                 manager = build_research_manager(symbols or ["BTCUSDT"], TradingMode.bybit_demo)
                 runner = CanonicalDemoRunner(
+                    # place_effective = place AND gates.allowed: never send unless both hold.
                     adapter=adapter, manager=manager, gates=demo_gates,
-                    order_prefix="CBOT_OPUS", event_sink=self.events, place=place,
+                    order_prefix="CBOT_OPUS", event_sink=self.events, place=place_effective,
                 )
                 outcome = runner.run(selected, account=AccountState.fresh(starting_equity))
                 report = {
@@ -928,7 +929,11 @@ class ResearchWorkflowService:
     def _write_artifact_json(self, run_id: str, name: str, payload: object) -> None:
         path = safe_artifact_path(self.artifacts_dir, run_id, name)  # traversal-safe write
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(payload, indent=2, default=str))
+        # Atomic write: a concurrent session/reader never sees a half-written artifact (temp +
+        # replace on one filesystem). The accumulators are also lock-guarded in _append_session.
+        tmp = path.with_name(f".{path.name}.{new_id()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, default=str))
+        tmp.replace(path)
 
     def _signal_quality_scorer(self, run_id: str):  # type: ignore[no-untyped-def]
         """Trained signal-quality scorer for this run (P2Q-wire), or None -> rules-only ranking.

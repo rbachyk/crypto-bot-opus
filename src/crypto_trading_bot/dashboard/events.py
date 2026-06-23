@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from crypto_trading_bot.db.base import new_id
+from crypto_trading_bot.research.event_sink import EventSink
 
 # Canonical event types (P2K §2). Kept as plain strings so callers stay decoupled from this module.
 WORKFLOW_EVENT_TYPES: tuple[str, ...] = (
@@ -51,6 +52,14 @@ RUNNER_EVENT_TYPES: tuple[str, ...] = (
 EVENT_TYPES: frozenset[str] = frozenset(WORKFLOW_EVENT_TYPES + RUNNER_EVENT_TYPES)
 
 _RING_SIZE = 512  # recent events retained for reconnect replay
+
+
+def emit_backtest_runner_event(
+    sink: EventSink | None, action: str, run_id: str, **extra: object
+) -> None:
+    """Publish a ``backtest.runner.<action>`` event (experiment/carry); no-op without a sink."""
+    if sink is not None:
+        sink.emit(f"backtest.runner.{action}", runner_id=run_id, **extra)
 
 
 @dataclass(frozen=True)

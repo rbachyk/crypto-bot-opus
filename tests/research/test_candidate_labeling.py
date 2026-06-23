@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -67,13 +68,25 @@ def test_non_executed_valid_candidates_are_labelled() -> None:
     assert set(sink.outcomes) == {"sel", "by_rules", "by_score", "skipped"}
 
 
-def test_hard_gate_rejected_candidates_are_never_labelled() -> None:
+def test_context_rejected_candidates_with_geometry_are_labelled() -> None:
+    # A hard-gate rejection for CONTEXT (weak RS, out-of-band) leaves valid geometry -> still a real
+    # counterfactual, so it IS labelled (CLAUDE.md §11: label selected AND non-selected candidates).
     sink = ListCandidateSink()
-    sink.record(_candidate("ok", SelectionStatus.rejected_by_rules))
-    sink.record(_candidate("bad", SelectionStatus.rejected_hard_gate, reason="missing_stop"))
+    sink.record(_candidate("by_rules", SelectionStatus.rejected_by_rules))
+    sink.record(_candidate("hard_ctx", SelectionStatus.rejected_hard_gate, reason="weak_rs"))
     _label_all_candidates(sink, _candles())
-    # The invalid (hard-gate) candidate stays unlabelled; the filtered-but-valid one is labelled.
-    assert "ok" in sink.outcomes and "bad" not in sink.outcomes
+    assert "by_rules" in sink.outcomes and "hard_ctx" in sink.outcomes
+
+
+def test_candidates_without_a_stop_are_not_labelled() -> None:
+    # Only a candidate that genuinely cannot be a trade (no stop) is unlabellable.
+    sink = ListCandidateSink()
+    sink.record(_candidate("ok", SelectionStatus.selected))
+    no_stop = _candidate("no_stop", SelectionStatus.selected)
+    no_stop.stop_loss = None
+    sink.record(no_stop)
+    _label_all_candidates(sink, _candles())
+    assert "ok" in sink.outcomes and "no_stop" not in sink.outcomes
 
 
 def test_already_labelled_executed_candidate_is_preserved() -> None:
@@ -102,9 +115,39 @@ def test_leakage_check_allows_labelled_non_selected_candidates() -> None:
     assert report["label_leakage_check_passed"] is True
 
 
-def test_leakage_check_still_flags_labelled_hard_gate_candidate() -> None:
-    cands = [_candidate("bad", SelectionStatus.rejected_hard_gate, reason="x")]
+def test_leakage_check_flags_labelled_candidate_without_geometry() -> None:
+    # The genuine leak: an outcome attributed to a candidate that has no stop (could never trade).
+    bad = _candidate("bad", SelectionStatus.selected)
+    bad.stop_loss = None
     outcomes = {"bad": CandidateOutcome(Decimal("2"), Decimal("2"), Decimal("0"), False, True, 1)}
-    report = validate_outcome_labels(cands, outcomes)
+    report = validate_outcome_labels([bad], outcomes)
     assert report["label_leakage_check_passed"] is False
-    assert report["rejected_marked_executed"] == ["bad"]
+    assert report["labels_without_geometry"] == ["bad"]
+
+
+def test_candidate_generation_labels_far_more_than_executed(tmp_path: Path) -> None:
+    # Regression guard for the executed-only-labelling bug: a real generation run must independently
+    # label every valid candidate, not just the handful that were opened, so ML training has data.
+    from crypto_trading_bot.research import acquisition as acq
+    from crypto_trading_bot.research.steps import Progress, StepContext, step_candidate_generation
+    from crypto_trading_bot.research.workflow import new_run
+
+    hist = tmp_path / "hist"
+    hist.mkdir()
+    symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    for s in symbols:
+        acq._write_csv(hist / acq.historical_filename(s), acq.synthetic_1m(s, 9000, 0.0003, _T0))
+    run = new_run("r", datetime.now(UTC), input_data_path=str(hist), universe_size=3)
+    run.selected_symbols = symbols
+    ctx = StepContext(artifacts_dir=tmp_path / "runs", historical_dir=hist)
+    result = step_candidate_generation(run, ctx, Progress())
+    assert result.passed is True
+
+    import csv as _csv
+    rows = list(_csv.DictReader((tmp_path / "runs" / run.run_id / "candidate_events.csv").open()))
+    labelled = [r for r in rows if (r.get("outcome_R") or "") != ""]
+    executed = int(result.summary["executed_selected_candidates"])  # type: ignore[arg-type]
+    assert len(rows) > 100  # a real generation run produces many candidates
+    # The whole point: labelled rows are the full (unbiased) dataset, not the tiny executed subset.
+    assert len(labelled) >= 0.9 * len(rows)
+    assert len(labelled) > executed

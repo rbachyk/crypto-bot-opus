@@ -149,3 +149,19 @@ def test_ml_unavailable_does_not_break_ranked_selection() -> None:
     res = rank_and_select([strong], max_new=1, ml_available=False, enforce_thresholds=True)
     assert res.selected and res.selected[0].rules_score is not None
     assert res.selected[0].ml_score is None  # no ML applied
+
+
+def test_ml_score_changes_which_candidate_is_selected() -> None:
+    # Two candidates with identical (strong) rules scores; only their ML scores differ. Without ML
+    # the canonical tie-break picks A (symbol sorts first); with ML, B's higher ml_score makes its
+    # final_score win - proving the scorer actually re-orders selection, not just flips a flag.
+    def fresh() -> list[CandidateSignal]:
+        return [
+            _cand("a", "AAAUSDT", components=_strong(), ml=_ml("-0.5", "0.20", "0.80")),  # weak
+            _cand("b", "ZZZUSDT", components=_strong(), ml=_ml("1.80", "0.95", "0.05")),  # strong
+        ]
+
+    no_ml = rank_and_select(fresh(), max_new=1, ml_available=False, enforce_thresholds=False)
+    with_ml = rank_and_select(fresh(), max_new=1, ml_available=True, enforce_thresholds=False)
+    assert [c.candidate_id for c in no_ml.selected] == ["a"]   # tie-break: AAAUSDT before ZZZUSDT
+    assert [c.candidate_id for c in with_ml.selected] == ["b"]  # ML lifts B's final above A's

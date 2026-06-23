@@ -12,12 +12,13 @@ steps slice that report so they stay cheap and independent across API requests.
 
 from __future__ import annotations
 
+import bisect
 import csv
 import json
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -73,6 +74,11 @@ D = Decimal
 _T0 = datetime(2024, 1, 1, tzinfo=UTC)
 _REPORT_FILE = "candidate_dataset_report.json"
 logger = get_logger(__name__)
+
+# Fixed forward horizon for independent candidate labelling (1m bars). 288 = 24h: long enough for a
+# 5m-cycle setup to reach its target/stop, short enough that the label is a consistent forward
+# window rather than calendar-position-dependent (CLAUDE.md §12).
+LABEL_MAX_HOLDING_BARS = 288
 
 
 @dataclass
@@ -770,9 +776,11 @@ def step_ml_training(run: WorkflowRun, ctx: StepContext, prog: Progress) -> Step
     """Train the offline ML signal-quality model on candidate snapshots (CLAUDE.md §12, R6).
 
     Gated (defence in depth; the workflow also locks this): runs only when Gate A passed AND the
-    readiness gate reported ml_ready. Walk-forward by time (train earlier, validate later) and pass
-    only if the model's ml_score is monotone OOS - the top score bucket's average realised R must
-    beat the bottom's. The model NEVER trades and cannot bypass the rules/risk gates.
+    readiness gate reported ml_ready. Walk-forward by DECISION TIME (train earlier, validate later)
+    with an embargo gap so a train candidate's outcome window can't bleed into validation, and pass
+    only if the model's ml_score is monotone OOS - the top, middle and bottom score buckets' average
+    realised R must be strictly ordered (CLAUDE.md §14). The model NEVER trades, nor bypasses the
+    rules/risk gates.
     """
     prog(5, "checking ML gate")
     if not run.gate_results.get("gate_a_passed", False):
@@ -794,9 +802,23 @@ def step_ml_training(run: WorkflowRun, ctx: StepContext, prog: Progress) -> Step
         )
     header = set(rows[0].keys()) if rows else set()
     features = tuple(f for f in SIGNAL_QUALITY_FEATURES if f in header)
-    labelled.sort(key=lambda r: r.get("timestamp", ""))
+    # Split by decision time (parsed, not string-sorted), then embargo the boundary: drop train rows
+    # whose label horizon (LABEL_MAX_HOLDING_BARS) could overlap the validation period, so train and
+    # validation outcomes are cleanly separated in time (no walk-forward leakage at the cut).
+    labelled.sort(key=_row_decision_time)
     cut = int(len(labelled) * _ML_WALK_FORWARD_TRAIN_FRACTION)
-    train_rows, val_rows = labelled[:cut], labelled[cut:]
+    val_rows = labelled[cut:]
+    embargo = timedelta(minutes=LABEL_MAX_HOLDING_BARS)
+    val_start = _row_decision_time(val_rows[0]) if val_rows else None
+    train_rows = [
+        r for r in labelled[:cut]
+        if val_start is None or _row_decision_time(r) <= val_start - embargo
+    ]
+    if len(train_rows) < 2 or len(val_rows) < 3:
+        return StepResult(
+            passed=False, error="insufficient_walk_forward_rows",
+            summary={"n_train": len(train_rows), "n_validation": len(val_rows)},
+        )
 
     prog(45, "training signal-quality model (walk-forward)")
     model = SignalQualityModel.train(train_rows, features=features)
@@ -848,8 +870,25 @@ def _ml_oos_buckets(model: SignalQualityModel, rows: list[dict[str, str]]) -> di
 
 
 def _buckets_monotone(buckets: dict[str, object]) -> bool:
-    high, low = buckets.get("high"), buckets.get("low")
-    return isinstance(high, int | float) and isinstance(low, int | float) and high >= low
+    """True only if all three OOS buckets are present and strictly ordered high > mid > low (§14).
+
+    Strict ordering (not >=) means a flat, non-discriminating model - one where ML adds nothing -
+    does not pass; the middle bucket must sit between the extremes, per the §14 monotonicity rule.
+    """
+    low, mid, high = buckets.get("low"), buckets.get("mid"), buckets.get("high")
+    if not all(isinstance(b, int | float) for b in (low, mid, high)):
+        return False
+    return high > mid > low  # type: ignore[operator]
+
+
+def _row_decision_time(row: dict[str, str]) -> datetime:
+    """Parse a candidate row's decision timestamp (UTC). Unparseable -> epoch min (sorts first)."""
+    raw = (row.get("timestamp") or "").strip()
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return datetime.min.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _avg_r(pairs: list[tuple[float, float]]) -> float | None:
@@ -1049,21 +1088,35 @@ def _label_all_candidates(
     (next-bar fill, conservative broker), so non-executed candidates are labelled too - removing the
     executed-only selection bias and giving ML training the full unbiased dataset. The runner's real
     executed outcomes are kept as-is.
+
+    EVERY recorded candidate is labelled, not just the executed or the selected ones (CLAUDE.md §11:
+    "selected and non-selected candidates available for ML/scoring analysis"). A candidate that was
+    context-rejected by a hard gate (e.g. weak relative strength, pullback out of band) still has
+    valid trade geometry and is a real counterfactual the model should learn from; only candidates
+    that genuinely cannot be a trade (no stop / invalid RR) are unlabellable, and
+    :func:`simulate_candidate_outcome` already returns ``None`` for those.
+
+    The forward window is bounded to a FIXED horizon (``LABEL_MAX_HOLDING_BARS``) so every candidate
+    is labelled over the same span - an unbounded window would make an early candidate's outcome
+    depend on calendar position (it could hold to end-of-data) rather than on setup quality. Forward
+    candles are sliced by binary search on the per-symbol ``open_time`` (the loader guarantees
+    ascending order), so labelling is O(candidates x log candles), not a full rescan per candidate.
     """
+    open_times_by_symbol = {
+        symbol: [k.open_time for k in candles] for symbol, candles in candles_by_symbol.items()
+    }
     for candidate in sink.recorded:
         if candidate.candidate_id in sink.outcomes:
             continue  # keep the runner's realised outcome for an actually-executed candidate
-        # Never label an invalid (hard-gate-rejected) candidate - it could never be a real trade.
-        if (
-            candidate.selection_status == SelectionStatus.rejected_hard_gate.value
-            or candidate.hard_rejection_reason
-        ):
+        candles = candles_by_symbol.get(candidate.symbol, ())
+        open_times = open_times_by_symbol.get(candidate.symbol)
+        if open_times is None:
             continue
-        forward = [
-            k for k in candles_by_symbol.get(candidate.symbol, ())
-            if k.open_time > candidate.timestamp
-        ]
-        outcome = simulate_candidate_outcome(candidate, forward)
+        start = bisect.bisect_right(open_times, candidate.timestamp)  # first bar after decision
+        forward = candles[start : start + LABEL_MAX_HOLDING_BARS]
+        outcome = simulate_candidate_outcome(
+            candidate, forward, max_holding_bars=LABEL_MAX_HOLDING_BARS
+        )
         if outcome is not None:
             sink.update_outcome(candidate.candidate_id, outcome)
 

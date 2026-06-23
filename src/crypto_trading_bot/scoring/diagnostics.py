@@ -210,34 +210,32 @@ def outcome_bucket_report(
 def validate_outcome_labels(
     candidates: Sequence[CandidateSignal], outcomes: Mapping[str, CandidateOutcome]
 ) -> dict[str, object]:
-    """Check executed-selected candidates are labeled and no rejected candidate is treated executed.
+    """Validate the independently-labelled candidate dataset (CLAUDE.md §11-§12).
 
-    ``label_leakage_check_passed`` is true only when every labeled candidate was actually a selected
-    candidate (outcomes are produced solely by the runner for executed selected entries, and the
-    simulation uses only forward candles after the decision bar), and no rejected candidate carries
-    an outcome.
+    Every valid candidate - selected or not - is labelled by simulating it on its own forward
+    candles, so a label on a non-selected or context-rejected candidate is EXPECTED, not leakage
+    (future-info leakage is prevented structurally: the simulation only ever sees candles strictly
+    after the decision bar). The remaining genuine invariant is geometric: a labelled candidate must
+    have valid trade geometry - a stop it could actually have been opened against. A label on a
+    candidate with no stop would mean an outcome was attributed to something that could never be a
+    trade, so ``label_leakage_check_passed`` flags exactly that.
     """
     selected_ids = {c.candidate_id for c in candidates if _selected(c)}
-    # CLAUDE.md §11-§12: every valid candidate is independently labelled for the unbiased dataset,
-    # so a label on a non-selected (rules/score/portfolio-filtered or lower-ranked) candidate is
-    # EXPECTED, not leakage. The only genuine leak is a label on a HARD-GATE-rejected candidate -
-    # one whose setup was invalid (missing stop, non-tradeable regime, stale data) and so can never
-    # be a real trade. (Future-info leakage is prevented structurally: labels use forward candles
-    # strictly after the decision bar.)
-    hard_rejected_ids = {
-        c.candidate_id for c in candidates
-        if c.selection_status == "rejected_hard_gate" or c.hard_rejection_reason
-    }
+    by_id = {c.candidate_id: c for c in candidates}
     labeled_ids = set(outcomes)
-    rejected_marked_executed = sorted(labeled_ids & hard_rejected_ids)
+    # A labelled candidate that has no usable stop (or isn't a recorded candidate) is the only leak.
+    labels_without_geometry = sorted(
+        cid for cid in labeled_ids
+        if by_id.get(cid) is None or by_id[cid].stop_loss is None
+    )
     labels_from_non_selected = sorted(labeled_ids - selected_ids)
     executed_selected = sorted(selected_ids & labeled_ids)
-    leakage_ok = not rejected_marked_executed
+    leakage_ok = not labels_without_geometry
     return {
         "selected_candidates": len(selected_ids),
         "executed_selected_candidates": len(executed_selected),
         "candidates_with_outcome_labels": len(labeled_ids),
-        "rejected_marked_executed": rejected_marked_executed,
+        "labels_without_geometry": labels_without_geometry,
         "labels_from_non_selected_candidates": labels_from_non_selected,
         "label_leakage_check_passed": leakage_ok,
     }

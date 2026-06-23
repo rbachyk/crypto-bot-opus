@@ -8,6 +8,10 @@ the demo account's own executions (fills) and position snapshots to the DB, tagg
 the loop. Fills are deduplicated by ``execId`` across reconnects.
 
 Demo/private data only. The WS transport is injectable, so this is fully testable without a socket.
+
+Status: demo-reconciliation infrastructure, validated by tests but **not yet wired** into the
+canonical demo path (``CanonicalDemoRunner`` does not yet consume an account stream). Kept for the
+demo fill/position reconciliation a real demo run will need (Gate D); intentionally not deleted.
 """
 
 from __future__ import annotations

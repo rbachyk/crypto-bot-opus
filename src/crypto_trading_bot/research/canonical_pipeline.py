@@ -39,6 +39,9 @@ def load_signal_quality_scorer(run_dir: Path) -> SignalQualityScorer | None:
     Absent model -> None -> the pipeline ranks rules-only (the documented fallback). A trained model
     only ranks candidates; it can never lift one whose rules_score is below the gate (hybrid_score).
     """
+    # The artifact name is a fixed single component (no separators), so it stays inside run_dir -
+    # the same containment guarantee safe_artifact_path enforces for every other run artifact.
+    assert Path(SIGNAL_QUALITY_MODEL_FILE).name == SIGNAL_QUALITY_MODEL_FILE
     path = run_dir / SIGNAL_QUALITY_MODEL_FILE
     if not path.is_file():
         return None
