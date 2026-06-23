@@ -24,7 +24,7 @@ from crypto_trading_bot.analytics.metrics import compute_metrics
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
-from crypto_trading_bot.execution.portfolio_runner import PortfolioPaperRunner
+from crypto_trading_bot.execution.portfolio_runner import MLScorer, PortfolioPaperRunner
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.steps import _WarmupOnly, build_research_manager
@@ -54,6 +54,7 @@ class PaperSessionResult:
     candidates_recorded: int = 0
     duplicate_decisions: int = 0
     no_trade_decisions: int = 0
+    ml_scored: bool = False  # whether a trained signal-quality model advised ranking (P2Q-wire)
     demo_enabled: bool = False
     warnings: list[str] = field(default_factory=list)
 
@@ -72,6 +73,7 @@ class PaperSessionResult:
             "candidates_recorded": self.candidates_recorded,
             "duplicate_decisions": self.duplicate_decisions,
             "no_trade_decisions": self.no_trade_decisions,
+            "ml_scored": self.ml_scored,
             "metrics": self.metrics,
             "run": self.run,
             "demo_enabled": self.demo_enabled,
@@ -88,8 +90,13 @@ def run_paper_session(
     starting_equity: Decimal = _DEFAULT_EQUITY,
     progress_cb: Callable[[float], None] | None = None,
     event_sink: EventSink | None = None,
+    ml_scorer: MLScorer | None = None,
 ) -> PaperSessionResult:
-    """Run a health-gated paper session over the frozen universe's candles (canonical path)."""
+    """Run a health-gated paper session over the frozen universe's candles (canonical path).
+
+    ``ml_scorer`` (the trained signal-quality model, when available) advises candidate ranking only;
+    with ``None`` ranking is rules-only. It can never lift a sub-gate rules_score (hybrid_score).
+    """
     created = datetime.now(UTC).isoformat()
     disabled = set(disabled_symbols)
     excluded = sorted(s for s in candles_by_symbol if s in disabled)
@@ -116,6 +123,7 @@ def run_paper_session(
         regime_router=RegimeRouterV2(),
         alpha_modules=PRODUCTION_MODULES,
         candidate_sink=sink,
+        ml_scorer=ml_scorer,
     )
 
     last_pct = [-1]
@@ -140,6 +148,7 @@ def run_paper_session(
         candidates_recorded=len(sink.recorded),
         duplicate_decisions=_duplicate_decisions(sink.recorded),
         no_trade_decisions=_no_trade_decisions(sink.recorded),
+        ml_scored=ml_scorer is not None,
         run=run_result.to_dict(), warnings=warnings,
     )
     _emit(event_sink, "completed", session_id, progress_percent=100,

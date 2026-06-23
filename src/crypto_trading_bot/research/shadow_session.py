@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.execution.portfolio_runner import MLScorer
 from crypto_trading_bot.research.canonical_pipeline import selected_candidates
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.signals.candidates import CandidateSignal
@@ -40,6 +41,7 @@ class ShadowSessionResult:
     valid_intents: int
     invalid_intents: int
     intents: list[dict[str, object]]
+    ml_scored: bool = False  # whether a trained signal-quality model advised ranking (P2Q-wire)
     demo_enabled: bool = False
     warnings: list[str] = field(default_factory=list)
 
@@ -56,6 +58,7 @@ class ShadowSessionResult:
             "valid_intents": self.valid_intents,
             "invalid_intents": self.invalid_intents,
             "intents": self.intents,
+            "ml_scored": self.ml_scored,
             "demo_enabled": self.demo_enabled,
             "warnings": self.warnings,
         }
@@ -69,8 +72,12 @@ def run_shadow_session(
     disabled_symbols: Sequence[str] = (),
     progress_cb: Callable[[float], None] | None = None,
     event_sink: EventSink | None = None,
+    ml_scorer: MLScorer | None = None,
 ) -> ShadowSessionResult:
-    """Generate validated theoretical order intents over the frozen universe (no fills, no PnL)."""
+    """Generate validated theoretical order intents over the frozen universe (no fills, no PnL).
+
+    ``ml_scorer`` (the trained signal-quality model, when available) advises ranking only.
+    """
     created = datetime.now(UTC).isoformat()
     in_scope_count = len(
         [s for s, c in candles_by_symbol.items() if s not in set(disabled_symbols) and c]
@@ -91,7 +98,8 @@ def run_shadow_session(
                   message="shadow decision loop")
 
     selected, excluded = selected_candidates(
-        candles_by_symbol, disabled_symbols=disabled_symbols, progress_cb=_progress
+        candles_by_symbol, disabled_symbols=disabled_symbols, progress_cb=_progress,
+        ml_scorer=ml_scorer,
     )
     symbols_in_scope = len(candles_by_symbol) - len(excluded)
     if symbols_in_scope == 0:
@@ -100,7 +108,8 @@ def run_shadow_session(
             session_id=session_id, created_at=created, universe_id=universe_id,
             trading_mode=TradingMode.shadow.value, symbols_total=len(candles_by_symbol),
             symbols_in_scope=0, health_excluded_symbols=excluded, shadow_signals=0,
-            valid_intents=0, invalid_intents=0, intents=[], warnings=warnings,
+            valid_intents=0, invalid_intents=0, intents=[], ml_scored=ml_scorer is not None,
+            warnings=warnings,
         )
         _emit(event_sink, "completed", session_id, progress_percent=100,
               summary={"shadow_signals": 0})
@@ -114,7 +123,7 @@ def run_shadow_session(
         symbols_in_scope=symbols_in_scope, health_excluded_symbols=excluded,
         shadow_signals=len(selected), valid_intents=valid,
         invalid_intents=len(selected) - valid, intents=intents[:_MAX_INTENTS_PERSISTED],
-        warnings=warnings,
+        ml_scored=ml_scorer is not None, warnings=warnings,
     )
     _emit(event_sink, "completed", session_id, progress_percent=100,
           summary={"shadow_signals": result.shadow_signals, "valid_intents": result.valid_intents})

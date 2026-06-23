@@ -27,7 +27,10 @@ from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research import historical as hist
 from crypto_trading_bot.research import ops
 from crypto_trading_bot.research import workflow as wf
-from crypto_trading_bot.research.canonical_pipeline import selected_candidates
+from crypto_trading_bot.research.canonical_pipeline import (
+    load_signal_quality_scorer,
+    selected_candidates,
+)
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.executor import JobActiveError, ResearchJobExecutor
 from crypto_trading_bot.research.gate_a import evaluate_gate_a
@@ -677,12 +680,14 @@ class ResearchWorkflowService:
         session_id = new_id()
         universe_id = str(versioned.get("universe_id", run_id))
 
+        scorer = self._signal_quality_scorer(run_id)
+
         def _work() -> None:
             try:
                 result = run_paper_session(
                     candles, session_id=session_id, universe_id=universe_id,
                     disabled_symbols=sorted(disabled), starting_equity=starting_equity,
-                    event_sink=self.events,
+                    event_sink=self.events, ml_scorer=scorer,
                 )
                 self._write_artifact_json(run_id, "paper_session_report.json", result.to_dict())
                 self._append_paper_session(run_id, result.to_dict())  # P2N: accumulate for Gate B
@@ -748,12 +753,13 @@ class ResearchWorkflowService:
         session_id = new_id()
         universe_id = str(versioned.get("universe_id", run_id))
         gate_b_passed = self._gate_b_passed(run_id)
+        scorer = self._signal_quality_scorer(run_id)
 
         def _work() -> None:
             try:
                 result = run_shadow_session(
                     candles, session_id=session_id, universe_id=universe_id,
-                    disabled_symbols=sorted(disabled), event_sink=self.events,
+                    disabled_symbols=sorted(disabled), event_sink=self.events, ml_scorer=scorer,
                 )
                 self._write_artifact_json(run_id, "shadow_session_report.json", result.to_dict())
                 self._append_shadow_session(run_id, result.to_dict())
@@ -830,10 +836,13 @@ class ResearchWorkflowService:
         session_id = new_id()
         universe_id = str(versioned.get("universe_id", run_id))
         place_effective = place and demo_gates.allowed
+        scorer = self._signal_quality_scorer(run_id)
 
         def _work() -> None:
             try:
-                selected, excluded = selected_candidates(candles, disabled_symbols=sorted(disabled))
+                selected, excluded = selected_candidates(
+                    candles, disabled_symbols=sorted(disabled), ml_scorer=scorer
+                )
                 manager = build_research_manager(symbols or ["BTCUSDT"], TradingMode.bybit_demo)
                 runner = CanonicalDemoRunner(
                     adapter=adapter, manager=manager, gates=demo_gates,
@@ -920,6 +929,14 @@ class ResearchWorkflowService:
         path = safe_artifact_path(self.artifacts_dir, run_id, name)  # traversal-safe write
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, indent=2, default=str))
+
+    def _signal_quality_scorer(self, run_id: str):  # type: ignore[no-untyped-def]
+        """Trained signal-quality scorer for this run (P2Q-wire), or None -> rules-only ranking.
+
+        Loaded from the run's signal_quality_model.pkl (written by ML_TRAINING). The scorer only
+        advises ranking; it can never lift a sub-gate rules_score (enforced in hybrid_score).
+        """
+        return load_signal_quality_scorer(self.artifacts_dir / run_id)
 
     def _read_artifact_json(self, run_id: str, name: str) -> dict[str, object] | None:
         path = safe_artifact_path(self.artifacts_dir, run_id, name)
