@@ -16,13 +16,14 @@ import bisect
 import csv
 import json
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from crypto_trading_bot.alpha import PRODUCTION_MODULES
+from crypto_trading_bot.analytics.metrics import compute_metrics
 from crypto_trading_bot.data.historical_csv import aggregate_quality, load_directory
 from crypto_trading_bot.data.timeframes import build_timeframes
 from crypto_trading_bot.data.universe import build_universe
@@ -962,6 +963,95 @@ def build_research_manager(
     )
 
 
+# §14 backtest->paper performance thresholds (CLAUDE.md §14). Reported, not enforced (report-only):
+# gate_a_passed stays dataset-readiness; these inform the human backtest->paper promotion review.
+GATE_A_PERF_MIN_PROFIT_FACTOR = 1.15
+GATE_A_PERF_MIN_AVG_R = 0.05
+GATE_A_PERF_MAX_DRAWDOWN_PCT = 12.0
+GATE_A_PERF_MAX_SINGLE_SYMBOL_SHARE_PCT = 35.0
+
+
+def _score_bucket_monotone(bucket_metrics: Mapping[str, object]) -> bool | None:
+    """True if the top score bucket's avg R >= the bottom's (§14); None if too few buckets."""
+    points: list[tuple[float, float]] = []
+    for label, stats in bucket_metrics.items():
+        avg = stats.get("avg_outcome_R") if isinstance(stats, dict) else None
+        if isinstance(avg, int | float):
+            try:
+                lo = float(str(label).split("-", 1)[0])
+            except (ValueError, IndexError):
+                lo = 0.0
+            points.append((lo, float(avg)))
+    if len(points) < 2:
+        return None
+    points.sort()
+    return points[-1][1] >= points[0][1]
+
+
+def _max_single_symbol_profit_share(trades: Sequence[object]) -> float | None:
+    """Max single symbol's share (%) of net profit. None when there's no net profit (undefined)."""
+    if not trades:
+        return None
+    by_symbol: dict[str, float] = {}
+    for t in trades:
+        sym, pnl = getattr(t, "symbol", ""), float(getattr(t, "net_pnl", 0.0))
+        by_symbol[sym] = by_symbol.get(sym, 0.0) + pnl
+    total = sum(by_symbol.values())
+    if total <= 0:
+        return None
+    return round(100.0 * max(by_symbol.values()) / total, 2)
+
+
+def _performance_evidence(
+    run_result: PortfolioRunResult | None,
+    outcomes: Mapping[str, object],
+    bucket_metrics: Mapping[str, object],
+) -> dict[str, object]:
+    """§14 backtest->paper performance evidence (CLAUDE.md §14) - REPORT-ONLY, never a blocker.
+
+    Surfaces edge-after-costs metrics for the human promotion review: profit factor / drawdown /
+    single-symbol concentration from the executed trades, average R across the full labelled dataset
+    (more robust than the small executed subset), and score-bucket monotonicity. ``gate_a_perfor-
+    mance_passed`` is informational only; ``gate_a_passed`` stays dataset-readiness.
+    """
+    trades = list(run_result.trades) if run_result is not None else []
+    equity = run_result.starting_equity if run_result is not None else D("100")
+    metrics = compute_metrics(trades, starting_equity=equity)
+    pf = float(metrics.profit_factor) if metrics.profit_factor is not None else None
+    dd = float(metrics.max_drawdown_pct)
+    labeled_rs = [float(getattr(o, "realized_R", 0.0)) for o in outcomes.values()]
+    avg_r = round(sum(labeled_rs) / len(labeled_rs), 4) if labeled_rs else None
+    monotone = _score_bucket_monotone(bucket_metrics)
+    share = _max_single_symbol_profit_share(trades)
+    passed = (
+        pf is not None and pf >= GATE_A_PERF_MIN_PROFIT_FACTOR
+        and avg_r is not None and avg_r >= GATE_A_PERF_MIN_AVG_R
+        and monotone is True
+        and dd <= GATE_A_PERF_MAX_DRAWDOWN_PCT
+        and (share is None or share <= GATE_A_PERF_MAX_SINGLE_SYMBOL_SHARE_PCT)
+    )
+    return {
+        "executed_trade_count": len(trades),
+        "executed_profit_factor": pf,
+        "executed_net_profit": str(metrics.net_profit),
+        "executed_max_drawdown_pct": round(dd, 4),
+        "avg_R_labeled_dataset": avg_r,
+        "score_bucket_monotone": monotone,
+        "max_single_symbol_profit_share_pct": share,
+        "gate_a_performance_passed": passed,
+        "thresholds": {
+            "min_profit_factor": GATE_A_PERF_MIN_PROFIT_FACTOR,
+            "min_avg_R": GATE_A_PERF_MIN_AVG_R,
+            "max_drawdown_pct": GATE_A_PERF_MAX_DRAWDOWN_PCT,
+            "max_single_symbol_share_pct": GATE_A_PERF_MAX_SINGLE_SYMBOL_SHARE_PCT,
+        },
+        "note": (
+            "report-only: NOT a blocker. gate_a_passed remains dataset-readiness; these §14 "
+            "performance criteria are for the manual backtest->paper promotion review."
+        ),
+    }
+
+
 def _build_report(
     run: WorkflowRun,
     sink: ListCandidateSink,
@@ -994,6 +1084,7 @@ def _build_report(
         historical_data_quality_passed=True,
     )
     tf_quality = timeframe_data_quality(build_timeframes(candles_1m))
+    bucket_metrics = outcome_bucket_report(recorded, outcomes)
     selected_universe = len(run.selected_symbols) if run.selected_symbols else eligible_symbols
     gate_a = evaluate_gate_a(
         {
@@ -1050,7 +1141,8 @@ def _build_report(
         "score_distribution": dict(score_report.by_bucket),
         "setup_quality_distribution": dict(score_report.setup_quality_buckets),
         "regime_confidence_distribution": dict(score_report.regime_confidence_buckets),
-        "score_bucket_outcome_metrics": outcome_bucket_report(recorded, outcomes),
+        "score_bucket_outcome_metrics": bucket_metrics,
+        "performance_evidence": _performance_evidence(run_result, outcomes, bucket_metrics),
         "outcome_label_validation": labels,
         "date_range_days": round(date_range_days, 2),
         "ml_readiness": readiness,
