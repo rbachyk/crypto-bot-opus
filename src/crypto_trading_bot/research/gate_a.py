@@ -1,10 +1,19 @@
 """Gate A - Data & Candidate Evidence Gate (P2E).
 
-Gate A is the *pre-ML* gate. It does not decide whether ML will help; it proves the dataset is
-substantial and clean enough to even *attempt* ML later. It is computed deterministically from the
-evidence already produced by the implemented steps (data validation, universe selection,
-multi-timeframe build, candidate generation / dataset evidence gate). ML training stays locked
-unless Gate A passes *and* the ML-readiness gate reports ``ml_ready == true``.
+Gate A here is the *pre-ML dataset-readiness* gate. It does not decide whether ML will help; it
+proves the dataset is substantial and clean enough to even *attempt* ML later. It is computed
+deterministically from the evidence already produced by the implemented steps (data validation,
+universe selection, multi-timeframe build, candidate generation / dataset evidence gate). ML
+training stays locked unless this gate passes *and* the ML-readiness gate reports ``ml_ready ==
+true``.
+
+SCOPE / honest boundary (CLAUDE.md §14, §19): this gate intentionally checks only **dataset**
+criteria (coverage, counts, leakage, data quality). It does NOT yet enforce the §14 *performance*
+thresholds for backtest->paper promotion - OOS profit factor >= 1.15, OOS avg R >= 0.05R, strict
+top>middle>bottom score-bucket monotonicity, max drawdown <= 12%, and no single symbol > 35% of net
+profit. Those require executed-trade PnL evidence and a manual review, and remain a separate,
+not-yet-automated promotion gate. A passing ``gate_a_passed`` therefore means "the dataset is ready
+to train on", never "the strategy has demonstrated edge after costs".
 
 Pure function, no I/O, no exchange calls.
 """
