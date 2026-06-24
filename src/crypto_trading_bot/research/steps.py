@@ -1222,7 +1222,10 @@ def _performance_evidence(
     equity = run_result.starting_equity if run_result is not None else D("100")
     metrics = compute_metrics(trades, starting_equity=equity)
     pf = float(metrics.profit_factor) if metrics.profit_factor is not None else None
-    dd = float(metrics.max_drawdown_pct)
+    # metrics.max_drawdown_pct is a FRACTION (drawdown/peak, 0-1); the §14 threshold is a PERCENT
+    # (12.0 == 12%). Convert to percent so the check + report use the same unit (a 100% blow-up must
+    # read as 100.0, not 1.0, and must fail the <= 12% gate).
+    dd_pct = float(metrics.max_drawdown_pct) * 100.0
     labeled_rs = [float(getattr(o, "realized_R", 0.0)) for o in outcomes.values()]
     avg_r = round(sum(labeled_rs) / len(labeled_rs), 4) if labeled_rs else None
     monotone = _score_bucket_monotone(bucket_metrics)
@@ -1232,7 +1235,7 @@ def _performance_evidence(
         pf is not None and pf >= GATE_A_PERF_MIN_PROFIT_FACTOR
         and avg_r is not None and avg_r >= GATE_A_PERF_MIN_AVG_R
         and monotone is True
-        and dd <= GATE_A_PERF_MAX_DRAWDOWN_PCT
+        and dd_pct <= GATE_A_PERF_MAX_DRAWDOWN_PCT
         and (share is None or share <= GATE_A_PERF_MAX_SINGLE_SYMBOL_SHARE_PCT)
         and baselines.ranked_beats_first_valid
         and baselines.ranked_beats_random_valid
@@ -1242,7 +1245,7 @@ def _performance_evidence(
         "executed_trade_count": len(trades),
         "executed_profit_factor": pf,
         "executed_net_profit": str(metrics.net_profit),
-        "executed_max_drawdown_pct": round(dd, 4),
+        "executed_max_drawdown_pct": round(dd_pct, 4),
         "avg_R_labeled_dataset": avg_r,
         "score_bucket_monotone": monotone,
         "max_single_symbol_profit_share_pct": share,

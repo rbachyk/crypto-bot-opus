@@ -80,8 +80,11 @@ def baseline_comparison(
     Groups valid candidates by decision cycle; within each cycle the ranked selector takes the
     highest score (ties broken by ``candidate_id`` for determinism), first-valid takes the lowest
     ``candidate_id`` (a stable proxy for evaluation order), and random-valid takes one seeded random
-    pick. The all-valid mean is taken over *every* valid candidate. Beats require strictly greater
-    mean R and at least ``MIN_PROMOTION_CYCLES`` cycles.
+    pick. The all-valid mean is the mean of each cycle's mean R - i.e. PER-CYCLE weighted, exactly
+    like the picks (it is the deterministic expectation of the random-valid baseline: "take any
+    valid candidate"). Weighting it per-candidate instead would over-count busy cycles and make the
+    value-added comparison apples-to-oranges. Beats require strictly greater mean R and at least
+    ``MIN_PROMOTION_CYCLES`` cycles.
     """
     by_cycle: dict[str, list[CandidateLabelRow]] = defaultdict(list)
     for row in rows:
@@ -93,10 +96,10 @@ def baseline_comparison(
     ranked: list[float] = []
     first_valid: list[float] = []
     random_valid: list[float] = []
-    all_valid: list[float] = []
+    all_valid: list[float] = []  # one value per cycle: that cycle's mean valid R (per-cycle weight)
     for cycle in cycles:  # sorted order keeps the seeded random picks deterministic
         group = by_cycle[cycle]
-        all_valid.extend(r.outcome_R for r in group)
+        all_valid.append(sum(r.outcome_R for r in group) / len(group))
         ranked.append(max(group, key=lambda r: (r.score, r.candidate_id)).outcome_R)
         first_valid.append(min(group, key=lambda r: r.candidate_id).outcome_R)
         random_valid.append(rng.choice(group).outcome_R)

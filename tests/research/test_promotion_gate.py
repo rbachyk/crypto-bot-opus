@@ -78,6 +78,21 @@ def test_random_valid_baseline_is_deterministic() -> None:
     assert first == baseline_comparison(rows).random_valid_mean_R
 
 
+def test_all_valid_baseline_is_per_cycle_weighted_not_per_candidate() -> None:
+    # One busy +1R cycle (10 candidates) + 29 sparse -1R cycles (1 each). Per-CANDIDATE weighting
+    # would give (10-29)/39 = -0.487; the correct PER-CYCLE weighting gives (1-29)/30 = -0.933, so
+    # a few busy cycles cannot inflate the "take any valid candidate" baseline.
+    rows: list[CandidateLabelRow] = []
+    for j in range(10):
+        rows.append(CandidateLabelRow(_T0.isoformat(), f"busy_{j:02d}", 0.5, 1.0, True))
+    for i in range(1, 30):
+        cycle = (_T0 + timedelta(minutes=5 * i)).isoformat()
+        rows.append(CandidateLabelRow(cycle, f"c{i:03d}", 0.5, -1.0, True))
+    cmp = baseline_comparison(rows)
+    assert cmp.cycles == 30
+    assert cmp.all_valid_mean_R == round((1.0 + 29 * -1.0) / 30, 6)  # per-cycle, not -0.487
+
+
 # --- integration: _baseline_rows + _performance_evidence --------------------
 
 

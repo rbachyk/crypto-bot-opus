@@ -7,10 +7,12 @@ gate ML training - gate_a_passed stays dataset-readiness.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
 
+from crypto_trading_bot.backtest.models import BacktestTrade, ExitReason
 from crypto_trading_bot.execution.candidate_recorder import CandidateOutcome
 from crypto_trading_bot.research.steps import (
     _max_single_symbol_profit_share,
@@ -19,12 +21,39 @@ from crypto_trading_bot.research.steps import (
 )
 
 pytestmark = pytest.mark.unit
+_T0 = datetime(2024, 1, 1, tzinfo=UTC)
 
 
 class _Trade:
     def __init__(self, symbol: str, net_pnl: str) -> None:
         self.symbol = symbol
         self.net_pnl = Decimal(net_pnl)
+
+
+def _bt_trade(net_pnl: str) -> BacktestTrade:
+    net = Decimal(net_pnl)
+    return BacktestTrade(
+        symbol="X", timeframe="5m", side="long", entry_time=_T0, exit_time=_T0,
+        entry_price=Decimal("100"), exit_price=Decimal("100"), quantity=Decimal("1"),
+        stop_loss=Decimal("98"), take_profit=Decimal("104"), gross_pnl=net,
+        fees=Decimal("0"), slippage_cost=Decimal("0"), spread_cost=Decimal("0"), net_pnl=net,
+        initial_risk=Decimal("1"), r_multiple=net, planned_rr=Decimal("2"),
+        realized_rr=Decimal("0"), bars_held=1, exit_reason=ExitReason.take_profit, ambiguous=False,
+    )
+
+
+class _Run:
+    def __init__(self, *net_pnls: str, starting_equity: str = "100") -> None:
+        self.trades = [_bt_trade(p) for p in net_pnls]
+        self.starting_equity = Decimal(starting_equity)
+
+
+def test_max_drawdown_is_reported_in_percent_not_fraction() -> None:
+    # Equity 100 -> 50 is a 50% drawdown; the §14 check + report must read 50.0, not the 0.5
+    # fraction compute_metrics returns (else a 100% blow-up would pass the <= 12% gate).
+    pe = _performance_evidence(_Run("-50"), {}, {})
+    assert pe["executed_max_drawdown_pct"] == 50.0
+    assert pe["gate_a_performance_passed"] is False  # 50% > 12% drawdown ceiling
 
 
 def test_score_bucket_monotone_top_beats_bottom() -> None:
