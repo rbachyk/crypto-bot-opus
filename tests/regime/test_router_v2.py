@@ -10,7 +10,13 @@ from decimal import Decimal
 import pytest
 
 from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
-from crypto_trading_bot.regime.router_v2 import ProductionRegime, RegimeRouterV2
+from crypto_trading_bot.regime import features as feat
+from crypto_trading_bot.regime.router_v2 import (
+    ENTER_THRESHOLD,
+    EXIT_THRESHOLD,
+    ProductionRegime,
+    RegimeRouterV2,
+)
 
 D = Decimal
 _T0 = datetime(2024, 1, 1, tzinfo=UTC)
@@ -180,3 +186,48 @@ def test_too_many_flips_triggers_no_trade_override() -> None:
     dec = rt.update("X", now, series, series)
     assert dec.active_regime == ProductionRegime.no_trade_chop
     assert dec.no_trade_reason == "too_many_regime_flips"
+
+
+# --- RegimeScoreV2 calibration: scores are comparable across regimes -----------
+
+
+def test_score_calibration_trend_beats_range_on_a_real_uptrend() -> None:
+    # The whole point of RegimeScoreV2: on a clean uptrend, trend_up must reach the enter gate AND
+    # outscore range (the old composition capped trend ~0.45 and floored range ~0.65 -> range always
+    # won). Down/range/chop scores must stay low.
+    up = _trend(130, 0.004)
+    sc = RegimeRouterV2().score(up, up, 0)
+    assert sc.trend_up >= ENTER_THRESHOLD
+    assert sc.trend_up > sc.range
+    assert sc.range < EXIT_THRESHOLD  # range collapses during a real trend (no high floor)
+    assert sc.trend_down < EXIT_THRESHOLD
+
+
+def test_score_calibration_trend_down_on_a_real_downtrend() -> None:
+    down = _trend(130, -0.004, base=400.0)
+    sc = RegimeRouterV2().score(down, down, 0)
+    assert sc.trend_down >= ENTER_THRESHOLD
+    assert sc.trend_down > sc.range
+    assert sc.trend_up < EXIT_THRESHOLD
+
+
+def test_score_calibration_range_beats_trend_on_a_bounded_oscillation() -> None:
+    rng = _range(130)
+    sc = RegimeRouterV2().score(rng, rng, 0)
+    assert sc.range >= ENTER_THRESHOLD
+    assert sc.trend_up < EXIT_THRESHOLD
+    assert sc.trend_down < EXIT_THRESHOLD
+
+
+# --- ema_distance_atr: correct, non-inverted directional signal ----------------
+
+
+def test_ema_distance_atr_is_positive_in_uptrend_negative_in_downtrend() -> None:
+    up = _trend(130, 0.004)
+    down = _trend(130, -0.004, base=400.0)
+    flat = [_bar(i, 100.0, 100.0) for i in range(130)]
+    d_up = feat.ema_distance_atr(up, baseline_span=50, atr_period=20)
+    d_down = feat.ema_distance_atr(down, baseline_span=50, atr_period=20)
+    assert d_up > 1.0  # price well above the slow EMA in ATR units
+    assert d_down < -1.0  # and well below in a downtrend (the old above_ema_fraction inverted here)
+    assert feat.ema_distance_atr(flat, baseline_span=50, atr_period=20) == 0.0  # flat -> no atr

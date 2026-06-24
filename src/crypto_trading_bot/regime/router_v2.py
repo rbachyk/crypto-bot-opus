@@ -53,6 +53,22 @@ _RANGE_PERIOD = 20
 _COMPRESSION_LOOKBACK = 50
 _VOL_LOOKBACK = 60
 
+# Regime-score calibration (RegimeScoreV2). The previous composition put trend and range on
+# incompatible scales: trend was a SUM of weak ATR-normalised slopes (real ceiling ~0.45) while
+# range was a SUM of (1 - x) COMPLEMENTS (real floor ~0.65), so trend could never reach the 0.67
+# enter gate and range won argmax ~96% of the time - empirically (run f7c242 + a 9,296-bar real-data
+# audit) trend never once scored >= 0.67 on clean 4-15% moves. A direct audit of the inputs also
+# found above_ema_fraction was INVERTED in trends (it compared closes to a price-hugging EMA), so it
+# was dropped. RegimeScoreV2 builds trend direction from the signals that actually separate trend
+# from range on real data: displacement of price from a slow EMA in ATR units (~+/-5 ATR in strong
+# trends, ~0 in ranges) and the up/down bar structure, scaled by an efficiency-ratio magnitude.
+# Range stays a complement blend but now uses the full-range trend_strength, so it correctly
+# collapses during a real trend. The §10 0.67/0.45 thresholds are unchanged - they are simply now
+# applied to comparable, calibrated scores (validated by synthetic fixtures + the real-data audit).
+_TREND_BASELINE = 50  # slow-EMA baseline span for the price-displacement direction signal
+_DISP_SCALE = 4.0  # ATRs of displacement that saturate the direction signal to +/-1
+_TREND_GAIN = 1.15  # so a clean aligned trend (displacement ~5 ATR, ER ~0.7) -> ~0.8; 0.67 = strong
+
 
 class ProductionRegime(StrEnum):
     """The five regimes a strategy may be gated to. ``transition`` is a state, not a regime."""
@@ -171,34 +187,46 @@ class RegimeRouterV2:
         slope15 = feat.slope_norm(candles_15m, _TREND_PERIOD)
         slope1h = feat.slope_norm(candles_1h, _TREND_PERIOD)
         er = feat.efficiency_ratio(candles_15m, _TREND_PERIOD)
-        above = feat.above_ema_fraction(candles_15m, _TREND_PERIOD)
-        struct = feat.structure_score(candles_15m, _TREND_PERIOD)
-
-        up = max(0.0, slope15)
-        down = max(0.0, -slope15)
-        up1h = max(0.0, slope1h)
-        down1h = max(0.0, -slope1h)
-        trend_up = 0.30 * up + 0.25 * up1h + 0.20 * er + 0.15 * above + 0.10 * max(0.0, struct)
-        trend_down = (
-            0.30 * down + 0.25 * down1h + 0.20 * er + 0.15 * (1 - above) + 0.10 * max(0.0, -struct)
+        struct = feat.structure_score(candles_15m, _TREND_PERIOD)  # [-1, 1] up/down bar tendency
+        disp15 = feat.ema_distance_atr(
+            candles_15m, baseline_span=_TREND_BASELINE, atr_period=_TREND_PERIOD
         )
+        disp1h = feat.ema_distance_atr(
+            candles_1h, baseline_span=_TREND_BASELINE, atr_period=_TREND_PERIOD
+        )
+
+        # Signed direction in [-1, 1] from the signals that actually separate trend from range on
+        # real data: ATR-displacement of price from a slow EMA (15m + 1h) and the bar structure.
+        disp_unit = _signed_clip((0.6 * disp15 + 0.4 * disp1h) / _DISP_SCALE)
+        direction = 0.65 * disp_unit + 0.35 * struct
+        dir_up = _clip(direction)
+        dir_down = _clip(-direction)
+        # Trend = up/down direction scaled by a trendiness magnitude (efficiency ratio with a 0.5
+        # floor, so a real but pull-backy trend still scores) and a calibration gain, so a clean
+        # aligned trend reaches ~0.8 and 0.67 corresponds to a genuinely strong directional move.
+        magnitude = 0.5 + 0.5 * er
+        trend_up = _clip(dir_up * magnitude * _TREND_GAIN)
+        trend_down = _clip(dir_down * magnitude * _TREND_GAIN)
+        trend_strength = max(trend_up, trend_down)
 
         vol_exp = self._vol_expansion(candles_15m)
         wick = min(1.0, feat.wick_body_ratio(candles_15m, _TREND_PERIOD) / EXTREME_WICK_BODY_RATIO)
-        trend_strength = max(trend_up, trend_down)
-        # A clean range is bounded, low-efficiency, non-trending, non-expanding AND non-wicky.
+        # A clean range is low-efficiency, NOT trending (now a full-range signal), non-expanding and
+        # orderly (low wick). With trend_strength reaching ~0.9 on real trends, (1 - trend_strength)
+        # collapses to ~0.1 there, so range no longer floors high during trends (the old bug).
         range_score = (
-            0.30 * (1 - er)
-            + 0.25 * (1 - trend_strength)
-            + 0.25 * (1 - vol_exp)
-            + 0.20 * (1 - wick)
+            0.35 * (1 - er)
+            + 0.30 * (1 - trend_strength)
+            + 0.20 * (1 - vol_exp)
+            + 0.15 * (1 - wick)
         )
 
         breakout = self._breakout_score(candles_15m, vol_exp)
 
         flips_frac = min(1.0, flip_count_1h / max(1, MAX_REGIME_FLIPS_1H))
         conflict = self._timeframe_conflict(slope15, slope1h)
-        chop = 0.30 * (1 - er) + 0.30 * wick + 0.15 * flips_frac + 0.25 * conflict
+        # Chop = disorganised: wicky, low-efficiency, flipping, multi-timeframe-conflicted.
+        chop = 0.40 * wick + 0.25 * flips_frac + 0.25 * conflict + 0.10 * (1 - er)
 
         return RegimeScores(
             trend_up=_clip(trend_up),
@@ -446,3 +474,7 @@ class RegimeRouterV2:
 
 def _clip(value: float) -> float:
     return max(0.0, min(1.0, value))
+
+
+def _signed_clip(value: float) -> float:
+    return max(-1.0, min(1.0, value))

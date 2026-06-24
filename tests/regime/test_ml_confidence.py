@@ -130,11 +130,12 @@ def test_overlay_disabled_by_default_adjustment_is_zero() -> None:
 def test_overlay_nudges_a_settled_tradeable_regime() -> None:
     series = _trend(130, 0.004)
     base = _replay(series, RegimeRouterV2())
-    nudged = _replay(series, RegimeRouterV2(ml_confidence=_StubScorer(0.05)))
+    # A clean synthetic trend saturates confidence at 1.0, so use a DOWNWARD nudge to see it move
+    # (an upward nudge would clip and prove nothing). The overlay still applies its adjustment.
+    nudged = _replay(series, RegimeRouterV2(ml_confidence=_StubScorer(-0.05)))
     assert nudged.active_regime == ProductionRegime.trend_up
-    assert nudged.ml_confidence_adjustment == D("0.05")
-    # Confidence moved up by the adjustment (both well below the 1.0 clip here).
-    assert nudged.regime_confidence == base.regime_confidence + D("0.05")
+    assert nudged.ml_confidence_adjustment == D("-0.05")
+    assert nudged.regime_confidence == base.regime_confidence - D("0.05")
 
 
 def test_router_clamps_a_misbehaving_scorer_to_pm_010() -> None:

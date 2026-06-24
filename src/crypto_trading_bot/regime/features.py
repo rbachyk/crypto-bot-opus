@@ -75,18 +75,31 @@ def slope_norm(candles: Sequence[Kline], period: int) -> float:
     return max(-1.0, min(1.0, raw))
 
 
-def above_ema_fraction(candles: Sequence[Kline], period: int) -> float:
-    """Fraction of the last ``period`` closes that sit above the trailing EMA, in ``[0, 1]``."""
+def ema_distance_atr(
+    candles: Sequence[Kline], *, baseline_span: int, atr_period: int
+) -> float:
+    """Signed distance of the latest close from a slow EMA baseline, in ATR units (displacement).
+
+    Positive = price above the slow EMA (up-trend), negative = below (down-trend); the magnitude
+    grows with trend strength (empirically ~+/-5 ATR in strong trends, ~0 in ranges). This is a
+    robust directional/strength signal, unlike a fast-EMA "above fraction" which inverts in trends.
+    """
     cs = closes(candles)
-    if len(cs) < period:
-        return 0.5
-    window = cs[-period:]
-    e = ema(cs, period)
-    return sum(1 for v in window if v > e) / len(window)
+    if len(cs) < baseline_span:
+        return 0.0
+    a = atr(candles, atr_period)
+    if a <= 0:
+        return 0.0
+    baseline = ema(cs[-baseline_span:], baseline_span)
+    return (cs[-1] - baseline) / a
 
 
 def structure_score(candles: Sequence[Kline], period: int) -> float:
-    """Higher-high/higher-low (up) minus lower-low/lower-high (down) tendency, in ``[-1, 1]``."""
+    """Directional bar tendency over the window: (up-closes - down-closes) / total, in ``[-1, 1]``.
+
+    Counts close-to-close up vs down moves (not swing highs/lows): +1 = every bar closed up, -1 =
+    every bar closed down, 0 = balanced. A cheap, robust proxy for trend direction.
+    """
     cs = closes(candles)
     if len(cs) <= period:
         return 0.0
