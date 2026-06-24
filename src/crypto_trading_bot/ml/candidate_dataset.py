@@ -25,6 +25,7 @@ from crypto_trading_bot.db.models import CandidateEvent
 from crypto_trading_bot.domain.enums import PositionSide
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.broker import SimulatedBroker
+from crypto_trading_bot.execution.exit_policy import ExitPolicy
 from crypto_trading_bot.execution.models import OrderIntent
 from crypto_trading_bot.signals.candidates import CandidateSignal
 from crypto_trading_bot.strategies.base import SignalType
@@ -50,12 +51,15 @@ def simulate_candidate_outcome(
     *,
     cost_model: ConservativeCostModel | None = None,
     max_holding_bars: int | None = None,
+    exit_policy: ExitPolicy | None = None,
 ) -> CandidateOutcome | None:
     """Simulate the candidate on its forward candles and return its outcome labels.
 
     ``forward_candles`` are the candles strictly *after* the candidate's decision bar (its own
     symbol's future). The entry fills at ``forward_candles[0].open`` (next-bar). Returns ``None`` if
-    there is no forward candle to fill on or the candidate lacks a usable stop.
+    there is no forward candle to fill on or the candidate lacks a usable stop. ``exit_policy``
+    enables trade management (trailing / fee-adjusted breakeven); with ``None`` the exit is the
+    fixed stop + take-profit.
     """
     if candidate.stop_loss is None or not forward_candles:
         return None
@@ -69,7 +73,8 @@ def simulate_candidate_outcome(
         return None
 
     broker = SimulatedBroker(
-        cost_model or ConservativeCostModel(), max_holding_bars=max_holding_bars
+        cost_model or ConservativeCostModel(), max_holding_bars=max_holding_bars,
+        exit_policy=exit_policy,
     )
     intent = OrderIntent(
         client_order_id=candidate.candidate_id,
@@ -105,6 +110,7 @@ def simulate_candidate_outcome(
                 positive_R=closed.r_multiple > 0,
                 time_to_exit_bars=offset,
             )
+        broker.update_high_water(candle)  # AFTER the exit check -> trailing stays no-lookahead
 
     # Never resolved within the window: close at the last candle's close, conservatively.
     last = forward_candles[-1]

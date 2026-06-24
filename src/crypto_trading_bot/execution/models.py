@@ -58,6 +58,9 @@ class SimPosition:
     order_id: str | None = None
     position_id: str | None = None
     strategy_name: str | None = None
+    # Favourable high-water mark (max high for a long, min low for a short) through the PRIOR bar -
+    # drives the trailing/breakeven managed stop. Initialised to the entry reference.
+    high_water: Decimal | None = None
 
 
 @dataclass(frozen=True)

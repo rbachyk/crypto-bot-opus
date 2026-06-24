@@ -16,6 +16,7 @@ from crypto_trading_bot.backtest.costs import ConservativeCostModel
 from crypto_trading_bot.backtest.models import ExitReason
 from crypto_trading_bot.domain.enums import PositionSide
 from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.execution.exit_policy import NO_MANAGEMENT, ExitPolicy
 from crypto_trading_bot.execution.models import (
     ClosedEconomics,
     ExitResolution,
@@ -30,9 +31,12 @@ class SimulatedBroker:
         cost_model: ConservativeCostModel | None = None,
         *,
         max_holding_bars: int | None = None,
+        exit_policy: ExitPolicy | None = None,
     ) -> None:
         self.cost_model = cost_model or ConservativeCostModel()
         self.max_holding_bars = max_holding_bars
+        # Trade management (trailing / fee-adjusted breakeven). Default = none (fixed stop+target).
+        self.exit_policy = exit_policy or NO_MANAGEMENT
         self.position: SimPosition | None = None
 
     def has_position(self) -> bool:
@@ -64,15 +68,38 @@ class SimulatedBroker:
             entry_time=when,
             client_order_id=intent.client_order_id,
             strategy_name=intent.strategy_name,
+            high_water=entry_ref,  # no favourable excursion yet
         )
         self.position = position
         return position
+
+    def update_high_water(self, candle: Kline) -> None:
+        """Advance the favourable high-water mark with a closed bar (call AFTER its exit check).
+
+        Long high-water is the running max high, short is the running min low. Doing this *after*
+        the bar's :meth:`resolve_exit` keeps the trailing/breakeven stop no-lookahead: a bar's own
+        favourable wick can never raise the stop that the same bar's adverse wick then hits.
+        """
+        pos = self.position
+        if pos is None or pos.high_water is None:
+            return
+        if pos.side == PositionSide.long:
+            pos.high_water = max(pos.high_water, candle.high)
+        else:
+            pos.high_water = min(pos.high_water, candle.low)
 
     # ------------------------------------------------------------------- exit
     def resolve_exit(self, candle: Kline, bar_index: int) -> ExitResolution | None:
         pos = self.position
         if pos is None:
             return None
+        # Tighten the stop from trade management (trailing / fee-adjusted breakeven). high_water
+        # reflects only PRIOR bars (updated after each bar), so this is no-lookahead.
+        if self.exit_policy.is_active and pos.high_water is not None:
+            pos.stop = self.exit_policy.managed_stop(
+                side=pos.side, entry_ref=pos.entry_ref, risk_per_unit=pos.risk_per_unit,
+                original_stop=pos.stop, high_water=pos.high_water,
+            )
         if pos.side == PositionSide.long:
             hit_stop = candle.low <= pos.stop
             hit_target = pos.target is not None and candle.high >= pos.target
