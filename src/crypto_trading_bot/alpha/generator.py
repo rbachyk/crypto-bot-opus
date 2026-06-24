@@ -33,9 +33,17 @@ from crypto_trading_bot.strategies.base import SignalType
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
-RR_TARGET = Decimal("2.0")  # planned RR the geometry aims for (>= every module's minimum)
+# Fixed hard take-profit cap. Raised 2 -> 4 (EXIT-2): a "run to 4R then take it" cap beat every
+# trailing/breakeven formulation on real candidates (overall expR -0.29 -> -0.23; the breakout edge
+# module +0.37 -> +0.60), because winners that run reach the cap rather than giving it back.
+RR_TARGET = Decimal("4.0")
 _STOP_LOOKBACK = 10  # bars used to find the protective swing
 _STOP_ATR_BUFFER = Decimal("0.25")  # extra ATR beyond the swing so the stop clears noise
+# Minimum risk distance as a multiple of ATR (EXIT-2): too-tight swing stops made the round-trip
+# cost a large fraction of R (stop-first losers averaged -1.48R => ~0.5R was fee). Floor the stop
+# this far from entry so cost-in-R stays modest; a wider stop also makes the 4R target a larger,
+# more meaningful move.
+_MIN_STOP_ATR_MULT = Decimal("1.5")
 _ATR_PERIOD = 14
 _MIN_CANDLES = 31
 
@@ -81,20 +89,23 @@ def geometry(
     """Deterministic (entry, stop, take_profit) for a direction, or ``None`` if degenerate.
 
     Entry is the decision bar's close. The stop sits just beyond the recent swing extreme (plus an
-    ATR buffer) on the protective side; the target is ``RR_TARGET`` times the stop distance.
+    ATR buffer) on the protective side, but no closer than ``_MIN_STOP_ATR_MULT`` ATR from entry (so
+    a too-tight swing never makes cost a large fraction of R); the target is ``RR_TARGET`` times the
+    (possibly floored) stop distance.
     """
     entry = candles[-1].close
     window = candles[-_STOP_LOOKBACK:]
     buffer = atr * _STOP_ATR_BUFFER
+    min_risk = atr * _MIN_STOP_ATR_MULT  # widen the stop if the swing-based one is too tight
     if direction == SignalType.long:
         swing_low = min(c.low for c in window)
-        stop = min(swing_low, entry) - buffer
+        stop = min(swing_low - buffer, entry - min_risk)
         if stop >= entry:
             return None
         risk = entry - stop
         return entry, stop, entry + RR_TARGET * risk
     swing_high = max(c.high for c in window)
-    stop = max(swing_high, entry) + buffer
+    stop = max(swing_high + buffer, entry + min_risk)
     if stop <= entry:
         return None
     risk = stop - entry

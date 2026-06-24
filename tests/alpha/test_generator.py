@@ -65,6 +65,18 @@ def test_geometry_long_and_short_are_well_formed() -> None:
     assert tp < entry < stop  # short: target below, stop above
 
 
+def test_geometry_targets_4r_and_floors_the_stop_at_min_atr() -> None:
+    # A near-flat series has a tiny swing, so the ATR floor governs the stop distance (EXIT-2).
+    candles = _series(40, 0.0)
+    atr = D("1")
+    g = geometry(SignalType.long, candles, atr)
+    assert g is not None
+    entry, stop, tp = g
+    risk = entry - stop
+    assert risk >= D("1.5") * atr  # stop is at least 1.5 ATR away (not a hair-tight swing)
+    assert tp - entry == D("4") * risk  # 4R take-profit cap
+
+
 def test_generate_produces_real_module_names_not_always_long() -> None:
     gi = GenerationInputs(
         symbol="BTCUSDT", active_regime=ProductionRegime.trend_down,
