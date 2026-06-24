@@ -44,6 +44,15 @@ from crypto_trading_bot.ml.signal_quality import (
 )
 from crypto_trading_bot.portfolio.risk_manager import PortfolioRiskConfig, PortfolioRiskManager
 from crypto_trading_bot.portfolio.symbol_config import build_symbol_registry
+from crypto_trading_bot.regime.ml_confidence import (
+    DIRECTIONAL_EFFICIENCY_HORIZON_5M,
+    REGIME_CONFIDENCE_FEATURES,
+    RegimeConfidenceModel,
+    directional_efficiency_label,
+)
+from crypto_trading_bot.regime.ml_confidence import (
+    MODEL_VERSION as REGIME_CONFIDENCE_MODEL_VERSION,
+)
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research.gate_a import evaluate_gate_a, gate_a_report
@@ -611,11 +620,13 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
     prog(88, "labelling all candidates (independent simulation)")
     executed_ids = set(sink.outcomes)
     _label_all_candidates(sink, candles)
+    # Forward directional-efficiency label per candidate (R7) for the regime-confidence overlay.
+    efficiency = _directional_efficiency_by_candidate(sink, candles)
 
     prog(95, "writing candidate_events.csv")
     run_dir = ctx.artifacts_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    _export_csv(sink, run_dir / "candidate_events.csv")
+    _export_csv(sink, run_dir / "candidate_events.csv", directional_efficiency=efficiency)
     report = _build_report(run, sink, candles, run_result, executed_ids=executed_ids)
     _write_json(ctx, run, _REPORT_FILE, report)
     prog(100, "done")
@@ -829,25 +840,118 @@ def step_ml_training(run: WorkflowRun, ctx: StepContext, prog: Progress) -> Step
 
     run_dir = ctx.artifacts_dir / run.run_id
     model.save(run_dir / "signal_quality_model.pkl")
+
+    prog(90, "training regime-confidence overlay (walk-forward)")
+    overlay = _train_regime_confidence_overlay(rows, run_dir)
+
     report = {
         "model_version": MODEL_VERSION, "feature_set_version": FEATURE_SET_VERSION,
         "features_used": list(features), "labeled_rows": len(labelled),
         "n_train": len(train_rows), "n_validation": len(val_rows),
         "oos_score_buckets": buckets, "oos_score_buckets_ordered": ordered,
         "ml_never_trades": True, "ml_cannot_bypass_rules_gate": True,
+        "regime_confidence_overlay": overlay,
     }
     name = _write_json(ctx, run, "ml_training_report.json", report)
+    artifacts = {"ml_training_report": name, "signal_quality_model": "signal_quality_model.pkl"}
+    if overlay["enabled"]:
+        artifacts["regime_confidence_model"] = REGIME_CONFIDENCE_MODEL_FILE
     prog(100, "done")
     return StepResult(
         passed=ordered,
         summary={
             "n_train": len(train_rows), "n_validation": len(val_rows),
             "oos_score_buckets_ordered": ordered,
+            "regime_confidence_overlay_enabled": overlay["enabled"],
         },
-        artifacts={"ml_training_report": name, "signal_quality_model": "signal_quality_model.pkl"},
-        gate_results={"ml_trained": ordered, "ml_oos_score_buckets_ordered": ordered},
+        artifacts=artifacts,
+        gate_results={
+            "ml_trained": ordered, "ml_oos_score_buckets_ordered": ordered,
+            "regime_confidence_overlay_enabled": overlay["enabled"],
+        },
         error=None if ordered else "oos_score_buckets_not_ordered",
     )
+
+
+# Min directional-efficiency-labelled rows to even attempt the overlay walk-forward (else disabled).
+REGIME_CONFIDENCE_MIN_LABELED_ROWS = 300
+REGIME_CONFIDENCE_MODEL_FILE = "regime_confidence_model.pkl"
+
+
+def _train_regime_confidence_overlay(
+    rows: list[dict[str, str]], run_dir: Path
+) -> dict[str, object]:
+    """Train + walk-forward-validate the regime-confidence overlay; enable only if calibrated (R7).
+
+    The overlay (CLAUDE.md §10) regresses the deterministic router scores at decision time onto the
+    forward ``directional_efficiency`` label, mapping the prediction to a bounded ±0.10 confidence
+    nudge. Walk-forward by DECISION TIME (train earlier, validate later) with an embargo gap so a
+    train row's forward-efficiency window cannot bleed into validation. It is enabled ONLY if its
+    OOS predicted-adjustment buckets are strictly monotone in realised efficiency (high > mid > low)
+    - i.e. the overlay's nudge tracks real forward efficiency out-of-sample. The model artifact is
+    written ONLY when enabled, so artifact-presence == enabled and the overlay stays disabled by
+    default (§10) until this walk-forward gate passes. The overlay never trades and can only move
+    confidence by ±0.10; it cannot change the active regime or convert no-trade to tradeable.
+    """
+    labelled = [r for r in rows if (r.get("directional_efficiency") or "") != ""]
+    disabled: dict[str, object] = {
+        "enabled": False, "model_version": REGIME_CONFIDENCE_MODEL_VERSION,
+    }
+    if len(labelled) < REGIME_CONFIDENCE_MIN_LABELED_ROWS:
+        return {**disabled, "reason": "insufficient_labeled_rows", "labeled_rows": len(labelled)}
+    header = set(rows[0].keys()) if rows else set()
+    features = tuple(f for f in REGIME_CONFIDENCE_FEATURES if f in header)
+    if not features:
+        return {**disabled, "reason": "no_overlay_features_in_dataset"}
+
+    labelled.sort(key=_row_decision_time)
+    cut = int(len(labelled) * _ML_WALK_FORWARD_TRAIN_FRACTION)
+    val_rows = labelled[cut:]
+    # Precise embargo: the label looks forward DIRECTIONAL_EFFICIENCY_HORIZON_5M closed 5m bars.
+    embargo = timedelta(minutes=DIRECTIONAL_EFFICIENCY_HORIZON_5M * 5)
+    val_start = _row_decision_time(val_rows[0]) if val_rows else None
+    train_rows = [
+        r for r in labelled[:cut]
+        if val_start is None or _row_decision_time(r) <= val_start - embargo
+    ]
+    if len(train_rows) < 2 or len(val_rows) < 3:
+        return {
+            **disabled, "reason": "insufficient_walk_forward_rows",
+            "n_train": len(train_rows), "n_validation": len(val_rows),
+        }
+
+    model = RegimeConfidenceModel.train(train_rows, features=features)
+    buckets = _rc_oos_buckets(model, val_rows)
+    ordered = _buckets_monotone(buckets)
+    if ordered:
+        model.save(run_dir / REGIME_CONFIDENCE_MODEL_FILE)
+    return {
+        "enabled": ordered, "model_version": REGIME_CONFIDENCE_MODEL_VERSION,
+        "features_used": list(features), "labeled_rows": len(labelled),
+        "n_train": len(train_rows), "n_validation": len(val_rows),
+        "oos_efficiency_buckets": buckets, "oos_efficiency_buckets_ordered": ordered,
+        "max_confidence_adjustment": 0.10, "overlay_never_trades": True,
+        "overlay_cannot_change_active_regime": True,
+    }
+
+
+def _rc_oos_buckets(model: RegimeConfidenceModel, rows: list[dict[str, str]]) -> dict[str, object]:
+    """Validation rows split into low/mid/high by predicted ±0.10 nudge, each bucket's avg realised
+    directional efficiency - a calibrated overlay puts higher realised efficiency in higher buckets.
+    """
+    scored: list[tuple[float, float]] = []
+    for r in rows:
+        realised = _to_float(r.get("directional_efficiency"))
+        if realised is None:
+            continue
+        scored.append((model.predict_adjustment(r), realised))
+    if len(scored) < 3:
+        return {"low": None, "mid": None, "high": None, "n": len(scored)}
+    scored.sort(key=lambda t: t[0])
+    third = len(scored) // 3
+    low, high = scored[:third], scored[-third:]
+    mid = scored[third:-third] if len(scored) > 2 * third else []
+    return {"low": _avg_r(low), "mid": _avg_r(mid), "high": _avg_r(high), "n": len(scored)}
 
 
 def _ml_oos_buckets(model: SignalQualityModel, rows: list[dict[str, str]]) -> dict[str, object]:
@@ -1163,11 +1267,17 @@ _CSV_COLUMNS = [
     "regime_confidence", "rules_score", "hybrid_score", "setup_quality",
     # ML signal-quality numeric features (CLAUDE.md §12) so ML_TRAINING has the full snapshot.
     "risk_R", "rr_planned", "trend_score", "range_score", "breakout_score", "chop_score",
+    # Regime-confidence overlay features (R7): the deterministic router scores at decision time, in
+    # the exact key names the live router feeds the overlay (regime_confidence_features).
+    "trend_up_score", "trend_down_score",
     "relative_strength_rank_1h", "relative_strength_rank_4h", "volume_rank", "liquidity_rank",
     "volatility_percentile",
     "selection_status",
     "selected_for_execution", "hard_rejection_reason", "outcome_R", "positive_R", "hit_stop_first",
     "time_to_exit",
+    # Forward directional-efficiency label over the next 12 closed 5m bars (R7 / CLAUDE.md §10), the
+    # offline regression target for the regime-confidence overlay. Blank when too few forward bars.
+    "directional_efficiency",
 ]
 
 
@@ -1213,7 +1323,42 @@ def _label_all_candidates(
             sink.update_outcome(candidate.candidate_id, outcome)
 
 
-def _export_csv(sink: ListCandidateSink, path: Path) -> None:
+def _directional_efficiency_by_candidate(
+    sink: ListCandidateSink, candles_by_symbol: dict[str, list[Kline]]
+) -> dict[str, float]:
+    """Forward directional-efficiency label per candidate over the next 12 closed 5m bars (R7).
+
+    The label is the deterministic forward efficiency of the *5m decision stream* after each
+    candidate's decision bar - a regime-level forward outcome (CLAUDE.md §10
+    ``label_directional_efficiency_next_12_5m_bars``), used only to train the offline
+    regime-confidence overlay, never at inference. Candidates sharing a (symbol, decision-time) bar
+    share the label, as they share the regime snapshot. Forward 5m bars are sliced strictly after
+    the decision timestamp (``bisect_right``) so the label can never see the decision bar itself.
+    Returns only candidates with enough forward bars to measure (>= 3); the rest stay unlabelled.
+    """
+    frames = build_timeframes(candles_by_symbol)
+    open_times_5m = {sym: [k.open_time for k in f.decision_5m] for sym, f in frames.items()}
+    labels: dict[str, float] = {}
+    for candidate in sink.recorded:
+        frame = frames.get(candidate.symbol)
+        opens = open_times_5m.get(candidate.symbol)
+        if frame is None or opens is None:
+            continue
+        start = bisect.bisect_right(opens, candidate.timestamp)  # first 5m bar after the decision
+        forward = frame.decision_5m[start : start + DIRECTIONAL_EFFICIENCY_HORIZON_5M]
+        label = directional_efficiency_label(forward)
+        if label is not None:
+            labels[candidate.candidate_id] = label
+    return labels
+
+
+def _export_csv(
+    sink: ListCandidateSink,
+    path: Path,
+    *,
+    directional_efficiency: Mapping[str, float] | None = None,
+) -> None:
+    efficiency = directional_efficiency or {}
     with path.open("w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=_CSV_COLUMNS)
         writer.writeheader()
@@ -1225,7 +1370,22 @@ def _export_csv(sink: ListCandidateSink, path: Path) -> None:
                 event.positive_R = outcome.positive_R
                 event.hit_stop_first = outcome.hit_stop_first
                 event.time_to_exit = outcome.time_to_exit_bars
-            writer.writerow(
-                {col: ("" if getattr(event, col, None) is None else getattr(event, col))
-                 for col in _CSV_COLUMNS}
-            )
+            row = {
+                col: ("" if getattr(event, col, None) is None else getattr(event, col))
+                for col in _CSV_COLUMNS
+            }
+            # Regime-confidence overlay columns the event object does not carry (sourced directly
+            # from the candidate's decision-time regime scores + the forward efficiency label).
+            row["trend_up_score"] = _regime_score_str(c.regime_scores, "trend_up", "trend")
+            row["trend_down_score"] = _regime_score_str(c.regime_scores, "trend_down")
+            eff = efficiency.get(c.candidate_id)
+            row["directional_efficiency"] = "" if eff is None else eff
+            writer.writerow(row)
+
+
+def _regime_score_str(scores: Mapping[str, str], *keys: str) -> str:
+    """First present regime score (by key preference) as a string, or "" if none present."""
+    for key in keys:
+        if key in scores:
+            return scores[key]
+    return ""

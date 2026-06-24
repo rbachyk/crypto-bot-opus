@@ -28,6 +28,7 @@ from crypto_trading_bot.research import historical as hist
 from crypto_trading_bot.research import ops
 from crypto_trading_bot.research import workflow as wf
 from crypto_trading_bot.research.canonical_pipeline import (
+    load_regime_confidence_scorer,
     load_signal_quality_scorer,
     selected_candidates,
 )
@@ -681,6 +682,7 @@ class ResearchWorkflowService:
         universe_id = str(versioned.get("universe_id", run_id))
 
         scorer = self._signal_quality_scorer(run_id)
+        regime_scorer = self._regime_confidence_scorer(run_id)
 
         def _work() -> None:
             try:
@@ -688,6 +690,7 @@ class ResearchWorkflowService:
                     candles, session_id=session_id, universe_id=universe_id,
                     disabled_symbols=sorted(disabled), starting_equity=starting_equity,
                     event_sink=self.events, ml_scorer=scorer,
+                    regime_confidence_scorer=regime_scorer,
                 )
                 self._write_artifact_json(run_id, "paper_session_report.json", result.to_dict())
                 self._append_paper_session(run_id, result.to_dict())  # P2N: accumulate for Gate B
@@ -754,12 +757,14 @@ class ResearchWorkflowService:
         universe_id = str(versioned.get("universe_id", run_id))
         gate_b_passed = self._gate_b_passed(run_id)
         scorer = self._signal_quality_scorer(run_id)
+        regime_scorer = self._regime_confidence_scorer(run_id)
 
         def _work() -> None:
             try:
                 result = run_shadow_session(
                     candles, session_id=session_id, universe_id=universe_id,
                     disabled_symbols=sorted(disabled), event_sink=self.events, ml_scorer=scorer,
+                    regime_confidence_scorer=regime_scorer,
                 )
                 self._write_artifact_json(run_id, "shadow_session_report.json", result.to_dict())
                 self._append_shadow_session(run_id, result.to_dict())
@@ -837,11 +842,13 @@ class ResearchWorkflowService:
         universe_id = str(versioned.get("universe_id", run_id))
         place_effective = place and demo_gates.allowed
         scorer = self._signal_quality_scorer(run_id)
+        regime_scorer = self._regime_confidence_scorer(run_id)
 
         def _work() -> None:
             try:
                 selected, excluded = selected_candidates(
-                    candles, disabled_symbols=sorted(disabled), ml_scorer=scorer
+                    candles, disabled_symbols=sorted(disabled), ml_scorer=scorer,
+                    regime_confidence_scorer=regime_scorer,
                 )
                 manager = build_research_manager(symbols or ["BTCUSDT"], TradingMode.bybit_demo)
                 runner = CanonicalDemoRunner(
@@ -942,6 +949,16 @@ class ResearchWorkflowService:
         advises ranking; it can never lift a sub-gate rules_score (enforced in hybrid_score).
         """
         return load_signal_quality_scorer(self.artifacts_dir / run_id)
+
+    def _regime_confidence_scorer(self, run_id: str):  # type: ignore[no-untyped-def]
+        """Trained regime-confidence overlay for this run (R7), or None -> no overlay.
+
+        Loaded from the run's regime_confidence_model.pkl, which ML_TRAINING writes ONLY when the
+        overlay's walk-forward calibration gate passes (CLAUDE.md §10: disabled by default until
+        walk-forward passes). The overlay can only nudge confidence by ±0.10; it never changes the
+        active regime, converts no-trade to tradeable, or bypasses any gate.
+        """
+        return load_regime_confidence_scorer(self.artifacts_dir / run_id)
 
     def _read_artifact_json(self, run_id: str, name: str) -> dict[str, object] | None:
         path = safe_artifact_path(self.artifacts_dir, run_id, name)

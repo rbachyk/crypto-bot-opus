@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.portfolio_runner import MLScorer
+from crypto_trading_bot.regime.ml_confidence import RegimeConfidenceScorer
 from crypto_trading_bot.research.canonical_pipeline import selected_candidates
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.signals.candidates import CandidateSignal
@@ -73,10 +74,13 @@ def run_shadow_session(
     progress_cb: Callable[[float], None] | None = None,
     event_sink: EventSink | None = None,
     ml_scorer: MLScorer | None = None,
+    regime_confidence_scorer: RegimeConfidenceScorer | None = None,
 ) -> ShadowSessionResult:
     """Generate validated theoretical order intents over the frozen universe (no fills, no PnL).
 
     ``ml_scorer`` (the trained signal-quality model, when available) advises ranking only.
+    ``regime_confidence_scorer`` (the trained R7 overlay, when enabled) nudges router confidence by
+    at most ±0.10; with ``None`` the router runs without it.
     """
     created = datetime.now(UTC).isoformat()
     in_scope_count = len(
@@ -99,7 +103,7 @@ def run_shadow_session(
 
     selected, excluded = selected_candidates(
         candles_by_symbol, disabled_symbols=disabled_symbols, progress_cb=_progress,
-        ml_scorer=ml_scorer,
+        ml_scorer=ml_scorer, regime_confidence_scorer=regime_confidence_scorer,
     )
     symbols_in_scope = len(candles_by_symbol) - len(excluded)
     if symbols_in_scope == 0:

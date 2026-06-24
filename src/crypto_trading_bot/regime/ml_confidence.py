@@ -86,7 +86,8 @@ def directional_efficiency_label(forward_5m: Sequence[Kline]) -> float | None:
     window = list(forward_5m)[:DIRECTIONAL_EFFICIENCY_HORIZON_5M]
     if len(window) < 3:
         return None
-    return _clip01(feat.efficiency_ratio(window, len(window)))
+    # efficiency_ratio needs len(closes) > period; period = len-1 measures the whole window.
+    return _clip01(feat.efficiency_ratio(window, len(window) - 1))
 
 
 def bounded_adjustment(predicted_efficiency: float) -> float:

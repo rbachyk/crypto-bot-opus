@@ -85,6 +85,7 @@ def test_directional_efficiency_label_is_forward_and_bounded() -> None:
     rising = _trend(20, 0.01)
     eff = directional_efficiency_label(rising)
     assert eff is not None and 0.0 <= eff <= 1.0
+    assert eff > 0.9  # clean monotone climb is near-perfectly efficient (guards period off-by-1)
     assert directional_efficiency_label(rising[:2]) is None  # too few forward bars
 
 

@@ -25,6 +25,7 @@ from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.execution.candidate_recorder import ListCandidateSink
 from crypto_trading_bot.execution.portfolio_runner import MLScorer, PortfolioPaperRunner
+from crypto_trading_bot.regime.ml_confidence import RegimeConfidenceScorer
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.research.event_sink import EventSink
 from crypto_trading_bot.research.steps import _WarmupOnly, build_research_manager
@@ -91,11 +92,14 @@ def run_paper_session(
     progress_cb: Callable[[float], None] | None = None,
     event_sink: EventSink | None = None,
     ml_scorer: MLScorer | None = None,
+    regime_confidence_scorer: RegimeConfidenceScorer | None = None,
 ) -> PaperSessionResult:
     """Run a health-gated paper session over the frozen universe's candles (canonical path).
 
     ``ml_scorer`` (the trained signal-quality model, when available) advises candidate ranking only;
     with ``None`` ranking is rules-only. It can never lift a sub-gate rules_score (hybrid_score).
+    ``regime_confidence_scorer`` (the trained R7 overlay, when enabled) nudges the router confidence
+    by at most ±0.10; with ``None`` the router runs without it.
     """
     created = datetime.now(UTC).isoformat()
     disabled = set(disabled_symbols)
@@ -120,7 +124,7 @@ def run_paper_session(
         trading_mode=TradingMode.paper,
         starting_equity=starting_equity,
         market_context_symbols=(),
-        regime_router=RegimeRouterV2(),
+        regime_router=RegimeRouterV2(ml_confidence=regime_confidence_scorer),
         alpha_modules=PRODUCTION_MODULES,
         candidate_sink=sink,
         ml_scorer=ml_scorer,
