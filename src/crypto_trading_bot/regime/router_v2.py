@@ -39,6 +39,12 @@ ENTER_THRESHOLD = 0.67
 EXIT_THRESHOLD = 0.45
 CONFIRMATION_WINDOW = 5
 CONFIRMATION_REQUIRED = 3
+# Fast-confirm path (EXIT-3): a *clearly strong* regime confirms after fewer bars, cutting detector
+# lag so a fast move (esp. trend_down) is entered nearer its onset, not after it is spent. It only
+# shortcuts when the score is well above the normal enter gate, so marginal signals still need the
+# full 3-of-5 and jitter stays bounded (the >4-flips/2h override is the backstop).
+STRONG_ENTER_THRESHOLD = 0.80
+STRONG_CONFIRM_REQUIRED = 2
 MIN_DWELL_BARS = 6
 TRANSITION_BARS = 2
 
@@ -402,11 +408,22 @@ class RegimeRouterV2:
         return below / len(hist)
 
     def _confirmed_regime(self, st: _SymbolState) -> ProductionRegime | None:
-        if len(st.confirm) < CONFIRMATION_REQUIRED:
+        cand, _ = st.confirm[-1] if st.confirm else (None, 0.0)
+        if cand is None:
             return None
-        cand, _ = st.confirm[-1]
-        hits = sum(1 for r, s in st.confirm if r == cand and s >= ENTER_THRESHOLD)
-        return cand if hits >= CONFIRMATION_REQUIRED else None
+        # Standard gate: candidate score >= 0.67 for 3 of the last 5 closed bars (CLAUDE.md §10).
+        if len(st.confirm) >= CONFIRMATION_REQUIRED:
+            hits = sum(1 for r, s in st.confirm if r == cand and s >= ENTER_THRESHOLD)
+            if hits >= CONFIRMATION_REQUIRED:
+                return cand
+        # Fast gate (EXIT-3): the last STRONG_CONFIRM_REQUIRED bars all score the SAME candidate
+        # >= STRONG_ENTER_THRESHOLD - a clearly strong move confirms a bar sooner (less lag).
+        recent = list(st.confirm)[-STRONG_CONFIRM_REQUIRED:]
+        if len(recent) >= STRONG_CONFIRM_REQUIRED and all(
+            r == cand and s >= STRONG_ENTER_THRESHOLD for r, s in recent
+        ):
+            return cand
+        return None
 
     def _register_flip(self, st: _SymbolState, timestamp: datetime) -> None:
         st.flips.append(timestamp)
