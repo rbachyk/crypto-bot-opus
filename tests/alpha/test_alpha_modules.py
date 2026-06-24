@@ -12,7 +12,11 @@ from crypto_trading_bot.alpha import (
     FailedBreakoutTrap,
     RelativeStrengthPullback,
 )
-from crypto_trading_bot.alpha.base import AlphaContext
+from crypto_trading_bot.alpha.base import (
+    ROUND_TRIP_COST_RATE,
+    AlphaContext,
+    expected_move_cost_multiple,
+)
 from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
 from crypto_trading_bot.regime.router_v2 import ProductionRegime as R
 from crypto_trading_bot.strategies.base import SignalType
@@ -166,3 +170,48 @@ def _dataclass_replace_regime(ctx: AlphaContext, regime: R) -> AlphaContext:
     from dataclasses import replace
 
     return replace(ctx, active_regime=regime)
+
+
+# --- §13 cost-multiple gate (run f7c242 cost-wall fix) ----------------------
+
+
+def test_expected_move_cost_multiple_is_move_over_round_trip_cost() -> None:
+    # 1% target move on a 100 entry, against the ~17 bps round-trip cost.
+    assert expected_move_cost_multiple(D("100"), D("101")) == D("0.01") / ROUND_TRIP_COST_RATE
+    assert expected_move_cost_multiple(D("100"), None) == 0  # no target -> 0
+    assert expected_move_cost_multiple(D("0"), D("101")) == 0  # bad entry -> 0
+
+
+def _tiny_move_ctx(direction: SignalType, regime: R) -> AlphaContext:
+    """Valid-geometry context whose RR is ~2 but whose absolute move is far below the cost wall."""
+    candles = _pullback_candles()
+    entry = candles[-1].close
+    if direction == SignalType.long:
+        stop, target = entry * D("0.9999"), entry * D("1.0002")  # ~0.02% move, rr ~2
+    else:
+        stop, target = entry * D("1.0001"), entry * D("0.9998")
+    return AlphaContext(
+        symbol="X", active_regime=regime, regime_confidence=D("0.8"), direction=direction,
+        entry=entry, stop=stop, target=target, candles=candles,
+        relative_strength_rank_1h=D("0.8"), relative_strength_rank_4h=D("0.7"),
+        volume_rank=D("0.8"),
+    )
+
+
+def test_pullback_rejects_below_cost_multiple() -> None:
+    res = RelativeStrengthPullback().evaluate(_tiny_move_ctx(SignalType.long, R.trend_up))
+    assert res is not None and not res.hard_gate_passed
+    assert res.rejection_reason == "expected_move_below_cost_multiple"
+
+
+def test_compression_rejects_below_cost_multiple() -> None:
+    ctx = _tiny_move_ctx(SignalType.long, R.breakout_expansion)
+    res = CompressionBreakoutRanked().evaluate(ctx)
+    assert res is not None and not res.hard_gate_passed
+    assert res.rejection_reason == "expected_move_below_cost_multiple"
+
+
+def test_failed_breakout_trap_rejects_below_cost_multiple() -> None:
+    res = FailedBreakoutTrap().evaluate(_tiny_move_ctx(SignalType.long, R.range))
+    assert res is not None and not res.hard_gate_passed
+    assert res.rejection_reason == "expected_move_below_cost_multiple"

@@ -10,7 +10,13 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from crypto_trading_bot.alpha.base import AlphaContext, AlphaResult, clamp01, rr_quality
+from crypto_trading_bot.alpha.base import (
+    AlphaContext,
+    AlphaResult,
+    clamp01,
+    expected_move_cost_multiple,
+    rr_quality,
+)
 from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
@@ -20,6 +26,7 @@ _MIN_CANDLES = 30
 _RANGE_PERIOD = 20
 _LOOKBACK = 50
 _MIN_RR = Decimal("1.8")
+_MIN_COST_MULTIPLE = Decimal("3.5")  # §13.2: expected move >= 3.5x round-trip cost
 _MAX_COMPRESSION_PCT = Decimal("0.30")
 _MIN_BODY = Decimal("0.55")
 _MIN_VOLUME_RANK = Decimal("0.55")
@@ -46,6 +53,8 @@ class CompressionBreakoutRanked:
 
         if rr < _MIN_RR:
             return self._reject(ctx, "rr_below_threshold")
+        if expected_move_cost_multiple(ctx.entry, ctx.target) < _MIN_COST_MULTIPLE:
+            return self._reject(ctx, "expected_move_below_cost_multiple")
         if compression_pct > _MAX_COMPRESSION_PCT:
             return self._reject(ctx, "no_prior_compression")
         if body < _MIN_BODY:

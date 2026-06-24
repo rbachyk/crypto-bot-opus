@@ -11,7 +11,13 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from crypto_trading_bot.alpha.base import AlphaContext, AlphaResult, clamp01, rr_quality
+from crypto_trading_bot.alpha.base import (
+    AlphaContext,
+    AlphaResult,
+    clamp01,
+    expected_move_cost_multiple,
+    rr_quality,
+)
 from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
@@ -21,6 +27,10 @@ _MIN_CANDLES = 14
 _RANGE_AGE_MIN = 12
 _MIN_RR = Decimal("1.5")
 _MIN_RECLAIM = Decimal("0.55")
+# §13.3 gives no explicit cost multiple, but tiny mean-reversion targets are the worst cost-wall
+# offenders (research run f7c242: this module was 99.9% of candidates, avg -0.78R, driven almost
+# entirely by sub-0.1%-stop trades). Require the same 3.0x floor as the trend module.
+_MIN_COST_MULTIPLE = Decimal("3.0")
 
 
 class FailedBreakoutTrap:
@@ -51,6 +61,8 @@ class FailedBreakoutTrap:
 
         if rr < _MIN_RR:
             return self._reject(ctx, "rr_below_threshold")
+        if expected_move_cost_multiple(ctx.entry, ctx.target) < _MIN_COST_MULTIPLE:
+            return self._reject(ctx, "expected_move_below_cost_multiple")
         if not poked:
             return self._reject(ctx, "no_failed_breakout")
         if reclaim_strength < _MIN_RECLAIM:

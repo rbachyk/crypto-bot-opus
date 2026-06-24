@@ -10,7 +10,13 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from crypto_trading_bot.alpha.base import AlphaContext, AlphaResult, clamp01, rr_quality
+from crypto_trading_bot.alpha.base import (
+    AlphaContext,
+    AlphaResult,
+    clamp01,
+    expected_move_cost_multiple,
+    rr_quality,
+)
 from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
@@ -20,6 +26,7 @@ _MIN_CANDLES = 30
 _ATR_PERIOD = 14
 _SWING = 20
 _MIN_RR = Decimal("1.8")
+_MIN_COST_MULTIPLE = Decimal("3.0")  # §13.1: expected move >= 3.0x round-trip cost
 _RS1H_MIN = Decimal("0.65")
 _RS4H_MIN = Decimal("0.55")
 _PULLBACK_LO = Decimal("0.3")
@@ -53,6 +60,8 @@ class RelativeStrengthPullback:
         # Hard gates (order gives a specific reason).
         if rr < _MIN_RR:
             return self._reject(ctx, "rr_below_threshold")
+        if expected_move_cost_multiple(ctx.entry, ctx.target) < _MIN_COST_MULTIPLE:
+            return self._reject(ctx, "expected_move_below_cost_multiple")
         if ctx.relative_strength_rank_1h < _RS1H_MIN or ctx.relative_strength_rank_4h < _RS4H_MIN:
             return self._reject(ctx, "weak_relative_strength")
         if not (_PULLBACK_LO <= pullback_atr <= _PULLBACK_HI):

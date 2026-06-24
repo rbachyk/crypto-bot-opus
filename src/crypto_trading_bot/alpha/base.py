@@ -18,12 +18,22 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Protocol, runtime_checkable
 
+from crypto_trading_bot.backtest.costs import ConservativeCostModel
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
+
+# Round-trip taker cost as a fraction of price: fee + half-spread + slippage on BOTH entry and exit,
+# kept in sync with the ConservativeCostModel the labeller/backtester use (~17 bps by default). A
+# candidate whose expected move is not a healthy multiple of this is a structural loser - fees and
+# slippage dominate the (tiny) risk distance regardless of direction - so CLAUDE.md §13 requires
+# "expected move >= Nx round-trip cost" as a hard gate. Empirically (run f7c242) candidates with
+# expected move < ~3x cost averaged sharply negative R purely from this cost wall.
+_COST = ConservativeCostModel()
+ROUND_TRIP_COST_RATE = 2 * (_COST.taker_fee_rate + _COST.half_spread_rate + _COST.slippage_rate)
 
 
 def clamp01(value: Decimal) -> Decimal:
@@ -37,6 +47,18 @@ def clamp01(value: Decimal) -> Decimal:
 def rr_quality(rr: Decimal) -> Decimal:
     """Map a planned reward:risk to ``[0, 1]`` (rr 1 -> 0, rr 4 -> 1). Fixed, not fitted."""
     return clamp01((rr - _ONE) / Decimal("3"))
+
+
+def expected_move_cost_multiple(entry: Decimal, target: Decimal | None) -> Decimal:
+    """Distance to target as a multiple of the round-trip cost (0 when no target / bad entry).
+
+    e.g. a value of 3.0 means the planned move to target is 3x the round-trip fee+slippage+spread.
+    Used by the alpha modules' §13 cost-multiple hard gate to reject structural cost-wall losers.
+    """
+    if target is None or entry <= _ZERO or ROUND_TRIP_COST_RATE <= _ZERO:
+        return _ZERO
+    expected_move = abs(target - entry) / entry
+    return expected_move / ROUND_TRIP_COST_RATE
 
 
 @dataclass(frozen=True)
