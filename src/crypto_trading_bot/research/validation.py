@@ -84,6 +84,9 @@ _EVIDENCE_FIELDS: dict[str, tuple[str, ...]] = {
         "date_range_days",
     ),
     "ml_readiness_report.json": ("ml_ready", "ml_blockers"),
+    "ml_training_report.json": (
+        "model_version", "labeled_rows", "n_train", "n_validation", "oos_score_buckets_ordered",
+    ),
     "backtest_gate_report.json": (
         "backtest_gate_passed", "backtest_gate_blockers", "dataset_readiness_passed",
         "performance_passed",
@@ -117,6 +120,13 @@ def evidence_summary(name: str, content: object) -> dict[str, object] | None:
         ga = content["gate_a"]
         out["gate_a_passed"] = ga.get("gate_a_passed")
         out["gate_a_blockers"] = ga.get("gate_a_blockers")
+    # The regime-confidence overlay status is nested in the ML training report; flatten its headline
+    # (enabled + reason) so the UI shows whether RegimeMLConfidenceV1 trained and, if not, why.
+    overlay = content.get("regime_confidence_overlay")
+    if name == "ml_training_report.json" and isinstance(overlay, dict):
+        out["regime_confidence_overlay_enabled"] = overlay.get("enabled")
+        if overlay.get("reason") is not None:
+            out["regime_confidence_overlay_reason"] = overlay.get("reason")
     return out or None
 
 

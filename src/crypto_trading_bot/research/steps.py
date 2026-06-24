@@ -867,6 +867,9 @@ def step_ml_training(run: WorkflowRun, ctx: StepContext, prog: Progress) -> Step
             "n_train": len(train_rows), "n_validation": len(val_rows),
             "oos_score_buckets_ordered": ordered,
             "regime_confidence_overlay_enabled": overlay["enabled"],
+            # The reason is present only when the overlay stayed disabled (e.g. too few labelled
+            # rows / not calibrated), so the dashboard can show why at a glance.
+            "regime_confidence_overlay_reason": overlay.get("reason"),
         },
         artifacts=artifacts,
         gate_results={

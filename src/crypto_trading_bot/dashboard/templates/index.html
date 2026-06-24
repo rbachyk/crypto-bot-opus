@@ -920,6 +920,28 @@ function wfRenderJob(job){
   else { cancel.style.display='none'; }
   if(del){ if(!activeState){ del.style.display='inline-block'; del.onclick=()=>wfDeleteJob(job.job_id); } else { del.style.display='none'; } }
 }
+// Readable per-step summary cell. ML_TRAINING and BACKTEST_GATE get a friendly badge (so e.g.
+// "did RegimeMLConfidenceV1 train?" is legible at a glance); every other step shows its raw JSON.
+function wfSummary(s){
+  const m=s.summary||{};
+  if(!Object.keys(m).length) return '';
+  if(s.step==='ML_TRAINING'){
+    const sq=m.oos_score_buckets_ordered===true?'<span class="pos">ordered ✓</span>'
+            :m.oos_score_buckets_ordered===false?'<span class="neg">not ordered</span>':'<span class="muted">n/a</span>';
+    let ov;
+    if(m.regime_confidence_overlay_enabled===true) ov='<span class="pos">enabled ✓</span>';
+    else if(m.regime_confidence_overlay_enabled===false) ov='<span class="neg">disabled</span>'
+            +(m.regime_confidence_overlay_reason?' <span class="muted">('+m.regime_confidence_overlay_reason+')</span>':'');
+    else ov='<span class="muted">n/a</span>';
+    return 'Signal-quality buckets: '+sq+'<br>RegimeMLConfidenceV1 overlay: '+ov;
+  }
+  if(s.step==='BACKTEST_GATE'){
+    const bg=m.backtest_gate_passed===true?'<span class="pos">PASSED</span>':'<span class="neg">not passed</span>';
+    const bl=(m.backtest_gate_blockers&&m.backtest_gate_blockers.length)?' <span class="muted">('+m.backtest_gate_blockers.join(', ')+')</span>':'';
+    return 'Gate A (backtest→paper): '+bg+bl;
+  }
+  return JSON.stringify(m);
+}
 function wfRender(run, active, gates, latestJob){
   wfRenderJob(latestJob!==undefined?latestJob:active);
   const g=run.gate_results||{};
@@ -955,7 +977,7 @@ function wfRender(run, active, gates, latestJob){
       +'<td class="'+stCls+'">'+s.status+'</td>'
       +'<td class="muted">'+(s.blocked_reason||'')+'</td>'
       +'<td class="muted">'+(s.last_run_at?tstamp(s.last_run_at):'—')+'</td>'
-      +'<td class="muted wf-summary">'+(Object.keys(s.summary||{}).length?JSON.stringify(s.summary):'')+'</td>'
+      +'<td class="muted wf-summary">'+wfSummary(s)+'</td>'
       +'<td>'+artLinks+'</td>'
       +'<td class="wf-action">'+btn+'</td>';
     tb.appendChild(tr);
