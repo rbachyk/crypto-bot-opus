@@ -54,6 +54,22 @@ class AlphaContext:
     relative_strength_rank_1h: Decimal = Decimal("0.5")
     relative_strength_rank_4h: Decimal = Decimal("0.5")
     volume_rank: Decimal = Decimal("0.5")
+    # --- Funding/OI overlay (Dataset V2/V3, CLAUDE.md §7) ----------------------------------------
+    # Neutral + missing-flagged by default. Only the EXPERIMENTAL FundingOISqueezeContinuation
+    # module reads these; production candle-only generation leaves them absent (has_* False), so
+    # that module always hard-gate-fails there. Never drop a candidate just for missing funding/OI.
+    has_funding: bool = False
+    funding_zscore_30d: Decimal = Decimal("0")
+    funding_sign: int = 0  # sign of the current funding rate: -1, 0, or +1
+    has_open_interest: bool = False
+    oi_change_1h: Decimal = Decimal("0")  # fractional OI change over the last 1h (0.05 = +5%)
+    # --- Market-shock context (CLAUDE.md §13.5) ------------------------------------------------
+    # By default no shock, so the EXPERIMENTAL MarketShockRelativeStrength module stays idle.
+    market_shock_active: bool = False
+    universe_breadth_stable: bool = False
+    return_vs_universe_median: Decimal = Decimal("0")  # symbol shock-window return minus the median
+    reclaimed_vwap: bool = False
+    holds_higher_low: bool = False
 
     @property
     def planned_rr(self) -> Decimal:
