@@ -91,6 +91,9 @@ IMPLEMENTED_STEPS: frozenset[WorkflowStep] = frozenset(
         # R6 (P2Q): offline ML signal-quality training. Still gated behind ml_ready + gate_a_passed
         # (see blocked_reason); the model only ranks candidates, never trades.
         WorkflowStep.ml_training,
+        # Gate A (§14) backtest->paper promotion verdict. Real pass/fail on the R9 promotion
+        # evidence (edge after costs + ranked selector beats baselines); places no orders.
+        WorkflowStep.backtest_gate,
     }
 )
 
@@ -159,9 +162,10 @@ STEP_GUIDANCE: dict[WorkflowStep, dict[str, str]] = {
         "blocked_if": "Gate A / ML readiness not passed (ml_ready must be true).",
     },
     WorkflowStep.backtest_gate: {
-        "purpose": "Backtest promotion gate (later phase; locked).",
-        "next_if_passed": "Paper gate.",
-        "blocked_if": "ML training has not passed.",
+        "purpose": "Gate A (§14): backtest->paper promotion verdict on edge after costs + the "
+        "ranked selector beating the first-valid/random-valid baselines. Places no orders.",
+        "next_if_passed": "Paper gate (locked; promoting to a paper session is a human call).",
+        "blocked_if": "ML training has not passed; fails until the strategy shows edge.",
     },
     WorkflowStep.paper_gate: {
         "purpose": "Paper-trading promotion gate (later phase; locked).",
@@ -192,7 +196,7 @@ _ACTION_LABELS: dict[WorkflowStep, str] = {
     WorkflowStep.threshold_diagnostics: "Run threshold diagnostics",
     WorkflowStep.ml_readiness_gate: "Check ML readiness",
     WorkflowStep.ml_training: "Train ML",
-    WorkflowStep.backtest_gate: "Backtest promotion (locked)",
+    WorkflowStep.backtest_gate: "Run backtest gate (Gate A)",
     WorkflowStep.paper_gate: "Paper gate (locked)",
     WorkflowStep.demo_gate: "Demo gate (locked)",
     WorkflowStep.mainnet_gate: "Mainnet gate (locked)",

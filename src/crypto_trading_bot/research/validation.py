@@ -84,6 +84,10 @@ _EVIDENCE_FIELDS: dict[str, tuple[str, ...]] = {
         "date_range_days",
     ),
     "ml_readiness_report.json": ("ml_ready", "ml_blockers"),
+    "backtest_gate_report.json": (
+        "backtest_gate_passed", "backtest_gate_blockers", "dataset_readiness_passed",
+        "performance_passed",
+    ),
     "gate_a_report.json": (
         "gate_a_passed", "gate_a_blockers", "eligible_symbols", "selected_universe_size",
         "date_range_days", "total_candidates", "executed_selected_candidates",

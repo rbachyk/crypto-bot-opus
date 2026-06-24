@@ -199,12 +199,14 @@ def test_artifact_marked_stale_when_input_params_change(service: ResearchWorkflo
     assert run.steps[W.data_validation].status == StepStatus.stale
 
 
-def test_implemented_steps_are_acquisition_through_ml_training() -> None:
-    # The 11-step chain runs in order; ML_TRAINING (R6) is also implemented but separately gated
-    # behind ml_ready + gate_a, so it is not part of the linear order.
+def test_implemented_steps_are_acquisition_through_backtest_gate() -> None:
+    # The 11-step chain runs in order; ML_TRAINING (R6) and BACKTEST_GATE (Gate A) are also
+    # implemented but separately gated (ml_ready + gate_a; ml_training), so they are not in the
+    # linear order - they are recommended in their own order in the verdict block.
     assert len(_IMPLEMENTED_ORDER) == 11
-    assert frozenset(_IMPLEMENTED_ORDER) | {W.ml_training} == IMPLEMENTED_STEPS
-    assert W.ml_training in IMPLEMENTED_STEPS and len(IMPLEMENTED_STEPS) == 12
+    deferred = {W.ml_training, W.backtest_gate}
+    assert frozenset(_IMPLEMENTED_ORDER) | deferred == IMPLEMENTED_STEPS
+    assert deferred <= IMPLEMENTED_STEPS and len(IMPLEMENTED_STEPS) == 13
 
 
 # --- safety: no live exchange client, CLI fallback still works ----------------

@@ -1013,6 +1013,61 @@ def _to_float(value: object) -> float | None:
         return None
 
 
+def step_backtest_gate(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
+    """Gate A - backtest->paper promotion (CLAUDE.md §14). Consumes the R9 promotion evidence.
+
+    A strategy may be promoted to paper only when the dataset is substantial/clean (the dataset
+    readiness ``gate_a_passed``) AND its scoring/router selection demonstrably adds value after
+    costs (the §14 performance + value-added criteria computed into the candidate report: profit
+    factor, avg R, drawdown, score-bucket monotonicity, single-symbol concentration, and the ranked
+    selector beating the first-valid + random-valid baselines with positive router value).
+
+    Unlike the dataset gate, THIS step is a real pass/fail: it fails when the strategy has not shown
+    edge, which is the point of a promotion gate. It places no orders and unlocks only the (still
+    locked) paper-promotion step - it does not start a paper session.
+    """
+    prog(40, "reading candidate dataset report")
+    report = _read_report(ctx, run)
+    raw_evidence = report.get("performance_evidence")
+    evidence = raw_evidence if isinstance(raw_evidence, dict) else {}
+    dataset_ready = bool(run.gate_results.get("gate_a_passed", False))
+    performance_passed = bool(evidence.get("gate_a_performance_passed", False))
+    passed = dataset_ready and performance_passed
+    blockers: list[str] = []
+    if not dataset_ready:
+        blockers.append("dataset_readiness_gate_a_not_passed")
+    if not performance_passed:
+        blockers.append("performance_or_value_added_not_passed")
+
+    prog(80, "writing backtest_gate_report")
+    gate_report = {
+        "backtest_gate_passed": passed,
+        "backtest_gate_blockers": blockers,
+        "dataset_readiness_passed": dataset_ready,
+        "performance_passed": performance_passed,
+        "performance_evidence": evidence,
+        "created_at": datetime.now(UTC).isoformat(),
+        "source_artifacts": [_REPORT_FILE, "gate_a_report.json"],
+        "note": (
+            "Gate A backtest->paper promotion (§14). Fails until the strategy shows edge after "
+            "costs AND the ranked selector beats the first-valid/random-valid baselines. Promotion "
+            "to a paper session still requires a human decision; this gate never places orders."
+        ),
+    }
+    name = _write_json(ctx, run, "backtest_gate_report.json", gate_report)
+    prog(100, "done")
+    return StepResult(
+        passed=passed,
+        summary={
+            "backtest_gate_passed": passed, "backtest_gate_blockers": blockers,
+            "dataset_readiness_passed": dataset_ready, "performance_passed": performance_passed,
+        },
+        artifacts={"backtest_gate_report": name},
+        gate_results={"backtest_gate_passed": passed},
+        error=None if passed else "backtest_gate_not_passed",
+    )
+
+
 EXECUTORS = {
     WorkflowStep.symbol_discovery: step_symbol_discovery,
     WorkflowStep.symbol_selection: step_symbol_selection,
@@ -1026,6 +1081,7 @@ EXECUTORS = {
     WorkflowStep.threshold_diagnostics: step_threshold_diagnostics,
     WorkflowStep.ml_readiness_gate: step_ml_readiness_gate,
     WorkflowStep.ml_training: step_ml_training,
+    WorkflowStep.backtest_gate: step_backtest_gate,
 }
 
 
