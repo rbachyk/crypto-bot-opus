@@ -1,10 +1,14 @@
-"""FailedBreakoutTrap - fade a failed range break back toward the mean (CLAUDE.md §13.3).
+"""FailedBreakoutTrap - fade a *failed* range break back to the mean (CLAUDE.md §13.3).
 
-Only in ``range``. The setup is a poke outside the established range that fails (no follow-through)
-and closes back inside, trapping breakout traders. Long fades a failed breakdown (poke below the
-range low, reclaim); short fades a failed breakout (poke above the range high, rejection).
-``setup_quality`` is the fixed CLAUDE.md blend of regime confidence, range quality, failure-speed
-quality, reclaim strength, and RR quality. No averaging-down: a single hard stop is assumed.
+Only in ``range``. A real failed breakout (not a single boundary wick): a bar CLOSES outside an
+established range (a genuine breakout), the very next bar fails to follow through and CLOSES back
+inside (trapping the breakout traders), with a rejection wick. The fade targets the range midpoint
+(a mean-reversion move), with the stop just beyond the failed-break extreme - so this module
+OVERRIDES the generic 4R geometry with its own midpoint target / poke stop.
+
+Long fades a failed breakdown (close below the low, then back inside); short fades a failed breakout
+(close above the high, then back inside). It is the mirror of a breakout, but its confirmation is
+the *failure* rather than the follow-through.
 """
 
 from __future__ import annotations
@@ -22,15 +26,16 @@ from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
 
+_ZERO = Decimal("0")
 _ONE = Decimal("1")
-_MIN_CANDLES = 14
-_RANGE_AGE_MIN = 12
-_MIN_RR = Decimal("1.5")
-_MIN_RECLAIM = Decimal("0.55")
-# §13.3 gives no explicit cost multiple, but tiny mean-reversion targets are the worst cost-wall
-# offenders (research run f7c242: this module was 99.9% of candidates, avg -0.78R, driven almost
-# entirely by sub-0.1%-stop trades). Require the same 3.0x floor as the trend module.
-_MIN_COST_MULTIPLE = Decimal("3.0")
+_TWO = Decimal("2")
+_RANGE_AGE_MIN = 24  # §13.3: range age >= 24 closed bars
+_MIN_CANDLES = _RANGE_AGE_MIN + 3
+_ATR_PERIOD = 14
+_MIN_RR = Decimal("1.2")  # §13.3
+_MIN_REJECTION_WICK = Decimal("0.35")  # §13.3: rejection wick >= 35% of the candle range
+_STOP_BUFFER_ATR = Decimal("0.25")  # stop sits a little beyond the failed-break extreme
+_MIN_COST_MULTIPLE = Decimal("3.0")  # the midpoint move must clear the cost wall (else it's noise)
 
 
 class FailedBreakoutTrap:
@@ -40,62 +45,90 @@ class FailedBreakoutTrap:
     def evaluate(self, ctx: AlphaContext) -> AlphaResult | None:
         if ctx.active_regime != ProductionRegime.range:
             return None
-        if len(ctx.candles) < _MIN_CANDLES + 1:
+        if len(ctx.candles) < _MIN_CANDLES:
+            return self._reject(ctx, "insufficient_setup_data")
+        atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
+        if atr <= _ZERO:
             return self._reject(ctx, "insufficient_setup_data")
 
         is_long = ctx.direction == SignalType.long
-        rr = ctx.planned_rr
-        window = ctx.candles[-(_RANGE_AGE_MIN + 1):-1]
-        range_hi = max(float(c.high) for c in window)
-        range_lo = min(float(c.low) for c in window)
-        last = ctx.candles[-1]
-        lo, hi, close = float(last.low), float(last.high), float(last.close)
+        entry = ctx.entry
+        # The established range EXCLUDES the breakout bar (-2) and the failure bar (-1).
+        window = ctx.candles[-(_RANGE_AGE_MIN + 2):-2]
+        range_hi = max(Decimal(str(c.high)) for c in window)
+        range_lo = min(Decimal(str(c.low)) for c in window)
+        midpoint = (range_hi + range_lo) / _TWO
+        breakout_bar, last = ctx.candles[-2], ctx.candles[-1]
 
         if is_long:
-            poked = lo < range_lo and close > range_lo  # broke below, closed back inside
+            # Failed breakdown: -2 closed below the range, -1 closed back inside.
+            failed = Decimal(str(breakout_bar.close)) < range_lo < Decimal(str(last.close))
+            poke = min(Decimal(str(breakout_bar.low)), Decimal(str(last.low)))
+            stop = poke - _STOP_BUFFER_ATR * atr
+            rejection_wick = self._lower_wick_fraction(last)
+            target = midpoint
         else:
-            poked = hi > range_hi and close < range_hi  # broke above, closed back inside
+            failed = Decimal(str(breakout_bar.close)) > range_hi > Decimal(str(last.close))
+            poke = max(Decimal(str(breakout_bar.high)), Decimal(str(last.high)))
+            stop = poke + _STOP_BUFFER_ATR * atr
+            rejection_wick = self._upper_wick_fraction(last)
+            target = midpoint
 
-        reclaim = Decimal(str(feat.close_location_value(last)))
-        reclaim_strength = reclaim if is_long else _ONE - reclaim
+        risk = abs(entry - stop)
+        rr = abs(target - entry) / risk if risk > _ZERO else _ZERO
 
+        # Hard gates (order gives a specific reason).
+        if not failed:
+            return self._reject(ctx, "no_failed_breakout")
+        if (is_long and target <= entry) or (not is_long and target >= entry):
+            return self._reject(ctx, "midpoint_already_passed")  # already closed past the mean
+        if rejection_wick < _MIN_REJECTION_WICK:
+            return self._reject(ctx, "weak_rejection_wick")
         if rr < _MIN_RR:
             return self._reject(ctx, "rr_below_threshold")
-        if expected_move_cost_multiple(ctx.entry, ctx.target) < _MIN_COST_MULTIPLE:
+        if expected_move_cost_multiple(entry, target) < _MIN_COST_MULTIPLE:
             return self._reject(ctx, "expected_move_below_cost_multiple")
-        if not poked:
-            return self._reject(ctx, "no_failed_breakout")
-        if reclaim_strength < _MIN_RECLAIM:
-            return self._reject(ctx, "weak_reclaim")
 
         range_quality = clamp01(_ONE - Decimal(str(feat.efficiency_ratio(ctx.candles, 14))))
-        failure_speed_quality = Decimal(str(feat.body_strength(last)))
         setup_quality = clamp01(
-            Decimal("0.25") * ctx.regime_confidence
-            + Decimal("0.20") * range_quality
-            + Decimal("0.20") * failure_speed_quality
-            + Decimal("0.20") * reclaim_strength
-            + Decimal("0.15") * rr_quality(rr)
+            Decimal("0.30") * ctx.regime_confidence
+            + Decimal("0.25") * range_quality
+            + Decimal("0.25") * rejection_wick
+            + Decimal("0.20") * rr_quality(rr)
         )
         return AlphaResult(
             strategy_module=self.name,
             direction=ctx.direction,
             setup_quality=setup_quality,
-            trigger_quality=reclaim_strength,
+            trigger_quality=rejection_wick,
             rr_planned=rr,
-            entry_planned=ctx.entry,
-            stop_planned=ctx.stop,
-            tp_planned=ctx.target,
+            entry_planned=entry,
+            stop_planned=stop,   # override: just beyond the failed-break extreme
+            tp_planned=target,   # override: the range midpoint, not the generic 4R target
             hard_gate_passed=True,
             rejection_reason=None,
         )
+
+    @staticmethod
+    def _lower_wick_fraction(candle: object) -> Decimal:
+        hi, lo = Decimal(str(candle.high)), Decimal(str(candle.low))  # type: ignore[attr-defined]
+        op, cl = Decimal(str(candle.open)), Decimal(str(candle.close))  # type: ignore[attr-defined]
+        rng = hi - lo
+        return (min(op, cl) - lo) / rng if rng > _ZERO else _ZERO
+
+    @staticmethod
+    def _upper_wick_fraction(candle: object) -> Decimal:
+        hi, lo = Decimal(str(candle.high)), Decimal(str(candle.low))  # type: ignore[attr-defined]
+        op, cl = Decimal(str(candle.open)), Decimal(str(candle.close))  # type: ignore[attr-defined]
+        rng = hi - lo
+        return (hi - max(op, cl)) / rng if rng > _ZERO else _ZERO
 
     def _reject(self, ctx: AlphaContext, reason: str) -> AlphaResult:
         return AlphaResult(
             strategy_module=self.name,
             direction=ctx.direction,
-            setup_quality=Decimal("0"),
-            trigger_quality=Decimal("0"),
+            setup_quality=_ZERO,
+            trigger_quality=_ZERO,
             rr_planned=ctx.planned_rr,
             entry_planned=ctx.entry,
             stop_planned=ctx.stop,

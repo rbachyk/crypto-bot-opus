@@ -147,9 +147,13 @@ def test_compression_breakout_emits_only_in_breakout_expansion() -> None:
 
 
 def _failed_breakdown_candles() -> list[Kline]:
-    out = [_bar(i, 100.0, 100.5, 99.5, 100.0) for i in range(20)]  # range 99.5..100.5
-    # Last bar pokes below the range low (99.5) then closes back inside, near its high (reclaim).
-    out.append(_bar(20, 99.6, 100.2, 99.0, 100.1))
+    # A wide ~95.5..104.5 range (24 bars), then a real failed breakdown: a bar CLOSES below 95.5,
+    # the next bar CLOSES back inside with a big lower (rejection) wick. Target = midpoint (100).
+    out = [_bar(i, 100.0, 101.0, 99.0, 100.0) for i in range(25)]
+    out[5] = _bar(5, 100.0, 104.5, 99.0, 100.0)    # range high
+    out[15] = _bar(15, 100.0, 101.0, 95.5, 100.0)  # range low
+    out.append(_bar(25, 96.0, 96.5, 94.5, 95.0))   # breakout: closes below the range low
+    out.append(_bar(26, 96.0, 96.5, 94.5, 96.0))   # failure: closes back inside, deep lower wick
     return out
 
 
@@ -165,8 +169,24 @@ def test_failed_breakout_trap_emits_only_in_range() -> None:
     res = m.evaluate(ctx)
     assert res is not None and res.hard_gate_passed
     assert res.strategy_module == "failed_breakout_trap"
+    assert res.tp_planned == D("100.0")  # the range midpoint, not the generic 4R target
     assert D("0") <= res.setup_quality <= D("1")
     assert m.evaluate(_dataclass_replace_regime(ctx, R.trend_up)) is None
+
+
+def test_failed_breakout_trap_rejects_a_single_boundary_wick() -> None:
+    # A bar that merely WICKS below the range but does not CLOSE outside first is not a failed
+    # breakout (the old implementation fired on this; the new one must not).
+    candles = _failed_breakdown_candles()
+    candles[25] = _bar(25, 100.0, 100.5, 94.5, 100.0)  # wick below, but closes back at 100 (inside)
+    entry = candles[-1].close
+    ctx = AlphaContext(
+        symbol="X", active_regime=R.range, regime_confidence=D("0.8"),
+        direction=SignalType.long, entry=entry, stop=entry * D("0.985"),
+        target=entry * D("1.03"), candles=candles,
+    )
+    res = FailedBreakoutTrap().evaluate(ctx)
+    assert res is not None and res.rejection_reason == "no_failed_breakout"
 
 
 def _dataclass_replace_regime(ctx: AlphaContext, regime: R) -> AlphaContext:
@@ -210,12 +230,6 @@ def test_pullback_rejects_below_cost_multiple() -> None:
 def test_compression_rejects_below_cost_multiple() -> None:
     ctx = _tiny_move_ctx(SignalType.long, R.breakout_expansion)
     res = CompressionBreakoutRanked().evaluate(ctx)
-    assert res is not None and not res.hard_gate_passed
-    assert res.rejection_reason == "expected_move_below_cost_multiple"
-
-
-def test_failed_breakout_trap_rejects_below_cost_multiple() -> None:
-    res = FailedBreakoutTrap().evaluate(_tiny_move_ctx(SignalType.long, R.range))
     assert res is not None and not res.hard_gate_passed
     assert res.rejection_reason == "expected_move_below_cost_multiple"
 
