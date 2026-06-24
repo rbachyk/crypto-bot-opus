@@ -57,7 +57,9 @@ def _series(sym: str, n: int, drift: float, seed: int) -> list[Kline]:
 
 def _candles() -> dict[str, list[Kline]]:
     syms = ["AAAUSDT", "BBBUSDT", "CCCUSDT"]
-    drifts = [0.0006, -0.0005, 0.0001]
+    # AAAUSDT is a strong, clear uptrend so the regime router reaches trend_up and the (now
+    # realistic) pullback module produces continuation-trigger candidates that reach scoring.
+    drifts = [0.003, -0.0005, 0.0001]
     return {s: _series(s, 8200, drifts[i], i * 3) for i, s in enumerate(syms)}
 
 
