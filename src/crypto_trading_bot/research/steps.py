@@ -17,12 +17,16 @@ import csv
 import json
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 from crypto_trading_bot.alpha import PRODUCTION_MODULES
+from crypto_trading_bot.analytics.entry_quality import (
+    CandidateRecord,
+    entry_quality_breakdown,
+)
 from crypto_trading_bot.analytics.metrics import compute_metrics
 from crypto_trading_bot.data.historical_csv import aggregate_quality, load_directory
 from crypto_trading_bot.data.timeframes import build_timeframes
@@ -627,12 +631,16 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
     # Forward directional-efficiency label per candidate (R7) for the regime-confidence overlay.
     efficiency = _directional_efficiency_by_candidate(sink, candles)
 
+    prog(93, "computing entry-quality breakdown (per module/regime)")
+    entry_quality = entry_quality_breakdown(_entry_quality_records(sink, candles))
+
     prog(95, "writing candidate_events.csv")
     run_dir = ctx.artifacts_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     _export_csv(sink, run_dir / "candidate_events.csv", directional_efficiency=efficiency)
     report = _build_report(run, sink, candles, run_result, executed_ids=executed_ids)
     _write_json(ctx, run, _REPORT_FILE, report)
+    eq_name = _write_json(ctx, run, "entry_quality_report.json", entry_quality)
     prog(100, "done")
     return StepResult(
         passed=bool(sink.recorded),
@@ -640,7 +648,7 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
             "total_candidates": report["total_candidates"],
             "executed_selected_candidates": report["executed_selected_candidates"],
         },
-        artifacts={"candidate_events": "candidate_events.csv"},
+        artifacts={"candidate_events": "candidate_events.csv", "entry_quality_report": eq_name},
     )
 
 
@@ -1200,6 +1208,41 @@ def _baseline_rows(
             )
         )
     return rows
+
+
+def _entry_quality_records(
+    sink: ListCandidateSink, candles_by_symbol: dict[str, list[Kline]]
+) -> list[CandidateRecord]:
+    """Build entry-quality records: each labelled candidate's capped outcome + a no-target re-sim.
+
+    The capped outcome (fixed stop + take-profit) is the recorded label; the no-target re-sim (stop
+    + time-exit only, take_profit removed) shows the entry's edge apart from the cap. Forward
+    candles are sliced strictly after the decision bar, like the labeller.
+    """
+    open_times = {s: [k.open_time for k in c] for s, c in candles_by_symbol.items()}
+    records: list[CandidateRecord] = []
+    for c in sink.recorded:
+        outcome = sink.outcomes.get(c.candidate_id)
+        opens = open_times.get(c.symbol)
+        if outcome is None or opens is None:
+            continue
+        start = bisect.bisect_right(opens, c.timestamp)
+        forward = candles_by_symbol[c.symbol][start : start + LABEL_MAX_HOLDING_BARS]
+        no_target = simulate_candidate_outcome(
+            replace(c, take_profit=None), forward, max_holding_bars=LABEL_MAX_HOLDING_BARS
+        )
+        records.append(
+            CandidateRecord(
+                module=c.strategy_module,
+                regime=c.active_regime or "unknown",
+                capped_r=float(outcome.realized_R),
+                mfe_r=float(outcome.MFE_R),
+                mae_r=float(outcome.MAE_R),
+                no_target_r=float(no_target.realized_R) if no_target else float(outcome.realized_R),
+                no_target_mfe_r=float(no_target.MFE_R) if no_target else float(outcome.MFE_R),
+            )
+        )
+    return records
 
 
 def _performance_evidence(
