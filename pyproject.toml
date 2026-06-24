@@ -61,6 +61,7 @@ select = ["E", "F", "I", "B", "UP", "N", "SIM", "RUF"]
 "src/crypto_trading_bot/signals/candidates.py" = ["N815"]
 "src/crypto_trading_bot/ml/candidate_dataset.py" = ["N815"]
 "src/crypto_trading_bot/db/models.py" = ["N815"]
+"src/crypto_trading_bot/research/promotion_gate.py" = ["N815"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -56,6 +56,10 @@ from crypto_trading_bot.regime.ml_confidence import (
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research.gate_a import evaluate_gate_a, gate_a_report
+from crypto_trading_bot.research.promotion_gate import (
+    CandidateLabelRow,
+    baseline_comparison,
+)
 from crypto_trading_bot.research.universe_gate import evaluate_universe_gate
 from crypto_trading_bot.research.universe_policy import (
     DEMO_LIVE_MIN_LOOKBACK_DAYS,
@@ -1106,17 +1110,54 @@ def _max_single_symbol_profit_share(trades: Sequence[object]) -> float | None:
     return round(100.0 * max(by_symbol.values()) / total, 2)
 
 
+def _baseline_rows(
+    recorded: Sequence[object], outcomes: Mapping[str, object]
+) -> list[CandidateLabelRow]:
+    """Build the §14 baseline-comparison rows from labelled candidates (R9).
+
+    One row per candidate that cleared the hard gates AND carries an independent forward label; the
+    decision cycle is the candidate's decision timestamp (candidates sharing a timestamp compete in
+    one cycle). Hard-gate-rejected or unlabelled candidates are excluded - never tradeable.
+    """
+    rows: list[CandidateLabelRow] = []
+    for c in recorded:
+        cid = str(getattr(c, "candidate_id", ""))
+        outcome = outcomes.get(cid)
+        if outcome is None:
+            continue
+        if getattr(c, "hard_rejection_reason", None) is not None:
+            continue
+        if getattr(c, "selection_status", "") == SelectionStatus.rejected_hard_gate.value:
+            continue
+        final_score = getattr(c, "final_score", None)
+        timestamp = getattr(c, "timestamp", None)
+        rows.append(
+            CandidateLabelRow(
+                cycle=timestamp.isoformat() if timestamp is not None else "",
+                candidate_id=cid,
+                score=float(final_score) if final_score is not None else 0.0,
+                outcome_R=float(getattr(outcome, "realized_R", 0.0)),
+                valid=True,
+            )
+        )
+    return rows
+
+
 def _performance_evidence(
     run_result: PortfolioRunResult | None,
     outcomes: Mapping[str, object],
     bucket_metrics: Mapping[str, object],
+    *,
+    recorded: Sequence[object] = (),
 ) -> dict[str, object]:
-    """§14 backtest->paper performance evidence (CLAUDE.md §14) - REPORT-ONLY, never a blocker.
+    """§14 backtest->paper promotion evidence (CLAUDE.md §14/§15) - REPORT-ONLY, never a blocker.
 
-    Surfaces edge-after-costs metrics for the human promotion review: profit factor / drawdown /
-    single-symbol concentration from the executed trades, average R across the full labelled dataset
-    (more robust than the small executed subset), and score-bucket monotonicity. ``gate_a_perfor-
-    mance_passed`` is informational only; ``gate_a_passed`` stays dataset-readiness.
+    Surfaces the full edge-AND-value evidence for the human promotion review: profit factor /
+    drawdown / single-symbol concentration from the executed trades, average R across the labelled
+    dataset, score-bucket monotonicity, and - the R9 addition - whether the ranked selector beats
+    the first-valid and random-valid baselines and adds positive scoring/router value over taking
+    any valid candidate. ``gate_a_performance_passed`` requires ALL of these; it is informational
+    only - ``gate_a_passed`` stays dataset-readiness so the ML workflow is never blocked by it.
     """
     trades = list(run_result.trades) if run_result is not None else []
     equity = run_result.starting_equity if run_result is not None else D("100")
@@ -1127,12 +1168,16 @@ def _performance_evidence(
     avg_r = round(sum(labeled_rs) / len(labeled_rs), 4) if labeled_rs else None
     monotone = _score_bucket_monotone(bucket_metrics)
     share = _max_single_symbol_profit_share(trades)
+    baselines = baseline_comparison(_baseline_rows(recorded, outcomes))
     passed = (
         pf is not None and pf >= GATE_A_PERF_MIN_PROFIT_FACTOR
         and avg_r is not None and avg_r >= GATE_A_PERF_MIN_AVG_R
         and monotone is True
         and dd <= GATE_A_PERF_MAX_DRAWDOWN_PCT
         and (share is None or share <= GATE_A_PERF_MAX_SINGLE_SYMBOL_SHARE_PCT)
+        and baselines.ranked_beats_first_valid
+        and baselines.ranked_beats_random_valid
+        and baselines.router_value_added_positive
     )
     return {
         "executed_trade_count": len(trades),
@@ -1142,6 +1187,7 @@ def _performance_evidence(
         "avg_R_labeled_dataset": avg_r,
         "score_bucket_monotone": monotone,
         "max_single_symbol_profit_share_pct": share,
+        "baseline_comparison": baselines.to_dict(),
         "gate_a_performance_passed": passed,
         "thresholds": {
             "min_profit_factor": GATE_A_PERF_MIN_PROFIT_FACTOR,
@@ -1151,7 +1197,7 @@ def _performance_evidence(
         },
         "note": (
             "report-only: NOT a blocker. gate_a_passed remains dataset-readiness; these §14 "
-            "performance criteria are for the manual backtest->paper promotion review."
+            "performance + value-added criteria are for the manual backtest->paper promotion."
         ),
     }
 
@@ -1246,7 +1292,9 @@ def _build_report(
         "setup_quality_distribution": dict(score_report.setup_quality_buckets),
         "regime_confidence_distribution": dict(score_report.regime_confidence_buckets),
         "score_bucket_outcome_metrics": bucket_metrics,
-        "performance_evidence": _performance_evidence(run_result, outcomes, bucket_metrics),
+        "performance_evidence": _performance_evidence(
+            run_result, outcomes, bucket_metrics, recorded=recorded
+        ),
         "outcome_label_validation": labels,
         "date_range_days": round(date_range_days, 2),
         "ml_readiness": readiness,
