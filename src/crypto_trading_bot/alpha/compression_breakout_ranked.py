@@ -25,13 +25,13 @@ _ONE = Decimal("1")
 _MIN_CANDLES = 30
 _RANGE_PERIOD = 20
 _LOOKBACK = 50
-_MIN_RR = Decimal("1.8")
+_MIN_RR = Decimal("2.0")  # §13.2
 _MIN_COST_MULTIPLE = Decimal("3.5")  # §13.2: expected move >= 3.5x round-trip cost
-_MAX_COMPRESSION_PCT = Decimal("0.30")
+_MAX_COMPRESSION_PCT = Decimal("0.25")  # §13.2: compression percentile <= 25
 _MIN_BODY = Decimal("0.55")
-_MIN_VOLUME_RANK = Decimal("0.55")
-_LONG_CLV_MIN = Decimal("0.65")
-_SHORT_CLV_MAX = Decimal("0.35")
+_MIN_VOLUME_RANK = Decimal("0.70")  # §13.2: top-30% quote-volume rank
+_LONG_CLV_MIN = Decimal("0.70")  # §13.2: close location >= 70% in breakout direction
+_SHORT_CLV_MAX = Decimal("0.30")
 
 
 class CompressionBreakoutRanked:
@@ -50,6 +50,12 @@ class CompressionBreakoutRanked:
         compression_pct = Decimal(str(feat.compression_percentile(prior, _RANGE_PERIOD, _LOOKBACK)))
         body = Decimal(str(feat.body_strength(ctx.candles[-1])))
         clv = Decimal(str(feat.close_location_value(ctx.candles[-1])))
+        # §13.2: the bar must CLOSE outside the prior 20-bar Donchian channel (a real breakout, not
+        # a strong bar still inside the range). Donchian from the bars BEFORE the breakout bar.
+        prior_channel = ctx.candles[-(_RANGE_PERIOD + 1):-1]
+        donchian_hi, donchian_lo = feat.donchian(prior_channel, _RANGE_PERIOD)
+        last_close = float(ctx.candles[-1].close)
+        broke_out = last_close > donchian_hi if is_long else last_close < donchian_lo
 
         if rr < _MIN_RR:
             return self._reject(ctx, "rr_below_threshold")
@@ -57,6 +63,8 @@ class CompressionBreakoutRanked:
             return self._reject(ctx, "expected_move_below_cost_multiple")
         if compression_pct > _MAX_COMPRESSION_PCT:
             return self._reject(ctx, "no_prior_compression")
+        if not broke_out:
+            return self._reject(ctx, "close_inside_donchian")
         if body < _MIN_BODY:
             return self._reject(ctx, "weak_breakout_body")
         if ctx.volume_rank < _MIN_VOLUME_RANK:

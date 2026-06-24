@@ -143,6 +143,21 @@ def test_compression_breakout_emits_only_in_breakout_expansion() -> None:
     assert m.evaluate(_dataclass_replace_regime(ctx, R.range)) is None
 
 
+def test_compression_breakout_rejects_strong_bar_that_stays_inside_donchian() -> None:
+    # A strong-bodied bar that closes near its high but still INSIDE the 20-bar channel is not a
+    # breakout (§13.2 Donchian gate) - the old implementation accepted it.
+    candles = [_bar(i, 100.0, 100.8, 99.2, 100.0) for i in range(30)]  # channel ~99.2..100.8
+    candles.append(_bar(30, 99.5, 100.6, 99.45, 100.55))  # strong body, but close 100.55 < 100.8
+    entry = candles[-1].close
+    ctx = AlphaContext(
+        symbol="X", active_regime=R.breakout_expansion, regime_confidence=D("0.8"),
+        direction=SignalType.long, entry=entry, stop=entry * D("0.98"),
+        target=entry * D("1.08"), candles=candles, volume_rank=D("0.8"),
+    )
+    res = CompressionBreakoutRanked().evaluate(ctx)
+    assert res is not None and res.rejection_reason == "close_inside_donchian"
+
+
 # --- FailedBreakoutTrap ------------------------------------------------------
 
 
