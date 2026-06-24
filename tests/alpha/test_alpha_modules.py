@@ -36,17 +36,20 @@ def _bar(i: int, o: float, h: float, low: float, c: float) -> Kline:
 
 
 def _pullback_candles() -> list[Kline]:
-    # 34 rising bars, then a final ~1 ATR pull-back that closes strong (reclaim).
+    # Impulse up, a shallow 2-bar pull-back (higher low intact), then a RESUME bar that closes above
+    # the prior bar's high (the §13.1 continuation trigger) while still ~1 ATR below the swing high.
     out: list[Kline] = []
     p = 100.0
-    for i in range(34):
-        nxt = p * 1.004
-        out.append(_bar(i, p, nxt * 1.0006, p * 0.9994, nxt))
+    for i in range(30):  # impulse up -> establishes the swing high + HH/HL structure
+        nxt = p * 1.006
+        out.append(_bar(i, p, nxt * 1.001, p * 0.999, nxt))
         p = nxt
-    swing_high = max(float(c.high) for c in out[-20:])
-    atr = sum(float(c.high) - float(c.low) for c in out[-14:]) / 14
-    entry = swing_high - 1.0 * atr
-    out.append(_bar(34, p, p * 1.0004, entry - 0.2 * atr, entry))  # dip + reclaim
+    for j in range(2):  # shallow pull-back, holding above the early trend's lows
+        nxt = p * 0.995
+        out.append(_bar(30 + j, p, p * 1.0002, nxt * 0.999, nxt))
+        p = nxt
+    close = float(out[-1].high) * 1.002  # resume: close above the prior bar's high
+    out.append(_bar(32, p, close * 1.001, p * 0.999, close))
     return out
 
 
@@ -215,3 +218,24 @@ def test_failed_breakout_trap_rejects_below_cost_multiple() -> None:
     res = FailedBreakoutTrap().evaluate(_tiny_move_ctx(SignalType.long, R.range))
     assert res is not None and not res.hard_gate_passed
     assert res.rejection_reason == "expected_move_below_cost_multiple"
+
+
+# --- §13.1 pullback structure + continuation-trigger hard gates --------------
+
+
+def test_pullback_rejects_without_a_continuation_trigger() -> None:
+    # The valid fixture, but with the last bar closing just BELOW the prior bar's high (still in the
+    # pull-back depth band) -> no continuation trigger fires, so the entry is rejected.
+    candles = _pullback_candles()
+    prev_high = float(candles[-2].high)
+    weak_close = prev_high * 0.9995  # below the prior high: trend has NOT resumed
+    candles[-1] = _bar(32, weak_close, prev_high * 1.0005, weak_close * 0.997, weak_close)
+    entry = candles[-1].close
+    ctx = AlphaContext(
+        symbol="X", active_regime=R.trend_up, regime_confidence=D("0.8"),
+        direction=SignalType.long, entry=entry, stop=entry * D("0.98"),
+        target=entry * D("1.16"), candles=candles,
+        relative_strength_rank_1h=D("0.8"), relative_strength_rank_4h=D("0.7"),
+    )
+    res = RelativeStrengthPullback().evaluate(ctx)
+    assert res is not None and res.rejection_reason == "no_continuation_trigger"

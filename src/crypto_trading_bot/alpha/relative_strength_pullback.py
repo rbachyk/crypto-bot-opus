@@ -29,8 +29,11 @@ _MIN_RR = Decimal("1.8")
 _MIN_COST_MULTIPLE = Decimal("3.0")  # §13.1: expected move >= 3.0x round-trip cost
 _RS1H_MIN = Decimal("0.65")
 _RS4H_MIN = Decimal("0.55")
-_PULLBACK_LO = Decimal("0.3")
-_PULLBACK_HI = Decimal("1.8")
+_PULLBACK_LO = Decimal("0.5")  # §13.1: pull-back depth 0.5-1.6 ATR
+_PULLBACK_HI = Decimal("1.6")
+# §13.1 "no structure break": require intact HH/HL (uptrend) / LH/LL (downtrend) swing structure -
+# a real swing analysis, not the old absence-of-a-lower-low proxy.
+_MIN_STRUCTURE = Decimal("0.5")
 
 
 class RelativeStrengthPullback:
@@ -55,7 +58,8 @@ class RelativeStrengthPullback:
 
         pullback_atr = self._pullback_depth_atr(ctx, atr, is_long)
         reclaim = self._reclaim_quality(ctx, is_long)
-        structure_broken = self._structure_break(ctx, is_long)
+        structure = Decimal(str(feat.swing_structure(ctx.candles, _SWING)))
+        continuation = self._continuation_trigger(ctx, is_long)
 
         # Hard gates (order gives a specific reason).
         if rr < _MIN_RR:
@@ -66,8 +70,14 @@ class RelativeStrengthPullback:
             return self._reject(ctx, "weak_relative_strength")
         if not (_PULLBACK_LO <= pullback_atr <= _PULLBACK_HI):
             return self._reject(ctx, "pullback_out_of_band")
-        if structure_broken:
-            return self._reject(ctx, "structure_break")
+        # §13.1: the larger swing structure must still be a trend in our direction.
+        bad_struct = structure < _MIN_STRUCTURE if is_long else structure > -_MIN_STRUCTURE
+        if bad_struct:
+            return self._reject(ctx, "structure_not_intact")
+        # §13.1: a real continuation TRIGGER - the bar must resume the trend (close beyond the prior
+        # bar's extreme), not merely sit in the pull-back band. A hard gate now, not just a score.
+        if not continuation:
+            return self._reject(ctx, "no_continuation_trigger")
 
         pullback_q = clamp01(_ONE - abs(pullback_atr - _ONE) / _ONE)  # peak at ~1.0 ATR
         setup_quality = clamp01(
@@ -120,12 +130,12 @@ class RelativeStrengthPullback:
         return clv if is_long else _ONE - clv
 
     @staticmethod
-    def _structure_break(ctx: AlphaContext, is_long: bool) -> bool:
-        # Long: recent lows breaking below the prior swing low (HL violated). Short: mirror.
-        recent = ctx.candles[-5:]
-        prior = ctx.candles[-_SWING:-5]
-        if not prior:
+    def _continuation_trigger(ctx: AlphaContext, is_long: bool) -> bool:
+        # The trend is resuming: the decision bar closed beyond the PRIOR bar's extreme (a higher
+        # high for a long, a lower low for a short) - momentum returning, not still pulling back.
+        if len(ctx.candles) < 2:
             return False
+        last, prev = ctx.candles[-1], ctx.candles[-2]
         if is_long:
-            return min(float(c.low) for c in recent) < min(float(c.low) for c in prior)
-        return max(float(c.high) for c in recent) > max(float(c.high) for c in prior)
+            return float(last.close) > float(prev.high)
+        return float(last.close) < float(prev.low)
