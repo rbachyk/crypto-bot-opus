@@ -28,6 +28,11 @@ from enum import StrEnum
 
 from crypto_trading_bot.domain.market_data import Kline
 from crypto_trading_bot.regime import features as feat
+from crypto_trading_bot.regime.ml_confidence import (
+    MAX_CONFIDENCE_ADJUSTMENT,
+    RegimeConfidenceScorer,
+    regime_confidence_features,
+)
 
 # ------------------------------------------------------------------ thresholds
 ENTER_THRESHOLD = 0.67
@@ -118,6 +123,9 @@ class RegimeDecision:
     no_trade_reason: str | None
     regime_dwell_bars: int
     regime_flip_count_1h: int
+    # R7 (§10): bounded ML confidence overlay. 0.0 unless a model is injected AND the regime is a
+    # settled tradeable one; always within ±MAX_CONFIDENCE_ADJUSTMENT. Never changes active_regime.
+    ml_confidence_adjustment: Decimal = Decimal("0")
 
     @property
     def blocks_entry(self) -> bool:
@@ -142,10 +150,16 @@ def _d(value: float) -> Decimal:
 
 
 class RegimeRouterV2:
-    """Per-symbol stateful regime router. Call :meth:`update` once per closed 15m decision bar."""
+    """Per-symbol stateful regime router. Call :meth:`update` once per closed 15m decision bar.
 
-    def __init__(self) -> None:
+    ``ml_confidence`` (R7, §10) is an optional, **disabled-by-default** overlay that may nudge the
+    deterministic ``regime_confidence`` by at most ±0.10 for a settled tradeable regime. It never
+    changes the active regime, converts a no-trade regime to tradeable, or bypasses any gate.
+    """
+
+    def __init__(self, ml_confidence: RegimeConfidenceScorer | None = None) -> None:
         self._states: dict[str, _SymbolState] = {}
+        self._ml_confidence = ml_confidence
 
     def state_for(self, symbol: str) -> _SymbolState:
         return self._states.setdefault(symbol, _SymbolState())
@@ -391,12 +405,31 @@ class RegimeRouterV2:
         flip_count: int,
         confidence: float,
     ) -> RegimeDecision:
+        # R7 (§10): apply the bounded ML confidence overlay ONLY to a settled tradeable regime - not
+        # during a no-trade override, a transition, or while in no_trade_chop - so it can never
+        # convert no-trade->tradeable or bypass a gate. The active regime is already fixed; the
+        # overlay only nudges the confidence number, clamped to ±MAX_CONFIDENCE_ADJUSTMENT.
+        adjustment = 0.0
+        if (
+            self._ml_confidence is not None
+            and st.active in _TRADEABLE
+            and not transition
+            and reason is None
+        ):
+            adjustment = self._ml_confidence.adjustment(
+                regime_confidence_features(
+                    trend_up=scores.trend_up, trend_down=scores.trend_down,
+                    range_score=scores.range, breakout=scores.breakout, chop=scores.chop,
+                    confidence=confidence, dwell_bars=st.dwell, flip_count_1h=flip_count,
+                )
+            )
+            adjustment = max(-MAX_CONFIDENCE_ADJUSTMENT, min(MAX_CONFIDENCE_ADJUSTMENT, adjustment))
         return RegimeDecision(
             symbol=symbol,
             timestamp=timestamp,
             active_regime=st.active,
             candidate_regime=scores.best()[0],
-            regime_confidence=_d(_clip(confidence)),
+            regime_confidence=_d(_clip(confidence + adjustment)),
             trend_score=_d(max(scores.trend_up, scores.trend_down)),
             trend_up_score=_d(scores.trend_up),
             trend_down_score=_d(scores.trend_down),
@@ -407,6 +440,7 @@ class RegimeRouterV2:
             no_trade_reason=reason,
             regime_dwell_bars=st.dwell,
             regime_flip_count_1h=flip_count,
+            ml_confidence_adjustment=_d(adjustment),
         )
 
 
