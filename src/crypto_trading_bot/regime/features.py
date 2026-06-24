@@ -94,11 +94,40 @@ def ema_distance_atr(
     return (cs[-1] - baseline) / a
 
 
+def swing_structure(candles: Sequence[Kline], period: int) -> float:
+    """Swing structure over the window, in ``[-1, 1]`` - a real higher-high/higher-low analysis.
+
+    Compares the extremes of the recent third of the window to the earliest third (NOT a
+    bar-direction tally): a higher-high (recent peak above the earlier peak) and a higher-low
+    (recent trough above the earlier trough). Robust to pullbacks - a pull-back keeps a higher low
+    above the early trend's trough even while the immediate bar is down.
+
+    * ``+1`` = higher-high AND higher-low - a textbook uptrend structure;
+    * ``-1`` = lower-high AND lower-low - a downtrend structure;
+    * ``0``  = mixed (HH+LL = expansion, LH+HL = contraction/range).
+
+    This is what trend continuation / pull-back entries actually need: confirmation that the larger
+    swing structure is intact, independent of the immediate bar's direction.
+    """
+    window = list(candles)[-period:]
+    third = len(window) // 3
+    if third < 2:
+        return 0.0
+    early, recent = window[:third], window[-third:]
+    early_hi = max(float(c.high) for c in early)
+    early_lo = min(float(c.low) for c in early)
+    recent_hi = max(float(c.high) for c in recent)
+    recent_lo = min(float(c.low) for c in recent)
+    higher_high = 1.0 if recent_hi > early_hi else -1.0
+    higher_low = 1.0 if recent_lo > early_lo else -1.0
+    return 0.5 * higher_high + 0.5 * higher_low
+
+
 def structure_score(candles: Sequence[Kline], period: int) -> float:
     """Directional bar tendency over the window: (up-closes - down-closes) / total, in ``[-1, 1]``.
 
-    Counts close-to-close up vs down moves (not swing highs/lows): +1 = every bar closed up, -1 =
-    every bar closed down, 0 = balanced. A cheap, robust proxy for trend direction.
+    Counts close-to-close up vs down moves (not swing highs/lows - see :func:`swing_structure` for a
+    real HH/HL analysis): +1 = every bar closed up, -1 = every bar closed down, 0 = balanced.
     """
     cs = closes(candles)
     if len(cs) <= period:

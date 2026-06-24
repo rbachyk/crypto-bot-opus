@@ -231,3 +231,14 @@ def test_ema_distance_atr_is_positive_in_uptrend_negative_in_downtrend() -> None
     assert d_up > 1.0  # price well above the slow EMA in ATR units
     assert d_down < -1.0  # and well below in a downtrend (the old above_ema_fraction inverted here)
     assert feat.ema_distance_atr(flat, baseline_span=50, atr_period=20) == 0.0  # flat -> no atr
+
+
+def test_swing_structure_reads_hh_hl_not_bar_direction() -> None:
+    up = _trend(40, 0.005)
+    down = _trend(40, -0.005, base=400.0)
+    # A pull-back at the end of an uptrend keeps the higher-low structure intact -> still positive.
+    pulled_back = up[:34] + [_bar(34 + i, float(up[33].close) * (1 - 0.004 * (i + 1)),
+                                   float(up[33].close) * (1 - 0.004 * (i + 2))) for i in range(6)]
+    assert feat.swing_structure(up, 20) == 1.0       # higher-high AND higher-low
+    assert feat.swing_structure(down, 20) == -1.0    # lower-high AND lower-low
+    assert feat.swing_structure(pulled_back, 20) > 0.0  # uptrend structure survives the pullback
