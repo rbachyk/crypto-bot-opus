@@ -649,6 +649,7 @@ class PortfolioPaperRunner:
             volume_rank=us.volume_rank_pos,
             liquidity_rank=us.liquidity_rank_pos,
             volatility_percentile=us.volatility_score,
+            exit_policy=r.exit_policy,  # the strategy's own trade management
         )
 
     def _evaluate_candidate(

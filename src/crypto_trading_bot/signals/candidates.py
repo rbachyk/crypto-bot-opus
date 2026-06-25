@@ -23,6 +23,7 @@ from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
 
+from crypto_trading_bot.execution.exit_policy import ExitPolicy
 from crypto_trading_bot.scoring.hybrid_score import MLScores, hybrid_score, ml_score
 from crypto_trading_bot.scoring.rules_score import Penalties, ScoreComponents, rules_score
 from crypto_trading_bot.strategies.base import SignalType
@@ -120,6 +121,9 @@ class CandidateSignal:
 
     hard_rejection_reason: str | None = None
     selection_status: str = SelectionStatus.pending.value
+
+    # The strategy's own trade management (trailing / breakeven); None = static stop + take-profit.
+    exit_policy: ExitPolicy | None = None
 
 
 def apply_hard_gate(candidate: CandidateSignal) -> HardRejectionReason | None:

@@ -20,6 +20,7 @@ from typing import Protocol, runtime_checkable
 
 from crypto_trading_bot.backtest.costs import ConservativeCostModel
 from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.execution.exit_policy import ExitPolicy
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
 
@@ -115,6 +116,10 @@ class AlphaResult:
     tp_planned: Decimal | None
     hard_gate_passed: bool
     rejection_reason: str | None = None
+    # Each strategy supplies its OWN trade management (trailing / breakeven). None = a static stop +
+    # take-profit (the right exit for a mean-reversion fade); trend/breakout setups attach a runner
+    # policy so winners can ride. A shared geometry/exit erases each strategy's edge.
+    exit_policy: ExitPolicy | None = None
 
 
 @runtime_checkable

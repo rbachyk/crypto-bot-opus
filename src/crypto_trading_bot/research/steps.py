@@ -1470,7 +1470,8 @@ def _label_all_candidates(
         start = bisect.bisect_right(open_times, candidate.timestamp)  # first bar after decision
         forward = candles[start : start + LABEL_MAX_HOLDING_BARS]
         outcome = simulate_candidate_outcome(
-            candidate, forward, max_holding_bars=LABEL_MAX_HOLDING_BARS
+            candidate, forward, max_holding_bars=LABEL_MAX_HOLDING_BARS,
+            exit_policy=candidate.exit_policy,  # each strategy's own trade management
         )
         if outcome is not None:
             sink.update_outcome(candidate.candidate_id, outcome)
