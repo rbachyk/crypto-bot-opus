@@ -174,20 +174,27 @@ def test_compression_breakout_rejects_strong_bar_that_stays_inside_donchian() ->
 # --- FailedBreakoutTrap ------------------------------------------------------
 
 
-def _failed_breakdown_candles() -> list[Kline]:
-    # A wide ~95.5..104.5 range (24 bars), then a real failed breakdown: a bar CLOSES below 95.5,
-    # the next bar CLOSES back inside with a big lower (rejection) wick. Target = midpoint (100).
-    out = [_bar(i, 100.0, 101.0, 99.0, 100.0) for i in range(25)]
-    out[5] = _bar(5, 100.0, 104.5, 99.0, 100.0)    # range high
-    out[15] = _bar(15, 100.0, 101.0, 95.5, 100.0)  # range low
-    out.append(_bar(25, 96.0, 96.5, 94.5, 95.0))   # breakout: closes below the range low
-    out.append(_bar(26, 96.0, 96.5, 94.5, 96.0))   # failure: closes back inside, deep lower wick
+def _swept_support_candles() -> list[Kline]:
+    # A tested range ~100..112 (resistance and support each touched >= 2x via pivots), then a
+    # decision bar that SWEEPS below support (wick to 98.5, taking the stops) and RECLAIMS, closing
+    # 101.5 with a big lower (rejection) wick and a strong close. Target = midpoint (~106).
+    legs = [(106, 1), (112, 11), (100, 11), (112, 11), (100, 11), (112, 8), (101, 6)]
+    out = [_doji(i, c) for i, c in enumerate(_legs_to_closes(legs))]
+    out.append(_bar(len(out), 100.5, 102.0, 98.5, 101.5))
+    return out
+
+
+def _swept_resistance_candles() -> list[Kline]:
+    # Mirror: a bar that SWEEPS above resistance (wick to 113.5) and reclaims down, closing 110.5.
+    legs = [(106, 1), (112, 11), (100, 11), (112, 11), (100, 11), (112, 8), (111, 6)]
+    out = [_doji(i, c) for i, c in enumerate(_legs_to_closes(legs))]
+    out.append(_bar(len(out), 111.5, 113.5, 110.0, 110.5))
     return out
 
 
 def test_failed_breakout_trap_emits_only_in_range() -> None:
     m = FailedBreakoutTrap()
-    candles = _failed_breakdown_candles()
+    candles = _swept_support_candles()
     entry = candles[-1].close
     ctx = AlphaContext(
         symbol="X", active_regime=R.range, regime_confidence=D("0.8"),
@@ -203,11 +210,24 @@ def test_failed_breakout_trap_emits_only_in_range() -> None:
     assert m.evaluate(_dataclass_replace_regime(ctx, R.trend_up)) is None
 
 
-def test_failed_breakout_trap_rejects_a_single_boundary_wick() -> None:
-    # A bar that merely WICKS below the range but does not CLOSE outside first is not a failed
-    # breakout (the old implementation fired on this; the new one must not).
-    candles = _failed_breakdown_candles()
-    candles[25] = _bar(25, 100.0, 100.5, 94.5, 100.0)  # wick below, but closes back at 100 (inside)
+def test_failed_breakout_trap_short_fades_a_swept_resistance() -> None:
+    candles = _swept_resistance_candles()
+    entry = candles[-1].close
+    ctx = AlphaContext(
+        symbol="X", active_regime=R.range, regime_confidence=D("0.8"),
+        direction=SignalType.short, entry=entry, stop=entry * D("1.015"),
+        target=entry * D("0.97"), candles=candles,
+    )
+    res = FailedBreakoutTrap().evaluate(ctx)
+    assert res is not None and res.hard_gate_passed
+    assert res.tp_planned is not None and res.tp_planned < res.entry_planned  # fades down to mean
+
+
+def test_failed_breakout_trap_rejects_without_a_sweep() -> None:
+    # The tested range, but the decision bar stays INSIDE (no wick beyond support) -> nothing was
+    # swept, so there is no failed break to fade.
+    candles = _swept_support_candles()
+    candles[-1] = _bar(len(candles) - 1, 101.0, 102.0, 100.5, 101.5)  # inside the range, no sweep
     entry = candles[-1].close
     ctx = AlphaContext(
         symbol="X", active_regime=R.range, regime_confidence=D("0.8"),
@@ -215,7 +235,7 @@ def test_failed_breakout_trap_rejects_a_single_boundary_wick() -> None:
         target=entry * D("1.03"), candles=candles,
     )
     res = FailedBreakoutTrap().evaluate(ctx)
-    assert res is not None and res.rejection_reason == "no_failed_breakout"
+    assert res is not None and res.rejection_reason == "no_sweep_reclaim"
 
 
 def _dataclass_replace_regime(ctx: AlphaContext, regime: R) -> AlphaContext:
