@@ -36,6 +36,7 @@ _MIN_BODY = Decimal("0.55")
 _MIN_VOLUME_RANK = Decimal("0.55")
 _LONG_CLV_MIN = Decimal("0.65")
 _SHORT_CLV_MAX = Decimal("0.35")
+_BREAKOUT_WINDOW = 3  # the Donchian break may have happened within the last few bars (regime lag)
 # --- own geometry + trade management (breakout: let winners RUN) ----------------------------------
 _ATR_PERIOD = 14
 _STOP_BUFFER_ATR = Decimal("0.25")
@@ -65,12 +66,16 @@ class CompressionBreakoutRanked:
         compression_pct = Decimal(str(feat.compression_percentile(prior, _RANGE_PERIOD, _LOOKBACK)))
         body = Decimal(str(feat.body_strength(ctx.candles[-1])))
         clv = Decimal(str(feat.close_location_value(ctx.candles[-1])))
-        # §13.2: the bar must CLOSE outside the prior 20-bar Donchian channel (a real breakout, not
-        # a strong bar still inside the range). Donchian from the bars BEFORE the breakout bar.
-        prior_channel = ctx.candles[-(_RANGE_PERIOD + 1):-1]
+        # §13.2: price must have CLOSED outside the 20-bar Donchian channel (a real breakout, not a
+        # strong bar still inside the range). The regime confirms a bar or two AFTER the breakout,
+        # so allow the break within the last _BREAKOUT_WINDOW bars (channel taken from BEFORE that
+        # window), not only the current bar - else the lag rejects every real breakout.
+        prior_channel = ctx.candles[-(_RANGE_PERIOD + _BREAKOUT_WINDOW):-_BREAKOUT_WINDOW]
         donchian_hi, donchian_lo = feat.donchian(prior_channel, _RANGE_PERIOD)
-        last_close = float(ctx.candles[-1].close)
-        broke_out = last_close > donchian_hi if is_long else last_close < donchian_lo
+        recent_closes = [float(c.close) for c in ctx.candles[-_BREAKOUT_WINDOW:]]
+        broke_out = (
+            max(recent_closes) > donchian_hi if is_long else min(recent_closes) < donchian_lo
+        )
 
         # Entry hard gates (geometry/RR checked after, against this module's own target).
         if compression_pct > _MAX_COMPRESSION_PCT:

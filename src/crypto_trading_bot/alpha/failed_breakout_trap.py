@@ -22,7 +22,6 @@ from crypto_trading_bot.alpha.base import (
     expected_move_cost_multiple,
     rr_quality,
 )
-from crypto_trading_bot.execution.exit_policy import ExitPolicy
 from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
@@ -36,13 +35,11 @@ _MIN_RR = Decimal("1.2")  # §13.3
 _MIN_REJECTION_WICK = Decimal("0.35")  # §13.3: rejection wick >= 35% of the candle range
 _STOP_BUFFER_ATR = Decimal("0.25")  # stop sits a little beyond the failed-break extreme
 _MIN_COST_MULTIPLE = Decimal("3.0")  # the move must clear the cost wall (else it's noise)
-# Measured (PSG-4): a failed breakout does NOT revert gently to the midpoint - the trapped traders'
-# stops fuel a big runner (~+4.8R MFE). So target a far cap and TRAIL, like the trend modules; the
-# old fixed-midpoint target capped the winner and turned it into a loss.
-_RR_CAP = Decimal("5.0")
-_EXIT_POLICY = ExitPolicy(
-    breakeven_trigger_r=Decimal("1"), trail_trigger_r=Decimal("2"), trail_distance_r=Decimal("2"),
-)
+# Measured (PSG-4/8): a failed breakout does NOT revert gently to the midpoint - the trapped
+# traders' stops fuel a big runner (no-target MFE ~+5.3R). It must HOLD through that move: a far
+# target so the runner rides, and NO trailing (a trail exits early: -0.25 trailed vs +0.14 held).
+_RR_CAP = Decimal("8.0")
+_EXIT_POLICY = None
 
 
 class FailedBreakoutTrap:
