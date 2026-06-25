@@ -58,6 +58,11 @@ _TREND_PERIOD = 20
 _RANGE_PERIOD = 20
 _COMPRESSION_LOOKBACK = 50
 _VOL_LOOKBACK = 60
+# A breakout is transient: a `broke` flag set only on the single crossing bar can't satisfy the §10
+# 3-of-5 dwell, so breakout_expansion never activated (probe: 0.08% of bars eligible). Treat it as a
+# SUSTAINED state - a break within the last _BREAKOUT_WINDOW bars (channel from before that window),
+# mirroring the compression module's gate - so the score holds >= ENTER long enough to confirm.
+_BREAKOUT_WINDOW = 3
 
 # Regime-score calibration (RegimeScoreV2). The previous composition put trend and range on
 # incompatible scales: trend was a SUM of weak ATR-normalised slopes (real ceiling ~0.45) while
@@ -252,7 +257,7 @@ class RegimeRouterV2:
 
     @staticmethod
     def _breakout_score(candles: Sequence[Kline], vol_exp: float) -> float:
-        if len(candles) < _RANGE_PERIOD + 3:
+        if len(candles) < _RANGE_PERIOD + _BREAKOUT_WINDOW + 1:
             return 0.0
         prior = candles[:-1]
         prior_compression = 1 - feat.compression_percentile(
@@ -262,8 +267,13 @@ class RegimeRouterV2:
         body = feat.body_strength(last)
         clv = feat.close_location_value(last)
         directional_close = max(clv, 1 - clv)
-        hi, lo = feat.donchian(candles[-(_RANGE_PERIOD + 1): -1], _RANGE_PERIOD)
-        broke = 1.0 if (float(last.close) > hi or float(last.close) < lo) else 0.0
+        # Lag-aware break: any close in the last _BREAKOUT_WINDOW bars cleared the Donchian channel
+        # taken from BEFORE that window, so the score sustains for ~3 bars (clears the §10 dwell)
+        # instead of spiking for one. (A/B probe: activation-eligible 0.08% -> 0.41%, no flip.)
+        channel = candles[-(_RANGE_PERIOD + _BREAKOUT_WINDOW): -_BREAKOUT_WINDOW]
+        hi, lo = feat.donchian(channel, _RANGE_PERIOD)
+        recent_closes = [float(c.close) for c in candles[-_BREAKOUT_WINDOW:]]
+        broke = 1.0 if (max(recent_closes) > hi or min(recent_closes) < lo) else 0.0
         return (
             0.25 * prior_compression
             + 0.25 * vol_exp
