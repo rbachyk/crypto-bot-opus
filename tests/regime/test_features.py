@@ -49,3 +49,14 @@ def test_swing_pivots_no_lookahead_last_bars_never_pivot() -> None:
     highs, lows = feat.swing_pivots(candles, left=3, right=3)
     # a pivot needs `right` bars after it, so nothing in the final `right` bars can be a pivot
     assert all(idx <= len(candles) - 1 - 3 for idx, _ in highs + lows)
+
+
+def test_htf_directional_bias_is_signed_by_trend() -> None:
+    from crypto_trading_bot.regime.router_v2 import htf_directional_bias
+
+    up = _ramp([(100, 1), (150, 80)])
+    down = _ramp([(100, 1), (50, 80)])
+    flat = _ramp([(100, 1), (100, 80)])
+    assert htf_directional_bias(up, up) > 0      # up-trend -> positive backdrop
+    assert htf_directional_bias(down, down) < 0  # down-trend -> negative backdrop
+    assert htf_directional_bias(flat, flat) == 0.0  # flat -> neutral

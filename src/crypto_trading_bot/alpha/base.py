@@ -81,6 +81,10 @@ class AlphaContext:
     relative_strength_rank_1h: Decimal = Decimal("0.5")
     relative_strength_rank_4h: Decimal = Decimal("0.5")
     volume_rank: Decimal = Decimal("0.5")
+    # The symbol's OWN higher-timeframe (15m+1h) trend in [-1, +1], or None when not computed. The
+    # single directional source (regime detector's htf_directional_bias); directional modules gate
+    # on it (long only when the symbol's HTF trend is up, short when down, no trade when undecided).
+    htf_trend_dir: Decimal | None = None
     # --- Funding/OI overlay (Dataset V2/V3, CLAUDE.md §7) ----------------------------------------
     # Neutral + missing-flagged by default. Only the EXPERIMENTAL FundingOISqueezeContinuation
     # module reads these; production candle-only generation leaves them absent (has_* False), so

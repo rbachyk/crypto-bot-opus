@@ -40,6 +40,10 @@ _MIN_RR = Decimal("1.8")
 _MIN_COST_MULTIPLE = Decimal("3.0")  # §13.1: expected move >= 3.0x round-trip cost
 _RS1H_MIN = Decimal("0.65")
 _RS4H_MIN = Decimal("0.55")
+# PSG-7: only trade WITH the symbol's OWN higher-timeframe trend (long when its 15m+1h trend is up,
+# short when down). A clear lean is required; |htf_trend_dir| below this is "undecided" (a
+# directionless / range symbol) -> no trade, since range has its own strategies (FBT/compression).
+_HTF_DEADZONE = Decimal("0.33")
 _PULLBACK_LO = Decimal("0.5")  # §13.1: pull-back depth 0.5-1.6 ATR (off the post-BOS swing extreme)
 _PULLBACK_HI = Decimal("1.6")
 # --- structure analysis (fractal swing pivots over a bounded recent window) -----------------------
@@ -82,6 +86,14 @@ class RelativeStrengthPullback:
         atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
         if atr < ctx.entry * MIN_ATR_FRACTION:
             return self._reject(ctx, "insufficient_volatility")
+
+        # PSG-7 directional gate: trade only WITH the symbol's own HTF trend (skipped if not fed).
+        if ctx.htf_trend_dir is not None:
+            up = ctx.htf_trend_dir >= _HTF_DEADZONE
+            down = ctx.htf_trend_dir <= -_HTF_DEADZONE
+            if (is_long and not up) or (not is_long and not down):
+                reason = "htf_trend_against" if (up or down) else "htf_trend_undecided"
+                return self._reject(ctx, reason)
 
         # Relative strength is already direction-adjusted upstream (leaders for long, laggards for
         # short), so the same threshold applies to both sides.

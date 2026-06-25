@@ -52,7 +52,6 @@ from crypto_trading_bot.features.cross_sectional import (
     UniverseScores,
     compute_universe_scores,
     last_bar_return,
-    market_bias,
     to_components,
 )
 from crypto_trading_bot.ml.candidate_dataset import CandidateOutcome
@@ -61,7 +60,12 @@ from crypto_trading_bot.portfolio.risk_manager import (
     PortfolioRiskManager,
     PortfolioState,
 )
-from crypto_trading_bot.regime.router_v2 import ProductionRegime, RegimeDecision, RegimeRouterV2
+from crypto_trading_bot.regime.router_v2 import (
+    ProductionRegime,
+    RegimeDecision,
+    RegimeRouterV2,
+    htf_directional_bias,
+)
 from crypto_trading_bot.risk.models import AccountState, MarketConditions, TradeProposal
 from crypto_trading_bot.safety.ownership import build_client_order_id
 from crypto_trading_bot.scoring.hybrid_score import MLScores
@@ -401,13 +405,6 @@ class PortfolioPaperRunner:
         universe = compute_universe_scores(
             active_windows, timeframe=tf, returns_1h=returns_1h, returns_4h=returns_4h
         )
-        market_windows = {
-            s: replay.history_until(s, t)
-            for s in self.market_context_symbols
-            if replay.candle_at(s, t) is not None
-        }
-        bias = market_bias(market_windows, timeframe=tf, symbols=self.market_context_symbols)
-
         # Advance the regime router for EVERY active symbol (state continuity), even those holding a
         # position. In multi-timeframe mode it consumes the true 15m / 1h streams and only re-runs
         # when a new 15m bar has closed.
@@ -425,8 +422,9 @@ class PortfolioPaperRunner:
                 continue
             history = replay.history_until(symbol, t)
             warmup_ok = self._warmup_ok(replay, symbol, t)
+            htf_dir = self._symbol_htf_dir(replay, symbol, t)
             for candidate, signal, block_reason in self._symbol_candidates(
-                symbol, history, universe.get(symbol), bias, regimes.get(symbol), warmup_ok
+                symbol, history, universe.get(symbol), htf_dir, regimes.get(symbol), warmup_ok
             ):
                 result.candidates_generated += 1
                 _count_direction(result, candidate)
@@ -514,6 +512,26 @@ class PortfolioPaperRunner:
                 returns_4h[symbol] = r4
         return returns_1h, returns_4h
 
+    def _symbol_htf_dir(
+        self, replay: TimestampReplay, symbol: str, t: datetime
+    ) -> Decimal | None:
+        """The SYMBOL's OWN higher-timeframe (15m+1h) trend in [-1, +1], from the regime detector.
+
+        The single directional source - the directional gate and the market_alignment score both
+        read it. Per-symbol (no coin tracks BTC/ETH closely enough to gate on a market backdrop).
+        """
+        if self._frames is None:  # single-stream proxy: 15m == 1h == the decision stream
+            c15 = c1h = replay.history_until(symbol, t)
+        else:
+            frames = self._frames.get(symbol)
+            if frames is None:
+                return None
+            cut = self._cutoff(replay, symbol, t)
+            c15, c1h = frames.regime_15m_until(cut), frames.context_1h_until(cut)
+        if not c15 or not c1h:
+            return None
+        return Decimal(str(htf_directional_bias(c15, c1h)))
+
     def _regime_decision(
         self, replay: TimestampReplay, symbol: str, t: datetime, decision_history: Sequence[Kline]
     ) -> RegimeDecision:
@@ -587,6 +605,7 @@ class PortfolioPaperRunner:
             rs_rank_1h=us.return_rank_1h,
             rs_rank_4h=us.return_rank_4h,
             volume_rank=us.volume_rank,
+            htf_trend_dir=bias,
         )
         out: list[tuple[CandidateSignal, Signal, str | None]] = []
         for r in generate(self.alpha_modules, gi):
@@ -682,7 +701,7 @@ class PortfolioPaperRunner:
             setup_quality, trigger_quality = _ZERO, None
         else:
             block_reason, setup_quality, trigger_quality = self._setup_quality(
-                symbol, signal, history, us, regime, planned_rr
+                symbol, signal, history, us, regime, planned_rr, bias
             )
 
         components = to_components(
@@ -738,6 +757,7 @@ class PortfolioPaperRunner:
         us: UniverseScores,
         regime: RegimeDecision | None,
         planned_rr: Decimal | None,
+        bias: Decimal | None = None,
     ) -> tuple[str | None, Decimal, Decimal | None]:
         """Resolve (block_reason, setup_quality, trigger_quality) from regime + alpha modules."""
         # A no-trade / transition regime blocks entry outright; no setup applies.
@@ -757,6 +777,7 @@ class PortfolioPaperRunner:
             relative_strength_rank_1h=_directional_rank(us.return_rank_1h, signal.type),
             relative_strength_rank_4h=_directional_rank(us.return_rank_4h, signal.type),
             volume_rank=us.volume_rank,
+            htf_trend_dir=bias,
         )
         result = evaluate_setup(self.alpha_modules, ctx)
         if result is None:

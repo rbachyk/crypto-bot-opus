@@ -237,37 +237,9 @@ def compute_universe_scores(
     return out
 
 
-def market_bias(
-    market_windows: Mapping[str, Sequence[Kline]],
-    *,
-    timeframe: Timeframe,
-    symbols: Sequence[str] = DEFAULT_MARKET_SYMBOLS,
-) -> Decimal | None:
-    """BTC/ETH 1h backdrop in ``[-1, 1]`` (up = positive), or ``None`` if context is unavailable."""
-    bars_1h = bars_for_window(timeframe, _WINDOW_1H_MS)
-    rets: list[Decimal] = []
-    for sym in symbols:
-        candles = market_windows.get(sym)
-        if not candles:
-            continue
-        r = _return_over(candles, bars_1h)
-        if r is not None:
-            rets.append(r)
-    if not rets:
-        return None
-    avg = sum(rets, _ZERO) / Decimal(len(rets))
-    if _MARKET_VOL_REF <= 0:
-        return _ZERO
-    scaled = avg / _MARKET_VOL_REF
-    return _clamp01_signed(scaled)
-
-
-def _clamp01_signed(value: Decimal) -> Decimal:
-    if value < Decimal("-1"):
-        return Decimal("-1")
-    if value > _ONE:
-        return _ONE
-    return value
+# NOTE: trade direction is now a SINGLE source in the regime detector -
+# `regime.router_v2.htf_directional_bias` (a symbol's own 15m+1h displacement). `market_alignment_
+# score` below maps that value to a scoring component; the runner gates directional modules on it.
 
 
 def market_alignment_score(bias: Decimal | None, direction: SignalType) -> Decimal:

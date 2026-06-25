@@ -111,6 +111,27 @@ def test_rs_pullback_short_emits_only_in_trend_down() -> None:
     assert res.strategy_module == "relative_strength_pullback"
 
 
+def test_rs_pullback_market_context_gate() -> None:
+    from dataclasses import replace
+
+    m = RelativeStrengthPullback()
+    long_ctx = _rs_ctx(SignalType.long, R.range)    # up-structure fixture
+    short_ctx = _rs_ctx(SignalType.short, R.range)  # down-structure fixture
+    # Up backdrop: long trades, short is against the drift.
+    assert m.evaluate(replace(long_ctx, htf_trend_dir=D("0.5"))).hard_gate_passed
+    assert m.evaluate(replace(short_ctx, htf_trend_dir=D("0.5"))).rejection_reason == \
+        "htf_trend_against"
+    # Down backdrop: short trades, long is against the drift.
+    assert m.evaluate(replace(short_ctx, htf_trend_dir=D("-0.5"))).hard_gate_passed
+    assert m.evaluate(replace(long_ctx, htf_trend_dir=D("-0.5"))).rejection_reason == \
+        "htf_trend_against"
+    # Undecided (within the dead zone): neither side trades - range has its own strategies.
+    assert m.evaluate(replace(long_ctx, htf_trend_dir=D("0.1"))).rejection_reason == \
+        "htf_trend_undecided"
+    # No context fed -> gate skipped (the up-structure long still passes).
+    assert m.evaluate(replace(long_ctx, htf_trend_dir=None)).hard_gate_passed
+
+
 def test_rs_pullback_rejects_insufficient_setup_data() -> None:
     ctx = _rs_ctx(SignalType.long, R.trend_up)
     short_ctx = AlphaContext(

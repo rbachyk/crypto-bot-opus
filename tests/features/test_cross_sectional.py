@@ -11,7 +11,6 @@ from crypto_trading_bot.domain.market_data import Exchange, Kline, Timeframe
 from crypto_trading_bot.features.cross_sectional import (
     compute_universe_scores,
     market_alignment_score,
-    market_bias,
     to_components,
 )
 from crypto_trading_bot.strategies.base import SignalType
@@ -90,10 +89,7 @@ def test_liquidity_rank_affects_score() -> None:
 
 
 def test_market_alignment_score_is_direction_aware() -> None:
-    up = market_bias({"BTCUSDT": _series("BTCUSDT", 100, 0.5)}, timeframe=Timeframe.h1,
-                     symbols=("BTCUSDT",))
-    assert up is not None and up > 0
-    # An up backdrop helps longs, hurts shorts.
+    up = D("0.5")  # an up backdrop (the bias value now comes from regime.htf_directional_bias)
     assert market_alignment_score(up, SignalType.long) > D("0.5")
     assert market_alignment_score(up, SignalType.short) < D("0.5")
     # No context -> neutral.

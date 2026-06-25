@@ -79,6 +79,34 @@ _BREAKOUT_WINDOW = 3
 _TREND_BASELINE = 50  # slow-EMA baseline span for the price-displacement direction signal
 _DISP_SCALE = 4.0  # ATRs of displacement that saturate the direction signal to +/-1
 _TREND_GAIN = 1.15  # so a clean aligned trend (displacement ~5 ATR, ER ~0.7) -> ~0.8; 0.67 = strong
+# Higher-timeframe directional context - the SINGLE source of trade direction, used by the
+# directional gate and the market_alignment score. Applied to the SYMBOL's OWN 15m + 1h (no coin
+# tracks BTC/ETH closely enough for a market backdrop to gate it). A 5m decision system, so it reads
+# 15m + 1h (§6), 1h-weighted (the slower frame leads): signed price displacement from a slow EMA in
+# ATR units, blended and saturated to [-1, +1] (+ up, - down, ~0 = no clear trend).
+_HTF_W_15M = 0.3
+_HTF_W_1H = 0.7
+_HTF_DISP_SCALE = 4.0
+
+
+def htf_directional_bias(
+    candles_15m: Sequence[Kline], candles_1h: Sequence[Kline]
+) -> float:
+    """A symbol's higher-timeframe trend in ``[-1, +1]`` (up positive), from its own 15m + 1h.
+
+    The same robust direction signal RegimeScoreV2 uses (ATR-displacement of price from a slow EMA),
+    blended ``0.3*15m + 0.7*1h`` so it leans on the slower frame, saturated at ``_HTF_DISP_SCALE``
+    ATR. Unlike the regime CLASSIFICATION (range-biased), this is the raw displacement, so a mild
+    drift the router labels ``range`` still reads clearly up/down here - the directional gate input.
+    """
+    disp15 = feat.ema_distance_atr(
+        candles_15m, baseline_span=_TREND_BASELINE, atr_period=_TREND_PERIOD
+    )
+    disp1h = feat.ema_distance_atr(
+        candles_1h, baseline_span=_TREND_BASELINE, atr_period=_TREND_PERIOD
+    )
+    blended = (_HTF_W_15M * disp15 + _HTF_W_1H * disp1h) / _HTF_DISP_SCALE
+    return max(-1.0, min(1.0, blended))
 
 
 class ProductionRegime(StrEnum):

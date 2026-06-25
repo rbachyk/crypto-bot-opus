@@ -60,6 +60,7 @@ class GenerationInputs:
     rs_rank_1h: Decimal = Decimal("0.5")  # universe relative-strength rank (long-oriented)
     rs_rank_4h: Decimal = Decimal("0.5")
     volume_rank: Decimal = Decimal("0.5")
+    htf_trend_dir: Decimal | None = None  # symbol's own 15m+1h trend in [-1, +1] (gate input)
 
 
 def directions_for_regime(
@@ -142,6 +143,7 @@ def generate(modules: Sequence[AlphaModule], gi: GenerationInputs) -> list[Alpha
             relative_strength_rank_1h=_directional_rank(gi.rs_rank_1h, direction),
             relative_strength_rank_4h=_directional_rank(gi.rs_rank_4h, direction),
             volume_rank=gi.volume_rank,
+            htf_trend_dir=gi.htf_trend_dir,
         )
         for module in modules:
             if gi.active_regime in module.allowed_regimes:
