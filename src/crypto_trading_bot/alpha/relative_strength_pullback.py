@@ -57,10 +57,12 @@ _MIN_CONFLUENCES = 2  # pull-back completion needs >= 2 of N confluences (flexib
 # --- own geometry + trade management (trend continuation: let winners RUN) ------------------------
 _STOP_BUFFER_ATR = Decimal("0.25")
 _MIN_STOP_ATR = Decimal("1.0")  # floor the risk so cost is never a large fraction of R
-_RR_CAP = Decimal("5.0")  # a far cap; the trailing stop manages the exit before then
-_EXIT_POLICY = ExitPolicy(
-    breakeven_trigger_r=Decimal("1"), trail_trigger_r=Decimal("2"), trail_distance_r=Decimal("2"),
-)
+_RR_CAP = Decimal("12.0")  # far cap; the trail manages the exit (gated pull-backs run - MFE ~4.4R)
+# Exit tuned (PSG-17) on the PSG-7-gated candidates: their raw held edge is ~+0.45 R but the old
+# breakeven@1R + 2R-trail clipped it to ~0. No early breakeven, trail only after +3R, 4R behind the
+# peak, cap 12R -> +0.17 R (the best trailing exit; matches compression's let-it-run family). The
+# aggressive no-trail hold scores +0.45 but at 20% win - too variant for the risk limits.
+_EXIT_POLICY = ExitPolicy(trail_trigger_r=Decimal("3"), trail_distance_r=Decimal("4"))
 
 
 class RelativeStrengthPullback:
