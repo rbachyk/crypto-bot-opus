@@ -17,6 +17,7 @@ from crypto_trading_bot.alpha.base import (
     expected_move_cost_multiple,
     rr_quality,
 )
+from crypto_trading_bot.execution.exit_policy import ExitPolicy
 from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
@@ -34,6 +35,16 @@ _PULLBACK_HI = Decimal("1.6")
 # §13.1 "no structure break": require intact HH/HL (uptrend) / LH/LL (downtrend) swing structure -
 # a real swing analysis, not the old absence-of-a-lower-low proxy.
 _MIN_STRUCTURE = Decimal("0.5")
+# --- own geometry + trade management (trend continuation: let winners RUN) ------------------------
+_STOP_SWING = 5  # bars defining the pull-back swing the protective stop sits beyond
+_STOP_BUFFER_ATR = Decimal("0.25")
+_MIN_STOP_ATR = Decimal("1.0")  # floor the risk so cost is never a large fraction of R
+_RR_CAP = Decimal("5.0")  # a far cap; the trailing stop manages the exit before then
+# Ride the trend: lock breakeven (fee-adjusted) after +1R, then trail 2R behind the high-water once
+# the move has extended +2R, so a real continuation runs and a reversal exits.
+_EXIT_POLICY = ExitPolicy(
+    breakeven_trigger_r=Decimal("1"), trail_trigger_r=Decimal("2"), trail_distance_r=Decimal("2"),
+)
 
 
 class RelativeStrengthPullback:
@@ -51,7 +62,6 @@ class RelativeStrengthPullback:
         if len(ctx.candles) < _MIN_CANDLES:
             return self._reject(ctx, "insufficient_setup_data")
 
-        rr = ctx.planned_rr
         atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
         if atr <= 0:
             return self._reject(ctx, "insufficient_setup_data")
@@ -61,11 +71,7 @@ class RelativeStrengthPullback:
         structure = Decimal(str(feat.swing_structure(ctx.candles, _SWING)))
         continuation = self._continuation_trigger(ctx, is_long)
 
-        # Hard gates (order gives a specific reason).
-        if rr < _MIN_RR:
-            return self._reject(ctx, "rr_below_threshold")
-        if expected_move_cost_multiple(ctx.entry, ctx.target) < _MIN_COST_MULTIPLE:
-            return self._reject(ctx, "expected_move_below_cost_multiple")
+        # Entry hard gates (order gives a specific reason).
         if ctx.relative_strength_rank_1h < _RS1H_MIN or ctx.relative_strength_rank_4h < _RS4H_MIN:
             return self._reject(ctx, "weak_relative_strength")
         if not (_PULLBACK_LO <= pullback_atr <= _PULLBACK_HI):
@@ -78,6 +84,14 @@ class RelativeStrengthPullback:
         # bar's extreme), not merely sit in the pull-back band. A hard gate now, not just a score.
         if not continuation:
             return self._reject(ctx, "no_continuation_trigger")
+
+        # OWN geometry: protective stop beyond the pull-back swing, a far runner target, trailing.
+        stop, target, risk = self._geometry(ctx, atr, is_long)
+        rr = abs(target - ctx.entry) / risk if risk > 0 else Decimal("0")
+        if rr < _MIN_RR:
+            return self._reject(ctx, "rr_below_threshold")
+        if expected_move_cost_multiple(ctx.entry, target) < _MIN_COST_MULTIPLE:
+            return self._reject(ctx, "expected_move_below_cost_multiple")
 
         pullback_q = clamp01(_ONE - abs(pullback_atr - _ONE) / _ONE)  # peak at ~1.0 ATR
         setup_quality = clamp01(
@@ -95,8 +109,9 @@ class RelativeStrengthPullback:
             trigger_quality=reclaim,
             rr_planned=rr,
             entry_planned=ctx.entry,
-            stop_planned=ctx.stop,
-            tp_planned=ctx.target,
+            stop_planned=stop,
+            tp_planned=target,
+            exit_policy=_EXIT_POLICY,  # trend continuation: trail, don't cap early
             hard_gate_passed=True,
             rejection_reason=None,
         )
@@ -114,6 +129,30 @@ class RelativeStrengthPullback:
             hard_gate_passed=False,
             rejection_reason=reason,
         )
+
+    @staticmethod
+    def _geometry(
+        ctx: AlphaContext, atr: Decimal, is_long: bool
+    ) -> tuple[Decimal, Decimal, Decimal]:
+        """(stop, target, risk): stop beyond the pull-back swing (floored 1 ATR), far runner target.
+
+        The stop sits just past the recent pull-back extreme - a break there invalidates the
+        continuation - but no closer than ``_MIN_STOP_ATR`` ATR so cost stays a small fraction of R.
+        The target is a far ``_RR_CAP`` so the trend can run; the trailing exit policy manages it.
+        """
+        entry = ctx.entry
+        window = ctx.candles[-_STOP_SWING:]
+        buffer = atr * _STOP_BUFFER_ATR
+        floor = atr * _MIN_STOP_ATR
+        if is_long:
+            swing_low = min(Decimal(str(c.low)) for c in window)
+            stop = min(swing_low - buffer, entry - floor)
+            risk = entry - stop
+            return stop, entry + _RR_CAP * risk, risk
+        swing_high = max(Decimal(str(c.high)) for c in window)
+        stop = max(swing_high + buffer, entry + floor)
+        risk = stop - entry
+        return stop, entry - _RR_CAP * risk, risk
 
     @staticmethod
     def _pullback_depth_atr(ctx: AlphaContext, atr: Decimal, is_long: bool) -> Decimal:

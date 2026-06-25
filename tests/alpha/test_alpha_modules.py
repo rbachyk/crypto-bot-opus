@@ -90,12 +90,6 @@ def test_rs_pullback_short_emits_only_in_trend_down() -> None:
     assert res is not None  # evaluated (may pass or fail gates), but it WAS our setup
 
 
-def test_rs_pullback_rejects_rr_below_threshold() -> None:
-    res = RelativeStrengthPullback().evaluate(_rs_ctx(SignalType.long, R.trend_up, rr="0.5"))
-    assert res is not None and not res.hard_gate_passed
-    assert res.rejection_reason == "rr_below_threshold"
-
-
 def test_rs_pullback_rejects_insufficient_setup_data() -> None:
     ctx = _rs_ctx(SignalType.long, R.trend_up)
     short_ctx = AlphaContext(
@@ -220,33 +214,6 @@ def test_expected_move_cost_multiple_is_move_over_round_trip_cost() -> None:
     assert expected_move_cost_multiple(D("0"), D("101")) == 0  # bad entry -> 0
 
 
-def _tiny_move_ctx(direction: SignalType, regime: R) -> AlphaContext:
-    """Valid-geometry context whose RR is ~2 but whose absolute move is far below the cost wall."""
-    candles = _pullback_candles()
-    entry = candles[-1].close
-    if direction == SignalType.long:
-        stop, target = entry * D("0.9999"), entry * D("1.0002")  # ~0.02% move, rr ~2
-    else:
-        stop, target = entry * D("1.0001"), entry * D("0.9998")
-    return AlphaContext(
-        symbol="X", active_regime=regime, regime_confidence=D("0.8"), direction=direction,
-        entry=entry, stop=stop, target=target, candles=candles,
-        relative_strength_rank_1h=D("0.8"), relative_strength_rank_4h=D("0.7"),
-        volume_rank=D("0.8"),
-    )
-
-
-def test_pullback_rejects_below_cost_multiple() -> None:
-    res = RelativeStrengthPullback().evaluate(_tiny_move_ctx(SignalType.long, R.trend_up))
-    assert res is not None and not res.hard_gate_passed
-    assert res.rejection_reason == "expected_move_below_cost_multiple"
-
-
-def test_compression_rejects_below_cost_multiple() -> None:
-    ctx = _tiny_move_ctx(SignalType.long, R.breakout_expansion)
-    res = CompressionBreakoutRanked().evaluate(ctx)
-    assert res is not None and not res.hard_gate_passed
-    assert res.rejection_reason == "expected_move_below_cost_multiple"
 
 
 # --- §13.1 pullback structure + continuation-trigger hard gates --------------

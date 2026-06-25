@@ -17,6 +17,7 @@ from crypto_trading_bot.alpha.base import (
     expected_move_cost_multiple,
     rr_quality,
 )
+from crypto_trading_bot.execution.exit_policy import ExitPolicy
 from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
@@ -32,6 +33,15 @@ _MIN_BODY = Decimal("0.55")
 _MIN_VOLUME_RANK = Decimal("0.70")  # §13.2: top-30% quote-volume rank
 _LONG_CLV_MIN = Decimal("0.70")  # §13.2: close location >= 70% in breakout direction
 _SHORT_CLV_MAX = Decimal("0.30")
+# --- own geometry + trade management (breakout: let winners RUN) ----------------------------------
+_ATR_PERIOD = 14
+_STOP_BUFFER_ATR = Decimal("0.25")
+_MIN_STOP_ATR = Decimal("1.0")  # floor the risk so cost is never a large fraction of R
+_RR_CAP = Decimal("5.0")  # a far cap; the trailing stop manages the exit before then
+# Ride the expansion: lock breakeven after +1R, then trail 2R behind the high-water from +2R.
+_EXIT_POLICY = ExitPolicy(
+    breakeven_trigger_r=Decimal("1"), trail_trigger_r=Decimal("2"), trail_distance_r=Decimal("2"),
+)
 
 
 class CompressionBreakoutRanked:
@@ -45,7 +55,9 @@ class CompressionBreakoutRanked:
             return self._reject(ctx, "insufficient_setup_data")
 
         is_long = ctx.direction == SignalType.long
-        rr = ctx.planned_rr
+        atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
+        if atr <= 0:
+            return self._reject(ctx, "insufficient_setup_data")
         prior = ctx.candles[:-1]
         compression_pct = Decimal(str(feat.compression_percentile(prior, _RANGE_PERIOD, _LOOKBACK)))
         body = Decimal(str(feat.body_strength(ctx.candles[-1])))
@@ -57,10 +69,7 @@ class CompressionBreakoutRanked:
         last_close = float(ctx.candles[-1].close)
         broke_out = last_close > donchian_hi if is_long else last_close < donchian_lo
 
-        if rr < _MIN_RR:
-            return self._reject(ctx, "rr_below_threshold")
-        if expected_move_cost_multiple(ctx.entry, ctx.target) < _MIN_COST_MULTIPLE:
-            return self._reject(ctx, "expected_move_below_cost_multiple")
+        # Entry hard gates (geometry/RR checked after, against this module's own target).
         if compression_pct > _MAX_COMPRESSION_PCT:
             return self._reject(ctx, "no_prior_compression")
         if not broke_out:
@@ -73,6 +82,15 @@ class CompressionBreakoutRanked:
             return self._reject(ctx, "close_not_at_high")
         if not is_long and clv > _SHORT_CLV_MAX:
             return self._reject(ctx, "close_not_at_low")
+
+        # OWN geometry: stop just back inside the broken channel (floored at 1 ATR), far runner
+        # target, trailing. A return into the channel invalidates the breakout.
+        stop, target, risk = self._geometry(ctx, atr, is_long, donchian_hi, donchian_lo)
+        rr = abs(target - ctx.entry) / risk if risk > 0 else Decimal("0")
+        if rr < _MIN_RR:
+            return self._reject(ctx, "rr_below_threshold")
+        if expected_move_cost_multiple(ctx.entry, target) < _MIN_COST_MULTIPLE:
+            return self._reject(ctx, "expected_move_below_cost_multiple")
 
         compression_quality = clamp01(_ONE - compression_pct / _MAX_COMPRESSION_PCT)
         close_location_quality = clv if is_long else _ONE - clv
@@ -91,11 +109,33 @@ class CompressionBreakoutRanked:
             trigger_quality=close_location_quality,
             rr_planned=rr,
             entry_planned=ctx.entry,
-            stop_planned=ctx.stop,
-            tp_planned=ctx.target,
+            stop_planned=stop,
+            tp_planned=target,
+            exit_policy=_EXIT_POLICY,  # breakout: trail, don't cap early
             hard_gate_passed=True,
             rejection_reason=None,
         )
+
+    @staticmethod
+    def _geometry(
+        ctx: AlphaContext, atr: Decimal, is_long: bool, donchian_hi: float, donchian_lo: float
+    ) -> tuple[Decimal, Decimal, Decimal]:
+        """(stop, target, risk): stop just back inside the broken channel (floored at 1 ATR).
+
+        A return into the channel invalidates the breakout, so the stop sits at the broken Donchian
+        boundary minus a buffer; floored at ``_MIN_STOP_ATR`` ATR so cost stays small. Far runner
+        target (``_RR_CAP``); the trailing exit policy manages the actual exit.
+        """
+        entry = ctx.entry
+        buffer = atr * _STOP_BUFFER_ATR
+        floor = atr * _MIN_STOP_ATR
+        if is_long:
+            stop = min(Decimal(str(donchian_hi)) - buffer, entry - floor)
+            risk = entry - stop
+            return stop, entry + _RR_CAP * risk, risk
+        stop = max(Decimal(str(donchian_lo)) + buffer, entry + floor)
+        risk = stop - entry
+        return stop, entry - _RR_CAP * risk, risk
 
     def _reject(self, ctx: AlphaContext, reason: str) -> AlphaResult:
         return AlphaResult(
