@@ -210,6 +210,12 @@ def compression_percentile(candles: Sequence[Kline], period: int, lookback: int)
     """
     if len(candles) < period + 2:
         return 0.5
+    # Only the last (period + lookback) bars affect the result (recent width + lookback history), so
+    # bound the scan: identical output, O(period*lookback) not O(len). Matters because this is
+    # called every bar by the regime router and the (now range-eligible) compression module.
+    needed = period + lookback + 1
+    if len(candles) > needed:
+        candles = candles[-needed:]
     widths: list[float] = []
     for end in range(period, len(candles) + 1):
         win = candles[end - period: end]
