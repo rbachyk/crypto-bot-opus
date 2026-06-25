@@ -50,11 +50,13 @@ _BREAKOUT_WINDOW = 3  # the Donchian break may have happened within the last few
 _ATR_PERIOD = 14
 _STOP_BUFFER_ATR = Decimal("0.25")
 _MIN_STOP_ATR = Decimal("1.0")  # floor the risk so cost is never a large fraction of R
-_RR_CAP = Decimal("5.0")  # a far cap; the trailing stop manages the exit before then
-# Ride the expansion: lock breakeven after +1R, then trail 2R behind the high-water from +2R.
-_EXIT_POLICY = ExitPolicy(
-    breakeven_trigger_r=Decimal("1"), trail_trigger_r=Decimal("2"), trail_distance_r=Decimal("2"),
-)
+_RR_CAP = Decimal("12.0")  # far cap; the trail manages the exit (these breakouts run - MFE ~6R)
+# Exit tuned (PSG-16): breakouts reach a mean MFE of ~6R, so DON'T choke them. No early breakeven
+# (it scratches would-be runners that retest first) and trail only AFTER +4R, 4R behind the peak:
+# the initial thrust runs unmanaged, then a wide trail locks the runner. Measured +0.70 R vs the old
+# trail(BE1,2,2)/cap5R's +0.12; beat every ATR-based trail (a fixed-R trail locks gains as vol
+# expands, an ATR trail loosens and gives more back). A far 12R cap backstops the rare monster move.
+_EXIT_POLICY = ExitPolicy(trail_trigger_r=Decimal("4"), trail_distance_r=Decimal("4"))
 
 
 class CompressionBreakoutRanked:
