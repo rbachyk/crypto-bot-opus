@@ -1240,6 +1240,7 @@ def _entry_quality_records(
                 mae_r=float(outcome.MAE_R),
                 no_target_r=float(no_target.realized_R) if no_target else float(outcome.realized_R),
                 no_target_mfe_r=float(no_target.MFE_R) if no_target else float(outcome.MFE_R),
+                passed=c.hard_rejection_reason is None,
             )
         )
     return records
