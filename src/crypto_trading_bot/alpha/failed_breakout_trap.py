@@ -20,6 +20,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from crypto_trading_bot.alpha.base import (
+    MIN_ATR_FRACTION,
     AlphaContext,
     AlphaResult,
     clamp01,
@@ -60,8 +61,8 @@ class FailedBreakoutTrap:
         if len(ctx.candles) < _MIN_CANDLES:
             return self._reject(ctx, "insufficient_setup_data")
         atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
-        if atr <= _ZERO:
-            return self._reject(ctx, "insufficient_setup_data")
+        if atr < ctx.entry * MIN_ATR_FRACTION:
+            return self._reject(ctx, "insufficient_volatility")
 
         setup = self._sweep_reclaim(ctx, atr, ctx.direction == SignalType.long)
         if isinstance(setup, str):

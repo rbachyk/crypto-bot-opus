@@ -21,6 +21,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from crypto_trading_bot.alpha.base import (
+    MIN_ATR_FRACTION,
     AlphaContext,
     AlphaResult,
     clamp01,
@@ -71,8 +72,8 @@ class RelativeStrengthPullback:
         if len(ctx.candles) < _MIN_STRUCT_BARS:
             return self._reject(ctx, "insufficient_setup_data")
         atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
-        if atr <= _ZERO:
-            return self._reject(ctx, "insufficient_setup_data")
+        if atr < ctx.entry * MIN_ATR_FRACTION:
+            return self._reject(ctx, "insufficient_volatility")
 
         # Relative strength is already direction-adjusted upstream (leaders for long, laggards for
         # short), so the same threshold applies to both sides.

@@ -35,6 +35,10 @@ _ONE = Decimal("1")
 # expected move < ~3x cost averaged sharply negative R purely from this cost wall.
 _COST = ConservativeCostModel()
 ROUND_TRIP_COST_RATE = 2 * (_COST.taker_fee_rate + _COST.half_spread_rate + _COST.slippage_rate)
+# Minimum tradeable volatility: ATR must be at least this fraction of price. A flat / data-gap
+# stretch gives ATR ~ 0, so a 1-ATR-floored stop is ~0, R = pnl/risk explodes (~1e12), and the
+# market is untradeable anyway (the move can't clear the cost wall). Every module rejects below it.
+MIN_ATR_FRACTION = Decimal("0.0005")  # 0.05% of price
 
 
 def clamp01(value: Decimal) -> Decimal:

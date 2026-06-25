@@ -140,7 +140,7 @@ def _breakout_candles() -> list[Kline]:
     return out
 
 
-def test_compression_breakout_emits_only_in_breakout_expansion() -> None:
+def test_compression_breakout_emits_in_range_and_breakout_expansion() -> None:
     m = CompressionBreakoutRanked()
     candles = _breakout_candles()
     entry = candles[-1].close
@@ -152,8 +152,12 @@ def test_compression_breakout_emits_only_in_breakout_expansion() -> None:
     res = m.evaluate(ctx)
     assert res is not None and res.hard_gate_passed
     assert res.strategy_module == "compression_breakout_ranked"
+    # The squeeze's natural regime: a compression breakout fires in `range` too (same setup).
+    res_range = m.evaluate(_dataclass_replace_regime(ctx, R.range))
+    assert res_range is not None and res_range.hard_gate_passed
+    # ...but not in a trend regime - that is not this module's setup.
     assert m.evaluate(_dataclass_replace_regime(ctx, R.trend_up)) is None
-    assert m.evaluate(_dataclass_replace_regime(ctx, R.range)) is None
+    assert m.evaluate(_dataclass_replace_regime(ctx, R.trend_down)) is None
 
 
 def test_compression_breakout_rejects_strong_bar_that_stays_inside_donchian() -> None:

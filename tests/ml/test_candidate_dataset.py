@@ -96,3 +96,24 @@ def test_event_with_outcome_fills_label_fields() -> None:
     assert event.outcome_R == out.realized_R
     assert event.positive_R is True
     assert event.time_to_exit == out.time_to_exit_bars
+
+
+def test_outcome_is_skipped_when_the_fill_gaps_onto_the_stop() -> None:
+    # The next bar OPENS ~at the stop (99) -> realised risk |fill - stop| ~ 0, so R would explode.
+    # The entry is un-fillable (you would already be stopped), so the outcome is skipped (None).
+    c = _cand(stop_loss=D("99"), take_profit=D("103"))
+    forward = [
+        _k(1, open_="99.01", high="103.5", low="98.9", close="103.0"),  # fill 99.01, risk 0.01
+        _k(2, open_="103", high="104", low="102", close="103.5"),
+    ]
+    assert simulate_candidate_outcome(c, forward) is None
+
+
+def test_outcome_is_simulated_when_the_fill_risk_is_normal() -> None:
+    c = _cand(stop_loss=D("99"), take_profit=D("103"))
+    forward = [
+        _k(1, open_="100", high="103.5", low="99.5", close="103.0"),  # fill 100, risk 1.0; hits TP
+        _k(2, open_="103", high="104", low="102", close="103.5"),
+    ]
+    out = simulate_candidate_outcome(c, forward)
+    assert out is not None and out.realized_R > 0

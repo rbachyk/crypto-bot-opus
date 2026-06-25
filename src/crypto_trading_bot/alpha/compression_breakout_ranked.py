@@ -1,9 +1,17 @@
 """CompressionBreakoutRanked - compression then directional expansion (CLAUDE.md §13.2).
 
-Only in ``breakout_expansion``. The setup is a prior compression (range percentile <= 0.30) broken
-by a strong-bodied bar that closes near its extreme in the breakout direction, with supporting
-volume. ``setup_quality`` is the fixed CLAUDE.md blend of regime confidence, compression quality,
-breakout body quality, close-location quality, volume rank, and RR quality.
+The setup is a prior compression (range percentile <= 0.30) broken by a strong-bodied bar that
+closes near its extreme in the breakout direction (a close OUTSIDE the 20-bar Donchian), with
+supporting volume. ``setup_quality`` is the fixed CLAUDE.md blend of regime confidence, compression
+quality, breakout body quality, close-location quality, volume rank, and RR quality.
+
+Regime: ``range`` and ``breakout_expansion``. §13.2 names only ``breakout_expansion``, but a
+compression breakout BY NATURE happens while the regime is still ``range`` (the squeeze IS a
+low-vol range; the router only flips to ``breakout_expansion`` a bar or two later, by which point
+the move is gone - measured: it activated ~never, so the module saw 0 candidates). The module's own
+gates (compression percentile + Donchian-close-outside + body + volume + CLV) define the setup
+precisely regardless of the regime label, so it is opened to evaluate in ``range`` too. FBT (fade)
+and this (follow) are mutually exclusive on any bar - a close is either back inside or outside.
 """
 
 from __future__ import annotations
@@ -11,6 +19,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 from crypto_trading_bot.alpha.base import (
+    MIN_ATR_FRACTION,
     AlphaContext,
     AlphaResult,
     clamp01,
@@ -50,18 +59,20 @@ _EXIT_POLICY = ExitPolicy(
 
 class CompressionBreakoutRanked:
     name = "compression_breakout_ranked"
-    allowed_regimes = frozenset({ProductionRegime.breakout_expansion})
+    allowed_regimes = frozenset(
+        {ProductionRegime.breakout_expansion, ProductionRegime.range}
+    )
 
     def evaluate(self, ctx: AlphaContext) -> AlphaResult | None:
-        if ctx.active_regime != ProductionRegime.breakout_expansion:
+        if ctx.active_regime not in self.allowed_regimes:
             return None
         if len(ctx.candles) < _MIN_CANDLES:
             return self._reject(ctx, "insufficient_setup_data")
 
         is_long = ctx.direction == SignalType.long
         atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
-        if atr <= 0:
-            return self._reject(ctx, "insufficient_setup_data")
+        if atr < ctx.entry * MIN_ATR_FRACTION:
+            return self._reject(ctx, "insufficient_volatility")
         # Compression must be measured BEFORE the breakout window: the regime confirms a bar or two
         # AFTER the break, so candles up to -1 are already EXPANDED (range inflated -> percentile
         # reads high -> every real breakout rejected as "no_prior_compression"). End the window at

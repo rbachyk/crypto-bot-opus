@@ -31,6 +31,10 @@ from crypto_trading_bot.signals.candidates import CandidateSignal
 from crypto_trading_bot.strategies.base import SignalType
 
 _ZERO = Decimal("0")
+# The next-bar fill can gap right onto the stop (esp. illiquid small-caps), making the realised risk
+# (|fill - stop|) ~ 0 so R = pnl/risk explodes (~1e12). Such an entry is un-fillable - you would
+# already be stopped - so skip it rather than label a degenerate outcome. 0.05% of the fill price.
+_MIN_RISK_FRACTION = Decimal("0.0005")
 
 
 @dataclass(frozen=True)
@@ -69,8 +73,8 @@ def simulate_candidate_outcome(
     entry_candle = forward_candles[0]
     entry_ref = entry_candle.open
     risk_per_unit = abs(entry_ref - candidate.stop_loss)
-    if risk_per_unit <= 0:
-        return None
+    if risk_per_unit <= 0 or risk_per_unit < entry_ref * _MIN_RISK_FRACTION:
+        return None  # un-fillable: the fill gapped onto the stop, risk ~ 0 (would explode R)
 
     broker = SimulatedBroker(
         cost_model or ConservativeCostModel(), max_holding_bars=max_holding_bars,
