@@ -178,7 +178,8 @@ def test_failed_breakout_trap_emits_only_in_range() -> None:
     res = m.evaluate(ctx)
     assert res is not None and res.hard_gate_passed
     assert res.strategy_module == "failed_breakout_trap"
-    assert res.tp_planned == D("100.0")  # the range midpoint, not the generic 4R target
+    assert res.tp_planned is not None and res.tp_planned > res.entry_planned  # far runner target
+    assert res.exit_policy is not None  # the reversion runs: trail, don't cap
     assert D("0") <= res.setup_quality <= D("1")
     assert m.evaluate(_dataclass_replace_regime(ctx, R.trend_up)) is None
 

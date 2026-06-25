@@ -28,11 +28,14 @@ _RANGE_PERIOD = 20
 _LOOKBACK = 50
 _MIN_RR = Decimal("2.0")  # §13.2
 _MIN_COST_MULTIPLE = Decimal("3.5")  # §13.2: expected move >= 3.5x round-trip cost
-_MAX_COMPRESSION_PCT = Decimal("0.25")  # §13.2: compression percentile <= 25
+# §13.2 thresholds at the strictest end (compression<=0.25, clv>=0.70, volume top-30%) ALL together
+# passed 0 candidates on 30 symbols (PSG-4). The Donchian-close-outside gate is the meaningful
+# real-breakout requirement; loosen the rest so the (only consistently positive) module fires again.
+_MAX_COMPRESSION_PCT = Decimal("0.30")
 _MIN_BODY = Decimal("0.55")
-_MIN_VOLUME_RANK = Decimal("0.70")  # §13.2: top-30% quote-volume rank
-_LONG_CLV_MIN = Decimal("0.70")  # §13.2: close location >= 70% in breakout direction
-_SHORT_CLV_MAX = Decimal("0.30")
+_MIN_VOLUME_RANK = Decimal("0.55")
+_LONG_CLV_MIN = Decimal("0.65")
+_SHORT_CLV_MAX = Decimal("0.35")
 # --- own geometry + trade management (breakout: let winners RUN) ----------------------------------
 _ATR_PERIOD = 14
 _STOP_BUFFER_ATR = Decimal("0.25")

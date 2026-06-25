@@ -22,20 +22,27 @@ from crypto_trading_bot.alpha.base import (
     expected_move_cost_multiple,
     rr_quality,
 )
+from crypto_trading_bot.execution.exit_policy import ExitPolicy
 from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
 
 _ZERO = Decimal("0")
 _ONE = Decimal("1")
-_TWO = Decimal("2")
 _RANGE_AGE_MIN = 24  # §13.3: range age >= 24 closed bars
 _MIN_CANDLES = _RANGE_AGE_MIN + 3
 _ATR_PERIOD = 14
 _MIN_RR = Decimal("1.2")  # §13.3
 _MIN_REJECTION_WICK = Decimal("0.35")  # §13.3: rejection wick >= 35% of the candle range
 _STOP_BUFFER_ATR = Decimal("0.25")  # stop sits a little beyond the failed-break extreme
-_MIN_COST_MULTIPLE = Decimal("3.0")  # the midpoint move must clear the cost wall (else it's noise)
+_MIN_COST_MULTIPLE = Decimal("3.0")  # the move must clear the cost wall (else it's noise)
+# Measured (PSG-4): a failed breakout does NOT revert gently to the midpoint - the trapped traders'
+# stops fuel a big runner (~+4.8R MFE). So target a far cap and TRAIL, like the trend modules; the
+# old fixed-midpoint target capped the winner and turned it into a loss.
+_RR_CAP = Decimal("5.0")
+_EXIT_POLICY = ExitPolicy(
+    breakeven_trigger_r=Decimal("1"), trail_trigger_r=Decimal("2"), trail_distance_r=Decimal("2"),
+)
 
 
 class FailedBreakoutTrap:
@@ -57,31 +64,28 @@ class FailedBreakoutTrap:
         window = ctx.candles[-(_RANGE_AGE_MIN + 2):-2]
         range_hi = max(Decimal(str(c.high)) for c in window)
         range_lo = min(Decimal(str(c.low)) for c in window)
-        midpoint = (range_hi + range_lo) / _TWO
         breakout_bar, last = ctx.candles[-2], ctx.candles[-1]
 
         if is_long:
             # Failed breakdown: -2 closed below the range, -1 closed back inside.
             failed = Decimal(str(breakout_bar.close)) < range_lo < Decimal(str(last.close))
             poke = min(Decimal(str(breakout_bar.low)), Decimal(str(last.low)))
-            stop = poke - _STOP_BUFFER_ATR * atr
+            stop = poke - _STOP_BUFFER_ATR * atr  # invalidation: a new low beyond the failed break
             rejection_wick = self._lower_wick_fraction(last)
-            target = midpoint
         else:
             failed = Decimal(str(breakout_bar.close)) > range_hi > Decimal(str(last.close))
             poke = max(Decimal(str(breakout_bar.high)), Decimal(str(last.high)))
             stop = poke + _STOP_BUFFER_ATR * atr
             rejection_wick = self._upper_wick_fraction(last)
-            target = midpoint
 
+        # OWN geometry: a far runner target + trailing (the reversion runs; don't cap at the mean).
         risk = abs(entry - stop)
+        target = entry + _RR_CAP * risk if is_long else entry - _RR_CAP * risk
         rr = abs(target - entry) / risk if risk > _ZERO else _ZERO
 
         # Hard gates (order gives a specific reason).
         if not failed:
             return self._reject(ctx, "no_failed_breakout")
-        if (is_long and target <= entry) or (not is_long and target >= entry):
-            return self._reject(ctx, "midpoint_already_passed")  # already closed past the mean
         if rejection_wick < _MIN_REJECTION_WICK:
             return self._reject(ctx, "weak_rejection_wick")
         if rr < _MIN_RR:
@@ -103,8 +107,9 @@ class FailedBreakoutTrap:
             trigger_quality=rejection_wick,
             rr_planned=rr,
             entry_planned=entry,
-            stop_planned=stop,   # override: just beyond the failed-break extreme
-            tp_planned=target,   # override: the range midpoint, not the generic 4R target
+            stop_planned=stop,   # just beyond the failed-break extreme (invalidation)
+            tp_planned=target,   # far runner target
+            exit_policy=_EXIT_POLICY,  # the reversion runs: trail, don't cap
             hard_gate_passed=True,
             rejection_reason=None,
         )
