@@ -62,8 +62,14 @@ class CompressionBreakoutRanked:
         atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
         if atr <= 0:
             return self._reject(ctx, "insufficient_setup_data")
-        prior = ctx.candles[:-1]
-        compression_pct = Decimal(str(feat.compression_percentile(prior, _RANGE_PERIOD, _LOOKBACK)))
+        # Compression must be measured BEFORE the breakout window: the regime confirms a bar or two
+        # AFTER the break, so candles up to -1 are already EXPANDED (range inflated -> percentile
+        # reads high -> every real breakout rejected as "no_prior_compression"). End the window at
+        # -_BREAKOUT_WINDOW, matching the Donchian gate, so it reflects the genuine pre-break state.
+        pre_breakout = ctx.candles[:-_BREAKOUT_WINDOW]
+        compression_pct = Decimal(
+            str(feat.compression_percentile(pre_breakout, _RANGE_PERIOD, _LOOKBACK))
+        )
         body = Decimal(str(feat.body_strength(ctx.candles[-1])))
         clv = Decimal(str(feat.close_location_value(ctx.candles[-1])))
         # §13.2: price must have CLOSED outside the 20-bar Donchian channel (a real breakout, not a

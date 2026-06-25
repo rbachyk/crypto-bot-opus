@@ -123,6 +123,36 @@ def swing_structure(candles: Sequence[Kline], period: int) -> float:
     return 0.5 * higher_high + 0.5 * higher_low
 
 
+def swing_pivots(
+    candles: Sequence[Kline], *, left: int, right: int
+) -> tuple[list[tuple[int, float]], list[tuple[int, float]]]:
+    """Confirmed fractal swing pivots: ``(pivot_highs, pivot_lows)`` as ``(index, price)`` lists.
+
+    A pivot high at ``i`` has its high strictly above the highs of the ``left`` bars before and the
+    ``right`` bars after it; a pivot low mirrors that with lows. A pivot is only emitted once
+    ``right`` bars have closed after it, so the most recent pivot is at least ``right`` bars old -
+    **no lookahead**. Indices are positions within the passed ``candles`` sequence (callers pass a
+    bounded recent window to keep this O(window), not O(history)).
+    """
+    n = len(candles)
+    highs = [float(c.high) for c in candles]
+    lows = [float(c.low) for c in candles]
+    pivot_hi: list[tuple[int, float]] = []
+    pivot_lo: list[tuple[int, float]] = []
+    for i in range(left, n - right):
+        h = highs[i]
+        if all(h > highs[j] for j in range(i - left, i)) and all(
+            h > highs[j] for j in range(i + 1, i + right + 1)
+        ):
+            pivot_hi.append((i, h))
+        lo = lows[i]
+        if all(lo < lows[j] for j in range(i - left, i)) and all(
+            lo < lows[j] for j in range(i + 1, i + right + 1)
+        ):
+            pivot_lo.append((i, lo))
+    return pivot_hi, pivot_lo
+
+
 def structure_score(candles: Sequence[Kline], period: int) -> float:
     """Directional bar tendency over the window: (up-closes - down-closes) / total, in ``[-1, 1]``.
 

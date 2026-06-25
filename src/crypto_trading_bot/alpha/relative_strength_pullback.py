@@ -1,9 +1,19 @@
 """RelativeStrengthPullback - pull-back continuation in a confirmed trend (CLAUDE.md §13.1).
 
-Long only in ``trend_up`` (leaders), short only in ``trend_down`` (laggards). The setup is a
-measured pull-back (0.3-1.8 ATR) into a still-intact trend with a reclaim trigger, not a
-discretionary EMA bounce. ``setup_quality`` is the fixed CLAUDE.md blend of regime confidence,
-relative strength (1h/4h), pull-back depth quality, reclaim quality, and RR quality.
+Long only in ``trend_up`` (leaders), short only in ``trend_down`` (laggards). The setup is NOT "a
+bar poked above the prior bar in an up-regime" - that fires on point B of an A-B-C-D pull-back and
+loses. Instead it encodes a real trend-continuation sequence (deterministic, no-lookahead):
+
+1. confirmed swing structure - rising pivot highs AND rising pivot lows (long), via fractal pivots;
+2. a Break of Structure - price took out the prior pivot high (the trend is actively continuing);
+3. a measured pull-back off that post-BOS swing high (0.5-1.6 ATR) that holds a higher low above the
+   last pivot low (structure intact - we did not just break down);
+4. pull-back COMPLETION confirmed by >= 2 of N confluences (a micro break of structure up, a strong
+   close, momentum, fast-mean reclaim) - not a single engulfing bar.
+
+Short is the exact mirror (LH+LL, BOS down, bounce making a lower high, micro-BOS down). Geometry is
+this module's own: protective stop beyond the pull-back swing (floored 1 ATR), a far runner target,
+and a trailing exit policy so a real continuation runs and a failed one is cut.
 """
 
 from __future__ import annotations
@@ -22,26 +32,27 @@ from crypto_trading_bot.regime import features as feat
 from crypto_trading_bot.regime.router_v2 import ProductionRegime
 from crypto_trading_bot.strategies.base import SignalType
 
+_ZERO = Decimal("0")
 _ONE = Decimal("1")
-_MIN_CANDLES = 30
 _ATR_PERIOD = 14
-_SWING = 20
 _MIN_RR = Decimal("1.8")
 _MIN_COST_MULTIPLE = Decimal("3.0")  # §13.1: expected move >= 3.0x round-trip cost
 _RS1H_MIN = Decimal("0.65")
 _RS4H_MIN = Decimal("0.55")
-_PULLBACK_LO = Decimal("0.5")  # §13.1: pull-back depth 0.5-1.6 ATR
+_PULLBACK_LO = Decimal("0.5")  # §13.1: pull-back depth 0.5-1.6 ATR (off the post-BOS swing extreme)
 _PULLBACK_HI = Decimal("1.6")
-# §13.1 "no structure break": require intact HH/HL (uptrend) / LH/LL (downtrend) swing structure -
-# a real swing analysis, not the old absence-of-a-lower-low proxy.
-_MIN_STRUCTURE = Decimal("0.5")
+# --- structure analysis (fractal swing pivots over a bounded recent window) -----------------------
+_STRUCT_LOOKBACK = 90  # bars of history scanned for swing pivots (keeps the pivot scan O(window))
+_PIVOT_LEFT = 3
+_PIVOT_RIGHT = 3
+_MIN_STRUCT_BARS = 2 * (_PIVOT_LEFT + _PIVOT_RIGHT) + 6  # enough to confirm >= 2 pivots a side
+_FAST_EMA = 9  # the fast mean a pull-back dips below and a resumption reclaims
+_MICRO_SWING = 3  # local pull-back bars defining the minor swing the resumption must break
+_MIN_CONFLUENCES = 2  # pull-back completion needs >= 2 of N confluences (flexible; harden later)
 # --- own geometry + trade management (trend continuation: let winners RUN) ------------------------
-_STOP_SWING = 5  # bars defining the pull-back swing the protective stop sits beyond
 _STOP_BUFFER_ATR = Decimal("0.25")
 _MIN_STOP_ATR = Decimal("1.0")  # floor the risk so cost is never a large fraction of R
 _RR_CAP = Decimal("5.0")  # a far cap; the trailing stop manages the exit before then
-# Ride the trend: lock breakeven (fee-adjusted) after +1R, then trail 2R behind the high-water once
-# the move has extended +2R, so a real continuation runs and a reversal exits.
 _EXIT_POLICY = ExitPolicy(
     breakeven_trigger_r=Decimal("1"), trail_trigger_r=Decimal("2"), trail_distance_r=Decimal("2"),
 )
@@ -53,53 +64,42 @@ class RelativeStrengthPullback:
 
     def evaluate(self, ctx: AlphaContext) -> AlphaResult | None:
         is_long = ctx.direction == SignalType.long
-        # Direction must match the trend regime, else this is not our setup.
         if is_long and ctx.active_regime != ProductionRegime.trend_up:
             return None
         if not is_long and ctx.active_regime != ProductionRegime.trend_down:
             return None
-
-        if len(ctx.candles) < _MIN_CANDLES:
+        if len(ctx.candles) < _MIN_STRUCT_BARS:
             return self._reject(ctx, "insufficient_setup_data")
-
         atr = Decimal(str(feat.atr(ctx.candles, _ATR_PERIOD)))
-        if atr <= 0:
+        if atr <= _ZERO:
             return self._reject(ctx, "insufficient_setup_data")
 
-        pullback_atr = self._pullback_depth_atr(ctx, atr, is_long)
-        reclaim = self._reclaim_quality(ctx, is_long)
-        structure = Decimal(str(feat.swing_structure(ctx.candles, _SWING)))
-        continuation = self._continuation_trigger(ctx, is_long)
-
-        # Entry hard gates (order gives a specific reason).
+        # Relative strength is already direction-adjusted upstream (leaders for long, laggards for
+        # short), so the same threshold applies to both sides.
         if ctx.relative_strength_rank_1h < _RS1H_MIN or ctx.relative_strength_rank_4h < _RS4H_MIN:
             return self._reject(ctx, "weak_relative_strength")
-        if not (_PULLBACK_LO <= pullback_atr <= _PULLBACK_HI):
-            return self._reject(ctx, "pullback_out_of_band")
-        # §13.1: the larger swing structure must still be a trend in our direction.
-        bad_struct = structure < _MIN_STRUCTURE if is_long else structure > -_MIN_STRUCTURE
-        if bad_struct:
-            return self._reject(ctx, "structure_not_intact")
-        # §13.1: a real continuation TRIGGER - the bar must resume the trend (close beyond the prior
-        # bar's extreme), not merely sit in the pull-back band. A hard gate now, not just a score.
-        if not continuation:
-            return self._reject(ctx, "no_continuation_trigger")
 
-        # OWN geometry: protective stop beyond the pull-back swing, a far runner target, trailing.
-        stop, target, risk = self._geometry(ctx, atr, is_long)
-        rr = abs(target - ctx.entry) / risk if risk > 0 else Decimal("0")
+        setup = self._trend_pullback(ctx, atr, is_long)
+        if isinstance(setup, str):
+            return self._reject(ctx, setup)
+        swing_extreme, pullback_depth, reclaim, confluences = setup
+
+        # OWN geometry: protective stop beyond the pull-back swing, far runner target, trailing.
+        stop, target, risk = self._geometry(ctx, atr, is_long, swing_extreme)
+        rr = abs(target - ctx.entry) / risk if risk > _ZERO else _ZERO
         if rr < _MIN_RR:
             return self._reject(ctx, "rr_below_threshold")
         if expected_move_cost_multiple(ctx.entry, target) < _MIN_COST_MULTIPLE:
             return self._reject(ctx, "expected_move_below_cost_multiple")
 
-        pullback_q = clamp01(_ONE - abs(pullback_atr - _ONE) / _ONE)  # peak at ~1.0 ATR
+        pullback_q = clamp01(_ONE - abs(pullback_depth - _ONE) / _ONE)  # peak at ~1.0 ATR
+        confluence_q = clamp01(Decimal(confluences) / Decimal("4"))
         setup_quality = clamp01(
-            Decimal("0.25") * ctx.regime_confidence
-            + Decimal("0.20") * ctx.relative_strength_rank_1h
-            + Decimal("0.15") * ctx.relative_strength_rank_4h
-            + Decimal("0.20") * pullback_q
-            + Decimal("0.10") * reclaim
+            Decimal("0.22") * ctx.regime_confidence
+            + Decimal("0.18") * ctx.relative_strength_rank_1h
+            + Decimal("0.12") * ctx.relative_strength_rank_4h
+            + Decimal("0.18") * pullback_q
+            + Decimal("0.20") * confluence_q
             + Decimal("0.10") * rr_quality(rr)
         )
         return AlphaResult(
@@ -116,12 +116,115 @@ class RelativeStrengthPullback:
             rejection_reason=None,
         )
 
+    def _trend_pullback(
+        self, ctx: AlphaContext, atr: Decimal, is_long: bool
+    ) -> tuple[Decimal, Decimal, Decimal, int] | str:
+        """The §13.1 sequence: ``(swing_extreme, pullback_depth_atr, reclaim_q, confluences)`` or a
+        rejection-reason string.
+
+        Rising confirmed pivot highs AND lows ARE the break of structure (the last swing took out
+        the prior swing high). We require the most recent confirmed pivot to be the swing HIGH (a
+        long), so we are in the pull-back leg off it, then check the pull-back is measured, holds a
+        higher low above the prior pivot low, and is COMPLETING (>= 2 confluences). The returned
+        ``swing_extreme`` is the pull-back's protective extreme (its low for a long; stop past it).
+        """
+        window = list(ctx.candles)[-_STRUCT_LOOKBACK:]
+        pivot_hi, pivot_lo = feat.swing_pivots(window, left=_PIVOT_LEFT, right=_PIVOT_RIGHT)
+        if len(pivot_hi) < 2 or len(pivot_lo) < 2:
+            return "no_confirmed_swings"
+        entry = ctx.entry
+        (hi_idx, hi_px), (lo_idx, lo_px) = pivot_hi[-1], pivot_lo[-1]
+
+        if is_long:
+            # HH + HL = break of structure up; the most recent pivot must be the swing high so we
+            # are in the pull-back off it (not already past a confirmed pull-back low).
+            if not (pivot_hi[-1][1] > pivot_hi[-2][1] and pivot_lo[-1][1] > pivot_lo[-2][1]):
+                return "structure_not_trending"
+            if hi_idx <= lo_idx:
+                return "no_pullback_yet"
+            pull = window[hi_idx + 1:]
+            depth = (Decimal(str(hi_px)) - entry) / atr
+            if not (_PULLBACK_LO <= depth <= _PULLBACK_HI):
+                return "pullback_out_of_band"
+            pull_low = min(float(c.low) for c in pull)
+            if Decimal(str(pull_low)) <= Decimal(str(lo_px)):
+                return "pullback_broke_structure"  # higher low must hold above the last pivot low
+            confluences = self._completion_confluence(window, pull, is_long=True)
+            if confluences < _MIN_CONFLUENCES:
+                return "pullback_not_confirmed"
+            reclaim = Decimal(str(feat.close_location_value(window[-1])))
+            return Decimal(str(pull_low)), depth, reclaim, confluences
+
+        if not (pivot_lo[-1][1] < pivot_lo[-2][1] and pivot_hi[-1][1] < pivot_hi[-2][1]):
+            return "structure_not_trending"  # not LH + LL
+        if lo_idx <= hi_idx:
+            return "no_pullback_yet"  # most recent pivot must be the swing low (bounce off it)
+        pull = window[lo_idx + 1:]
+        depth = (entry - Decimal(str(lo_px))) / atr
+        if not (_PULLBACK_LO <= depth <= _PULLBACK_HI):
+            return "pullback_out_of_band"
+        pull_high = max(float(c.high) for c in pull)
+        if Decimal(str(pull_high)) >= Decimal(str(hi_px)):
+            return "pullback_broke_structure"  # lower high must hold below the last pivot high
+        confluences = self._completion_confluence(window, pull, is_long=False)
+        if confluences < _MIN_CONFLUENCES:
+            return "pullback_not_confirmed"
+        reclaim = _ONE - Decimal(str(feat.close_location_value(window[-1])))
+        return Decimal(str(pull_high)), depth, reclaim, confluences
+
+    @staticmethod
+    def _completion_confluence(window: list, pull: list, *, is_long: bool) -> int:
+        """Count pull-back COMPLETION confluences on the decision bar (>= 2 confirms resumption).
+
+        N = 4: a micro break of structure (close beyond the LOCAL minor swing - the last few
+        pull-back bars, the C->D turn, not just the prior bar and not the whole pull-back's extreme
+        which sits under the swing high), a strong close, a momentum bar, and a fast-mean reclaim.
+        """
+        last = window[-1]
+        prev = window[-2]
+        cls, opn = float(last.close), float(last.open)
+        clv = feat.close_location_value(last)
+        ema_fast = feat.ema([float(c.close) for c in window], _FAST_EMA)
+        local = pull[:-1][-_MICRO_SWING:]  # the recent pull-back bars before the decision bar
+        if is_long:
+            micro_bos = bool(local) and cls > max(float(c.high) for c in local)
+            strong_close = clv >= 0.60
+            momentum = cls > opn and cls > float(prev.close)
+            reclaim_mean = cls > ema_fast
+        else:
+            micro_bos = bool(local) and cls < min(float(c.low) for c in local)
+            strong_close = clv <= 0.40
+            momentum = cls < opn and cls < float(prev.close)
+            reclaim_mean = cls < ema_fast
+        return int(micro_bos) + int(strong_close) + int(momentum) + int(reclaim_mean)
+
+    @staticmethod
+    def _geometry(
+        ctx: AlphaContext, atr: Decimal, is_long: bool, swing_extreme: Decimal
+    ) -> tuple[Decimal, Decimal, Decimal]:
+        """(stop, target, risk): stop beyond the pull-back swing extreme (floored 1 ATR), runner tp.
+
+        A break of the pull-back swing (its low for a long) invalidates the continuation; the stop
+        sits just past it, but no closer than ``_MIN_STOP_ATR`` ATR so cost stays a small fraction
+        of R. The target is a far ``_RR_CAP``; the trailing exit policy manages the real exit.
+        """
+        entry = ctx.entry
+        buffer = atr * _STOP_BUFFER_ATR
+        floor = atr * _MIN_STOP_ATR
+        if is_long:
+            stop = min(swing_extreme - buffer, entry - floor)
+            risk = entry - stop
+            return stop, entry + _RR_CAP * risk, risk
+        stop = max(swing_extreme + buffer, entry + floor)
+        risk = stop - entry
+        return stop, entry - _RR_CAP * risk, risk
+
     def _reject(self, ctx: AlphaContext, reason: str) -> AlphaResult:
         return AlphaResult(
             strategy_module=self.name,
             direction=ctx.direction,
-            setup_quality=Decimal("0"),
-            trigger_quality=Decimal("0"),
+            setup_quality=_ZERO,
+            trigger_quality=_ZERO,
             rr_planned=ctx.planned_rr,
             entry_planned=ctx.entry,
             stop_planned=ctx.stop,
@@ -129,52 +232,3 @@ class RelativeStrengthPullback:
             hard_gate_passed=False,
             rejection_reason=reason,
         )
-
-    @staticmethod
-    def _geometry(
-        ctx: AlphaContext, atr: Decimal, is_long: bool
-    ) -> tuple[Decimal, Decimal, Decimal]:
-        """(stop, target, risk): stop beyond the pull-back swing (floored 1 ATR), far runner target.
-
-        The stop sits just past the recent pull-back extreme - a break there invalidates the
-        continuation - but no closer than ``_MIN_STOP_ATR`` ATR so cost stays a small fraction of R.
-        The target is a far ``_RR_CAP`` so the trend can run; the trailing exit policy manages it.
-        """
-        entry = ctx.entry
-        window = ctx.candles[-_STOP_SWING:]
-        buffer = atr * _STOP_BUFFER_ATR
-        floor = atr * _MIN_STOP_ATR
-        if is_long:
-            swing_low = min(Decimal(str(c.low)) for c in window)
-            stop = min(swing_low - buffer, entry - floor)
-            risk = entry - stop
-            return stop, entry + _RR_CAP * risk, risk
-        swing_high = max(Decimal(str(c.high)) for c in window)
-        stop = max(swing_high + buffer, entry + floor)
-        risk = stop - entry
-        return stop, entry - _RR_CAP * risk, risk
-
-    @staticmethod
-    def _pullback_depth_atr(ctx: AlphaContext, atr: Decimal, is_long: bool) -> Decimal:
-        window = ctx.candles[-_SWING:]
-        if is_long:
-            swing_high = max(Decimal(str(c.high)) for c in window)
-            return (swing_high - ctx.entry) / atr
-        swing_low = min(Decimal(str(c.low)) for c in window)
-        return (ctx.entry - swing_low) / atr
-
-    @staticmethod
-    def _reclaim_quality(ctx: AlphaContext, is_long: bool) -> Decimal:
-        clv = Decimal(str(feat.close_location_value(ctx.candles[-1])))
-        return clv if is_long else _ONE - clv
-
-    @staticmethod
-    def _continuation_trigger(ctx: AlphaContext, is_long: bool) -> bool:
-        # The trend is resuming: the decision bar closed beyond the PRIOR bar's extreme (a higher
-        # high for a long, a lower low for a short) - momentum returning, not still pulling back.
-        if len(ctx.candles) < 2:
-            return False
-        last, prev = ctx.candles[-1], ctx.candles[-2]
-        if is_long:
-            return float(last.close) > float(prev.high)
-        return float(last.close) < float(prev.low)

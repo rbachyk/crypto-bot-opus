@@ -35,31 +35,50 @@ def _bar(i: int, o: float, h: float, low: float, c: float) -> Kline:
     )
 
 
-def _pullback_candles() -> list[Kline]:
-    # Impulse up, a shallow 2-bar pull-back (higher low intact), then a RESUME bar that closes above
-    # the prior bar's high (the §13.1 continuation trigger) while still ~1 ATR below the swing high.
-    out: list[Kline] = []
-    p = 100.0
-    for i in range(30):  # impulse up -> establishes the swing high + HH/HL structure
-        nxt = p * 1.006
-        out.append(_bar(i, p, nxt * 1.001, p * 0.999, nxt))
-        p = nxt
-    for j in range(2):  # shallow pull-back, holding above the early trend's lows
-        nxt = p * 0.995
-        out.append(_bar(30 + j, p, p * 1.0002, nxt * 0.999, nxt))
-        p = nxt
-    close = float(out[-1].high) * 1.002  # resume: close above the prior bar's high
-    out.append(_bar(32, p, close * 1.001, p * 0.999, close))
+def _legs_to_closes(legs: list[tuple[float, int]]) -> list[float]:
+    closes = [legs[0][0]]
+    for target, n in legs[1:]:
+        start = closes[-1]
+        for k in range(1, n + 1):
+            closes.append(start + (target - start) * k / n)
+    return closes
+
+
+def _doji(i: int, c: float) -> Kline:  # clean doji => close-extrema are strict fractal pivots
+    return _bar(i, c, c + 0.2, c - 0.2, c)
+
+
+def _uptrend_pullback_candles() -> list[Kline]:
+    # Rising confirmed pivots PH_a,PL1,PH1,PL2,PH2 (HH+HL = break of structure), a pull-back longer
+    # than the micro-swing window, then a decision bar that turns UP with >= 2 confluences (micro
+    # BOS up + strong close + momentum) - the §13.1 sequence, not a single bar over the prior bar.
+    legs = [(100, 1), (110, 7), (102, 6), (117, 9), (106, 7), (126, 10), (120, 5)]
+    out = [_doji(i, c) for i, c in enumerate(_legs_to_closes(legs))]
+    out.append(_bar(len(out), 121.5, 123.5, 121.0, 123.5))  # D: bullish, closes at high, ~1.4 ATR
     return out
 
 
-def _rs_ctx(direction: SignalType, regime: R, *, rr: str = "3") -> AlphaContext:
-    candles = _pullback_candles()
+def _downtrend_pullback_candles() -> list[Kline]:
+    # Exact mirror: falling pivots (LH+LL = break of structure down), a bounce, then a decision bar
+    # that turns DOWN with >= 2 confluences (micro-BOS down + strong close + momentum).
+    legs = [(100, 1), (90, 7), (98, 6), (83, 9), (94, 7), (74, 10), (80, 5)]
+    out = [_doji(i, c) for i, c in enumerate(_legs_to_closes(legs))]
+    out.append(_bar(len(out), 78.5, 79.0, 76.5, 76.5))  # D: bearish, closes at low
+    return out
+
+
+def _rs_ctx(
+    direction: SignalType, regime: R, *, candles: list[Kline] | None = None
+) -> AlphaContext:
+    if candles is None:
+        candles = (
+            _uptrend_pullback_candles() if direction == SignalType.long
+            else _downtrend_pullback_candles()
+        )
     entry = candles[-1].close
-    if direction == SignalType.long:
-        stop, target = entry * D("0.98"), entry * (D("1") + D("0.02") * D(rr))
-    else:
-        stop, target = entry * D("1.02"), entry * (D("1") - D("0.02") * D(rr))
+    # Geometry is the module's own now; ctx stop/target are only placeholders.
+    stop = entry * (D("0.98") if direction == SignalType.long else D("1.02"))
+    target = entry * (D("1.1") if direction == SignalType.long else D("0.9"))
     return AlphaContext(
         symbol="X", active_regime=regime, regime_confidence=D("0.8"), direction=direction,
         entry=entry, stop=stop, target=target, candles=candles,
@@ -83,11 +102,11 @@ def test_rs_pullback_long_emits_only_in_trend_up() -> None:
 
 def test_rs_pullback_short_emits_only_in_trend_down() -> None:
     m = RelativeStrengthPullback()
-    # Build a falling-pullback context: reuse helper but flip regime/direction is not symmetric,
-    # so just assert the gating: short only considered in trend_down.
+    # A short in trend_up is not this module's setup.
     assert m.evaluate(_rs_ctx(SignalType.short, R.trend_up)) is None
     res = m.evaluate(_rs_ctx(SignalType.short, R.trend_down))
-    assert res is not None  # evaluated (may pass or fail gates), but it WAS our setup
+    assert res is not None and res.hard_gate_passed  # the mirror sequence passes on the down setup
+    assert res.strategy_module == "relative_strength_pullback"
 
 
 def test_rs_pullback_rejects_insufficient_setup_data() -> None:
@@ -178,8 +197,8 @@ def test_failed_breakout_trap_emits_only_in_range() -> None:
     res = m.evaluate(ctx)
     assert res is not None and res.hard_gate_passed
     assert res.strategy_module == "failed_breakout_trap"
-    assert res.tp_planned is not None and res.tp_planned > res.entry_planned  # far runner target
-    assert res.exit_policy is None  # the reversion runs: HOLD, no trailing (it would clip)
+    assert res.tp_planned is not None and res.tp_planned > res.entry_planned  # fade up to the mean
+    assert res.exit_policy is None  # mean reversion to a fixed midpoint target: HOLD, no trailing
     assert D("0") <= res.setup_quality <= D("1")
     assert m.evaluate(_dataclass_replace_regime(ctx, R.trend_up)) is None
 
@@ -220,19 +239,14 @@ def test_expected_move_cost_multiple_is_move_over_round_trip_cost() -> None:
 # --- §13.1 pullback structure + continuation-trigger hard gates --------------
 
 
-def test_pullback_rejects_without_a_continuation_trigger() -> None:
-    # The valid fixture, but with the last bar closing just BELOW the prior bar's high (still in the
-    # pull-back depth band) -> no continuation trigger fires, so the entry is rejected.
-    candles = _pullback_candles()
-    prev_high = float(candles[-2].high)
-    weak_close = prev_high * 0.9995  # below the prior high: trend has NOT resumed
-    candles[-1] = _bar(32, weak_close, prev_high * 1.0005, weak_close * 0.997, weak_close)
-    entry = candles[-1].close
-    ctx = AlphaContext(
-        symbol="X", active_regime=R.trend_up, regime_confidence=D("0.8"),
-        direction=SignalType.long, entry=entry, stop=entry * D("0.98"),
-        target=entry * D("1.16"), candles=candles,
-        relative_strength_rank_1h=D("0.8"), relative_strength_rank_4h=D("0.7"),
-    )
+def test_pullback_does_not_fire_mid_pullback() -> None:
+    # The valid uptrend/pull-back structure, but the decision bar is still FALLING (a weak down bar,
+    # no resumption). The entry must wait for the pull-back to demonstrably complete, not fire mid-
+    # pull-back (point B), so it must NOT pass - either the depth is now out of band or the
+    # completion confluences are absent.
+    candles = _uptrend_pullback_candles()
+    candles[-1] = _bar(len(candles) - 1, 120.0, 120.2, 118.5, 118.6)  # still pulling back; weak
+    ctx = _rs_ctx(SignalType.long, R.trend_up, candles=candles)
     res = RelativeStrengthPullback().evaluate(ctx)
-    assert res is not None and res.rejection_reason == "no_continuation_trigger"
+    assert res is not None and not res.hard_gate_passed
+    assert res.rejection_reason in {"pullback_not_confirmed", "pullback_out_of_band"}

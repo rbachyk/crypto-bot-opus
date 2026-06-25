@@ -35,10 +35,15 @@ _MIN_RR = Decimal("1.2")  # §13.3
 _MIN_REJECTION_WICK = Decimal("0.35")  # §13.3: rejection wick >= 35% of the candle range
 _STOP_BUFFER_ATR = Decimal("0.25")  # stop sits a little beyond the failed-break extreme
 _MIN_COST_MULTIPLE = Decimal("3.0")  # the move must clear the cost wall (else it's noise)
-# Measured (PSG-4/8): a failed breakout does NOT revert gently to the midpoint - the trapped
-# traders' stops fuel a big runner (no-target MFE ~+5.3R). It must HOLD through that move: a far
-# target so the runner rides, and NO trailing (a trail exits early: -0.25 trailed vs +0.14 held).
-_RR_CAP = Decimal("8.0")
+# Floor the risk at a real invalidation distance. The poke (failed-break extreme) often sits a
+# micro-fraction of an ATR from a close that reclaimed the range, giving risk ~0.3% of price. That
+# micro-risk makes R explode (a normal ~1.5% wiggle reads as +5R) AND makes a single bar span BOTH
+# the micro-stop and a far target -> the conservative both-touched rule (broker stop-first) scores
+# genuine reverts as losses. Pullback/compression both floor at 1 ATR; FBT must too (PSG-9).
+_MIN_STOP_ATR = Decimal("1.0")
+# §13.3: a failed breakout is a MEAN-REVERSION fade back to the range midpoint (a fixed target),
+# held to that target - no trailing (a trail clips the revert), no far runner (the earlier 8R-runner
+# read was the micro-risk noise artifact above, not a real edge).
 _EXIT_POLICY = None
 
 
@@ -63,22 +68,26 @@ class FailedBreakoutTrap:
         range_lo = min(Decimal(str(c.low)) for c in window)
         breakout_bar, last = ctx.candles[-2], ctx.candles[-1]
 
+        range_mid = (range_hi + range_lo) / Decimal("2")  # §13.3 fade target (the mean)
         if is_long:
             # Failed breakdown: -2 closed below the range, -1 closed back inside.
             failed = Decimal(str(breakout_bar.close)) < range_lo < Decimal(str(last.close))
             poke = min(Decimal(str(breakout_bar.low)), Decimal(str(last.low)))
-            stop = poke - _STOP_BUFFER_ATR * atr  # invalidation: a new low beyond the failed break
+            # Invalidation: a new low beyond the failed break, floored at 1 ATR (no micro-stop).
+            stop = min(poke - _STOP_BUFFER_ATR * atr, entry - _MIN_STOP_ATR * atr)
             rejection_wick = self._lower_wick_fraction(last)
         else:
             failed = Decimal(str(breakout_bar.close)) > range_hi > Decimal(str(last.close))
             poke = max(Decimal(str(breakout_bar.high)), Decimal(str(last.high)))
-            stop = poke + _STOP_BUFFER_ATR * atr
+            stop = max(poke + _STOP_BUFFER_ATR * atr, entry + _MIN_STOP_ATR * atr)
             rejection_wick = self._upper_wick_fraction(last)
 
-        # OWN geometry: a far runner target + trailing (the reversion runs; don't cap at the mean).
+        # OWN geometry: fade back to the range midpoint (mean reversion), held to that fixed target.
         risk = abs(entry - stop)
-        target = entry + _RR_CAP * risk if is_long else entry - _RR_CAP * risk
-        rr = abs(target - entry) / risk if risk > _ZERO else _ZERO
+        target = range_mid
+        # The fade only has room if the mean is on the favourable side of the reclaim close.
+        room_to_mean = (target - entry) if is_long else (entry - target)
+        rr = room_to_mean / risk if risk > _ZERO else _ZERO
 
         # Hard gates (order gives a specific reason).
         if not failed:
@@ -104,9 +113,9 @@ class FailedBreakoutTrap:
             trigger_quality=rejection_wick,
             rr_planned=rr,
             entry_planned=entry,
-            stop_planned=stop,   # just beyond the failed-break extreme (invalidation)
-            tp_planned=target,   # far runner target
-            exit_policy=_EXIT_POLICY,  # the reversion runs: trail, don't cap
+            stop_planned=stop,   # beyond the failed-break extreme, floored at 1 ATR (invalidation)
+            tp_planned=target,   # the range midpoint (the mean)
+            exit_policy=_EXIT_POLICY,  # mean reversion to a fixed target: HOLD, no trailing
             hard_gate_passed=True,
             rejection_reason=None,
         )
