@@ -61,13 +61,21 @@ _EXIT_POLICY = ExitPolicy(
 
 class RelativeStrengthPullback:
     name = "relative_strength_pullback"
-    allowed_regimes = frozenset({ProductionRegime.trend_up, ProductionRegime.trend_down})
+    # Also `range`: the regime router is heavily range-biased (it only calls `trend` on a ~5-ATR
+    # displacement, so a normal up/down-drift is labelled `range` - trend regimes are active on only
+    # ~0.5% of bars, starving this module). The module's OWN structure gates (confirmed rising HH+HL
+    # / falling LH+LL pivots + a higher/lower low holding) define the trend regardless of the regime
+    # label - a true range has no such structure and self-rejects. (Deliberate §13.1 extension.)
+    allowed_regimes = frozenset(
+        {ProductionRegime.trend_up, ProductionRegime.trend_down, ProductionRegime.range}
+    )
 
     def evaluate(self, ctx: AlphaContext) -> AlphaResult | None:
         is_long = ctx.direction == SignalType.long
-        if is_long and ctx.active_regime != ProductionRegime.trend_up:
-            return None
-        if not is_long and ctx.active_regime != ProductionRegime.trend_down:
+        # A long pull-back only in an up-trend OR a (possibly mislabelled) range; short the mirror.
+        long_ok = {ProductionRegime.trend_up, ProductionRegime.range}
+        short_ok = {ProductionRegime.trend_down, ProductionRegime.range}
+        if ctx.active_regime not in (long_ok if is_long else short_ok):
             return None
         if len(ctx.candles) < _MIN_STRUCT_BARS:
             return self._reject(ctx, "insufficient_setup_data")

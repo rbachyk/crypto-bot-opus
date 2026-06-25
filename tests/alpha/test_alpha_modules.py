@@ -90,14 +90,16 @@ def _rs_ctx(
 # --- RelativeStrengthPullback -----------------------------------------------
 
 
-def test_rs_pullback_long_emits_only_in_trend_up() -> None:
+def test_rs_pullback_long_emits_in_trend_up_and_range_not_trend_down() -> None:
     m = RelativeStrengthPullback()
     res = m.evaluate(_rs_ctx(SignalType.long, R.trend_up))
     assert res is not None and res.hard_gate_passed
     assert res.strategy_module == "relative_strength_pullback"
-    # A long in trend_down is not this module's setup.
+    # The up-structure (HH+HL) also fires in a (regime-mislabelled) range - its own gates decide.
+    res_range = m.evaluate(_rs_ctx(SignalType.long, R.range))
+    assert res_range is not None and res_range.hard_gate_passed
+    # ...but a long is not this module's setup in a down-trend.
     assert m.evaluate(_rs_ctx(SignalType.long, R.trend_down)) is None
-    assert m.evaluate(_rs_ctx(SignalType.long, R.range)) is None
 
 
 def test_rs_pullback_short_emits_only_in_trend_down() -> None:
