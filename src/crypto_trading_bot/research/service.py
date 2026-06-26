@@ -9,6 +9,7 @@ offline CLIs remain a manual fallback; this service is how research is meant to 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 from datetime import timedelta
@@ -72,6 +73,13 @@ from crypto_trading_bot.research.workflow import StepStatus, WorkflowRun, Workfl
 from crypto_trading_bot.risk.models import AccountState
 
 DEFAULT_ARTIFACTS_DIR = Path("data/research_runs")
+
+
+def _env_bool(name: str, *, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _coerce_int(value: object) -> int:
@@ -139,7 +147,10 @@ class ResearchWorkflowService:
         # Production = 50 (the hard universe gate). Tests pass a small value to exercise the full
         # chain cheaply; strict 50-symbol behaviour is proven by a dedicated universe_size=50 run.
         self.required_universe_size = required_universe_size
-        self.context = context or StepContext(artifacts_dir=artifacts_dir)
+        self.context = context or StepContext(
+            artifacts_dir=artifacts_dir,
+            universe_rotation_enabled=_env_bool("UNIVERSE_ROTATION_ENABLED", default=True),
+        )
         # P2H: downloads land in the historical root; the public client is created lazily on demand.
         if self.context.historical_dir is None:
             self.context.historical_dir = historical_root

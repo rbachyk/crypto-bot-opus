@@ -107,7 +107,8 @@ STEP_GUIDANCE: dict[WorkflowStep, dict[str, str]] = {
         "blocked_if": "Always available first; uses a static fallback if the public API is down.",
     },
     WorkflowStep.symbol_selection: {
-        "purpose": "Deterministically select exactly 50 eligible symbols (BTC/ETH included).",
+        "purpose": "Deterministically select exactly 50 eligible symbols (BTC/ETH included). With "
+        "rotation enabled, the universe is frozen across runs and the bottom 5 rotate monthly.",
         "next_if_passed": "Run Historical Download.",
         "blocked_if": "Symbol discovery has not passed, or fewer than 50 eligible symbols.",
     },

@@ -192,7 +192,8 @@ def select_symbols(
     selected = [i.symbol for i in ordered[:size]]
     common: dict[str, object] = {
         "selected": selected, "selected_count": len(selected), "target_size": size,
-        "eligible_count": len(eligible), "excluded_listed_after_start": excluded_too_new,
+        "eligible_count": len(eligible), "eligible_ranked": [i.symbol for i in ordered],
+        "excluded_listed_after_start": excluded_too_new,
         "excluded_non_crypto": excluded_non_crypto,
         "excluded_recent_listings": excluded_too_recent,
         "min_listing_age_days": min_listing_age_days,

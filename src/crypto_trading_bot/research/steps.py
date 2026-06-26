@@ -59,6 +59,7 @@ from crypto_trading_bot.regime.ml_confidence import (
 )
 from crypto_trading_bot.regime.router_v2 import RegimeRouterV2
 from crypto_trading_bot.research import acquisition as acq
+from crypto_trading_bot.research import universe_state
 from crypto_trading_bot.research.gate_a import evaluate_gate_a, gate_a_report
 from crypto_trading_bot.research.promotion_gate import (
     CandidateLabelRow,
@@ -74,6 +75,7 @@ from crypto_trading_bot.research.universe_policy import (
 from crypto_trading_bot.research.universe_policy import (
     build_universe as build_versioned_universe,
 )
+from crypto_trading_bot.research.universe_rotation import SymbolActivity
 from crypto_trading_bot.research.workflow import StepStatus, WorkflowRun, WorkflowStep
 from crypto_trading_bot.risk.config import RiskConfig
 from crypto_trading_bot.risk.engine import RiskEngine
@@ -125,6 +127,11 @@ class StepContext:
     download_request_delay_seconds: float = 0.25
     # Real dashboard runs require a public market client; only tests/dev may write synthetic CSVs.
     allow_synthetic_download: bool = False
+    # Monthly universe rotation: when on, SYMBOL_SELECTION freezes the universe across runs and
+    # rotates the bottom 5 once per month (CANDIDATE_GENERATION feeds back per-symbol activity). Off
+    # by default so existing callers/tests keep the per-run fresh-selection behaviour; the dashboard
+    # enables it (UNIVERSE_ROTATION_ENABLED).
+    universe_rotation_enabled: bool = False
 
 
 class StepCancelledError(Exception):
@@ -298,13 +305,23 @@ def step_symbol_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) ->
     # Always target the run's mandatory universe size (P2J-fix), not an ad-hoc context size.
     # Exclude tokenized commodities/fiat and recently-listed (non-established) symbols; "now" is the
     # run's end so the established-age filter is relative to the backtest window, not wall-clock.
-    selection = acq.select_symbols(
-        discovery, size=required_universe_size(run), start=start, now=end
-    )
-    prog(80, "writing selected_symbols_50")
-    name = _write_json(ctx, run, "selected_symbols_50.json", selection)
-    prog(100, "done")
+    required = required_universe_size(run)
+    selection = acq.select_symbols(discovery, size=required, start=start, now=end)
     passed = bool(selection["passed"])
+    selected = _as_str_list(selection["selected"]) if passed else []
+    rotation_summary: dict[str, object] = {}
+    artifacts: dict[str, str] = {}
+    # Monthly rotation: freeze the universe across runs, rotating the bottom 5 once per month.
+    if ctx.universe_rotation_enabled and passed and end is not None:
+        selected, rotation_summary, rot_artifacts = _apply_universe_rotation(
+            ctx, run, selected, _as_str_list(selection.get("eligible_ranked")),
+            size=required, now=end,
+        )
+        selection["selected_after_rotation"] = selected
+        artifacts.update(rot_artifacts)
+    prog(80, "writing selected_symbols_50")
+    artifacts["selected_symbols_50"] = _write_json(ctx, run, "selected_symbols_50.json", selection)
+    prog(100, "done")
     excluded = selection.get("excluded_listed_after_start") or []
     if excluded:
         logger.info(
@@ -315,16 +332,105 @@ def step_symbol_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) ->
     return StepResult(
         passed=passed,
         summary={
-            "selected_count": selection["selected_count"],
-            "includes_btc": selection.get("includes_btc"),
-            "includes_eth": selection.get("includes_eth"),
+            "selected_count": len(selected) if passed else selection["selected_count"],
+            "includes_btc": "BTCUSDT" in selected if passed else selection.get("includes_btc"),
+            "includes_eth": "ETHUSDT" in selected if passed else selection.get("includes_eth"),
             "excluded_listed_after_start": len(excluded) if isinstance(excluded, list) else 0,
             "reason": selection.get("reason"),
+            **rotation_summary,
         },
-        artifacts={"selected_symbols_50": name},
-        selected_symbols=_as_str_list(selection["selected"]) if passed else [],
+        artifacts=artifacts,
+        selected_symbols=selected,
         error=None if passed else str(selection.get("reason")),
     )
+
+
+def _apply_universe_rotation(
+    ctx: StepContext,
+    run: WorkflowRun,
+    fresh_top: list[str],
+    pool: list[str],
+    *,
+    size: int,
+    now: datetime,
+) -> tuple[list[str], dict[str, object], dict[str, str]]:
+    """Seed/carry/rotate the frozen canonical universe; persist state + a rotation artifact.
+
+    Returns ``(symbols_to_use, summary_fields, artifacts)``. On the first run this just freezes the
+    fresh top-N; later runs carry it forward, rotating the bottom 5 once a month (see
+    :func:`universe_state.advance`).
+    """
+    path = universe_state.state_path(ctx.artifacts_dir)
+    prior = universe_state.load_state(path)
+    result = universe_state.advance(prior, fresh_top, pool, now=now, size=size)
+    universe_state.save_state(path, result.state)
+    summary: dict[str, object] = {
+        "rotation_enabled": True,
+        "rotation_seeded": result.seeded,
+        "rotation_count": result.state.rotations,
+    }
+    artifacts: dict[str, str] = {}
+    if result.decision is not None:
+        summary["rotation_performed"] = result.decision.performed
+        summary["rotation_removed"] = result.decision.removed
+        summary["rotation_added"] = result.decision.added
+        artifacts["universe_rotation"] = _write_json(
+            ctx, run, "universe_rotation.json", result.decision.to_dict()
+        )
+        logger.info(
+            "universe_rotation_applied", run_id=run.run_id,
+            removed=result.decision.removed, added=result.decision.added,
+            reason=result.decision.reason,
+        )
+    return result.symbols, summary, artifacts
+
+
+def _record_universe_activity(
+    ctx: StepContext, run: WorkflowRun, sink: ListCandidateSink, executed_ids: set[str]
+) -> None:
+    """Persist per-symbol activity (liquidity + executed-trade count + net R) into the state."""
+    path = universe_state.state_path(ctx.artifacts_dir)
+    state = universe_state.load_state(path)
+    if state is None:  # no frozen universe yet (rotation seeds on the first SYMBOL_SELECTION)
+        return
+    liquidity = _liquidity_by_symbol(ctx, run)
+    symbol_by_id = {c.candidate_id: c.symbol for c in sink.recorded}
+    trades: Counter[str] = Counter()
+    net_r: dict[str, float] = {}
+    for cid in executed_ids:
+        sym = symbol_by_id.get(cid)
+        outcome = sink.outcomes.get(cid)
+        if sym is None or outcome is None:
+            continue
+        trades[sym] += 1
+        net_r[sym] = net_r.get(sym, 0.0) + float(outcome.realized_R)
+    activity = [
+        SymbolActivity(
+            symbol=sym,
+            liquidity_score=liquidity.get(sym, 0.0),
+            trade_count=trades.get(sym, 0),
+            net_r=net_r.get(sym, 0.0),
+        )
+        for sym in state.symbols
+    ]
+    updated = universe_state.record_activity(state, activity, updated_at=run.updated_at)
+    universe_state.save_state(path, updated)
+
+
+def _liquidity_by_symbol(ctx: StepContext, run: WorkflowRun) -> dict[str, float]:
+    """Per-symbol liquidity_score from the versioned-universe artifact (0.0 if unavailable)."""
+    try:
+        versioned = _read_artifact(ctx, run, "universe_50_versioned.json")
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    components = versioned.get("liquidity_score_components")
+    if not isinstance(components, dict):
+        return {}
+    out: dict[str, float] = {}
+    for sym, comp in components.items():
+        if isinstance(comp, dict):
+            out[str(sym)] = float(comp.get("liquidity_score", 0.0))
+    return out
 
 
 def step_historical_download(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
@@ -645,6 +751,10 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
     report = _build_report(run, sink, candles, run_result, executed_ids=executed_ids)
     _write_json(ctx, run, _REPORT_FILE, report)
     eq_name = _write_json(ctx, run, "entry_quality_report.json", entry_quality)
+    # Feed per-symbol activity back into the canonical universe state so the NEXT run's monthly
+    # rotation ranks removals on real evidence (liquidity + trades + realised R).
+    if ctx.universe_rotation_enabled:
+        _record_universe_activity(ctx, run, sink, executed_ids)
     prog(100, "done")
     return StepResult(
         passed=bool(sink.recorded),
