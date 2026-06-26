@@ -294,9 +294,13 @@ def step_symbol_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) ->
     discovery = _read_artifact(ctx, run, "symbol_discovery.json")
     # Drop symbols listed after the window start so we never select one that cannot cover the
     # requested range (and would fail DOWNLOAD_VALIDATION, forcing a re-selection).
-    start, _ = _run_dates(run)
+    start, end = _run_dates(run)
     # Always target the run's mandatory universe size (P2J-fix), not an ad-hoc context size.
-    selection = acq.select_symbols(discovery, size=required_universe_size(run), start=start)
+    # Exclude tokenized commodities/fiat and recently-listed (non-established) symbols; "now" is the
+    # run's end so the established-age filter is relative to the backtest window, not wall-clock.
+    selection = acq.select_symbols(
+        discovery, size=required_universe_size(run), start=start, now=end
+    )
     prog(80, "writing selected_symbols_50")
     name = _write_json(ctx, run, "selected_symbols_50.json", selection)
     prog(100, "done")

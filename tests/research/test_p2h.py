@@ -187,6 +187,58 @@ def test_selection_keeps_symbols_without_launch_metadata() -> None:
     assert sel["selected"] == ["FOOUSDT"] and sel["excluded_listed_after_start"] == []
 
 
+def test_selection_excludes_tokenized_commodities_and_fiat() -> None:
+    # Tokenized gold/silver perps (XAU/XAUT/XAG) and fiat are not crypto and must be dropped even
+    # though their volume would rank them in - matched on base_coin, not the symbol string.
+    disc = {
+        "instruments": [
+            {"symbol": "XAUTUSDT", "status": "Trading", "quote_coin": "USDT", "base_coin": "XAUT",
+             "quote_volume_24h": 9999.0, "launch_time": _ms(datetime(2022, 1, 1, tzinfo=UTC))},
+            {"symbol": "XAGUSDT", "status": "Trading", "quote_coin": "USDT", "base_coin": "XAG",
+             "quote_volume_24h": 9998.0, "launch_time": _ms(datetime(2022, 1, 1, tzinfo=UTC))},
+            {"symbol": "BTCUSDT", "status": "Trading", "quote_coin": "USDT", "base_coin": "BTC",
+             "quote_volume_24h": 50.0, "launch_time": _ms(datetime(2020, 1, 1, tzinfo=UTC))},
+        ],
+        "source": "public_api",
+    }
+    sel = acq.select_symbols(disc, size=1, now=datetime(2024, 1, 1, tzinfo=UTC))
+    assert sel["selected"] == ["BTCUSDT"]
+    assert sel["excluded_non_crypto"] == ["XAGUSDT", "XAUTUSDT"]
+
+
+def test_selection_excludes_recently_listed_symbols() -> None:
+    # An established coin (listed years ago) is kept; a recently-listed memecoin is dropped despite
+    # far higher volume, because only ESTABLISHED crypto is eligible (default 365-day minimum age).
+    now = datetime(2024, 6, 1, tzinfo=UTC)
+    disc = {
+        "instruments": [
+            {"symbol": "MEMEUSDT", "status": "Trading", "quote_coin": "USDT", "base_coin": "MEME",
+             "quote_volume_24h": 9999.0, "launch_time": _ms(datetime(2024, 5, 1, tzinfo=UTC))},
+            {"symbol": "ETHUSDT", "status": "Trading", "quote_coin": "USDT", "base_coin": "ETH",
+             "quote_volume_24h": 10.0, "launch_time": _ms(datetime(2021, 1, 1, tzinfo=UTC))},
+        ],
+        "source": "public_api",
+    }
+    sel = acq.select_symbols(disc, size=1, now=now)
+    assert sel["selected"] == ["ETHUSDT"]
+    assert sel["excluded_recent_listings"] == ["MEMEUSDT"]
+    assert sel["min_listing_age_days"] == acq.DEFAULT_MIN_LISTING_AGE_DAYS
+
+
+def test_selection_min_listing_age_disabled_keeps_recent() -> None:
+    # min_listing_age_days=0 disables the established filter (recent symbols pass the age gate).
+    now = datetime(2024, 6, 1, tzinfo=UTC)
+    disc = {
+        "instruments": [
+            {"symbol": "NEWUSDT", "status": "Trading", "quote_coin": "USDT", "base_coin": "NEW",
+             "quote_volume_24h": 9999.0, "launch_time": _ms(datetime(2024, 5, 1, tzinfo=UTC))},
+        ],
+        "source": "public_api",
+    }
+    sel = acq.select_symbols(disc, size=1, now=now, min_listing_age_days=0)
+    assert sel["selected"] == ["NEWUSDT"] and sel["excluded_recent_listings"] == []
+
+
 # --- download (logic) --------------------------------------------------------
 
 

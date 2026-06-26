@@ -41,6 +41,15 @@ DOWNLOAD_CONCURRENCY = 1
 TARGET_UNIVERSE_SIZE = 50
 MIN_DOWNLOAD_DAYS = 30
 MARKET_CONTEXT_SYMBOLS = ("BTCUSDT", "ETHUSDT")
+# Non-crypto perps to exclude from the universe: tokenized commodities (gold/silver/platinum/
+# palladium incl. Tether-gold) and tokenized fiat. These are not crypto and behave nothing like it
+# (the worst Gate-A losers were XAU/XAG/XAUT). Matched on base_coin (case-insensitive).
+NON_CRYPTO_BASES = frozenset(
+    {"XAU", "XAUT", "XAG", "XAGT", "XPT", "XPD", "PAXG", "EUR", "GBP", "JPY", "USD"}
+)
+# Established-crypto minimum: a symbol must have been listed at least this long ago to be eligible -
+# excludes recently-listed memecoins, which dominate the noise. 0 disables the filter.
+DEFAULT_MIN_LISTING_AGE_DAYS = 365
 _CSV_COLUMNS = ("timestamp", "open", "high", "low", "close", "volume", "quote_volume")
 
 
@@ -148,19 +157,24 @@ def select_symbols(
     *,
     size: int = TARGET_UNIVERSE_SIZE,
     start: datetime | None = None,
+    min_listing_age_days: int = DEFAULT_MIN_LISTING_AGE_DAYS,
+    now: datetime | None = None,
 ) -> dict[str, object]:
     """Deterministically select exactly ``size`` symbols (BTC/ETH first), or fail with a reason.
 
-    When ``start`` is given, symbols whose Bybit ``launchTime`` is after ``start`` are dropped
-    first: they were listed mid-window and cannot cover the requested range, so selecting them
-    only to have DOWNLOAD_VALIDATION reject them later (and force a re-selection) is wasteful. A
-    symbol with no launch metadata is kept (we cannot prove it is too new).
+    Exclusions, in order: non-crypto perps (tokenized commodities/fiat - see
+    :data:`NON_CRYPTO_BASES`); symbols listed less than ``min_listing_age_days`` ago (keep only
+    ESTABLISHED crypto, not recently-listed memecoins); and, when ``start`` is given, symbols whose
+    Bybit ``launchTime`` is after ``start`` (they cannot cover the requested window). A symbol with
+    no launch metadata is kept (we cannot prove it is too new).
     """
+    now = now or datetime.now(UTC)
     raw = discovery.get("instruments", [])
     raw_list: list[dict[str, object]] = list(raw) if isinstance(raw, list) else []
     instruments = [
         InstrumentInfo(
             symbol=str(d["symbol"]), status=str(d.get("status", "Trading")),
+            base_coin=str(d.get("base_coin", "")),
             quote_coin=str(d.get("quote_coin", "USDT")),
             quote_volume_24h=_as_float(d.get("quote_volume_24h")),
             launch_time=str(d["launch_time"]) if d.get("launch_time") else None,
@@ -168,7 +182,10 @@ def select_symbols(
         for d in raw_list
     ]
     tradeable = [i for i in instruments if i.is_tradeable_usdt_perp]
-    eligible, excluded_too_new = _filter_listed_before(tradeable, start)
+    crypto = [i for i in tradeable if not _is_non_crypto(i)]
+    excluded_non_crypto = sorted(i.symbol for i in tradeable if _is_non_crypto(i))
+    established, excluded_too_recent = _filter_established(crypto, now, min_listing_age_days)
+    eligible, excluded_too_new = _filter_listed_before(established, start)
     # Rank by 24h quote volume when present (desc), then symbol asc for determinism.
     eligible.sort(key=lambda i: (-(i.quote_volume_24h or 0.0), i.symbol))
     ordered = _prioritize_context(eligible)
@@ -176,6 +193,9 @@ def select_symbols(
     common: dict[str, object] = {
         "selected": selected, "selected_count": len(selected), "target_size": size,
         "eligible_count": len(eligible), "excluded_listed_after_start": excluded_too_new,
+        "excluded_non_crypto": excluded_non_crypto,
+        "excluded_recent_listings": excluded_too_recent,
+        "min_listing_age_days": min_listing_age_days,
         "history_start": start.isoformat() if start else None,
         "source": discovery.get("source"),
     }
@@ -191,6 +211,33 @@ def select_symbols(
         **common, "passed": True,
         "includes_btc": "BTCUSDT" in selected, "includes_eth": "ETHUSDT" in selected,
     }
+
+
+def _is_non_crypto(inst: InstrumentInfo) -> bool:
+    """A tokenized commodity / fiat perp (not crypto) - matched on its base coin."""
+    return inst.base_coin.upper() in NON_CRYPTO_BASES
+
+
+def _filter_established(
+    instruments: Sequence[InstrumentInfo], now: datetime, min_age_days: int
+) -> tuple[list[InstrumentInfo], list[str]]:
+    """Split into (listed >= ``min_age_days`` ago = established, listed more recently).
+
+    ``min_age_days <= 0`` disables the filter. A symbol with no launch metadata is kept (we cannot
+    prove it is too recent).
+    """
+    if min_age_days <= 0:
+        return list(instruments), []
+    cutoff = now - timedelta(days=min_age_days)
+    kept: list[InstrumentInfo] = []
+    too_recent: list[str] = []
+    for inst in instruments:
+        launched = parse_launch_time(inst.launch_time)
+        if launched is not None and launched > cutoff:
+            too_recent.append(inst.symbol)
+        else:
+            kept.append(inst)
+    return kept, sorted(too_recent)
 
 
 def _filter_listed_before(
