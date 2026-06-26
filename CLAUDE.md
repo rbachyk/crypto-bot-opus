@@ -199,13 +199,35 @@ The system is now multi-symbol, not ETH-only.
 - Trade universe size: exactly `50` symbols.
 - Market context symbols: `BTCUSDT` and `ETHUSDT`.
 - Exchange/market: Bybit USDT perpetual futures.
-- Universe construction: select the top 50 Bybit USDT perpetual symbols by rolling 30-day quote volume from available historical data.
+- Universe construction: select the top 50 Bybit USDT perpetual symbols by liquidity from available historical data.
 - If `BTCUSDT` or `ETHUSDT` are not in the top 50, include them for market context but do not increase the trade universe above 50.
 - A symbol is eligible only after:
   - at least 90 days of valid 1m candles;
   - 7-day average quote volume above the top-50 cutoff;
   - missing 1m bars <= 0.5% over the evaluated period;
   - exchange metadata is available or safely defaulted for backtest-only research.
+
+#### Established-crypto-only filtering (implemented)
+
+The selection (`research/acquisition.py::select_symbols`) excludes pollutants that previously distorted research:
+
+- Non-crypto perps are dropped by `base_coin` (`NON_CRYPTO_BASES`: tokenized commodities/metals `XAU`, `XAUT`, `XAG`, `XAGT`, `XPT`, `XPD`, `PAXG` and tokenized fiat `EUR`, `GBP`, `JPY`, `USD`). These are not crypto and were the worst Gate-A losers.
+- Recently-listed symbols are dropped (`DEFAULT_MIN_LISTING_AGE_DAYS = 365`, via Bybit `launchTime`) so only established crypto is eligible, not freshly-listed memecoins. `now` is the run's end date, so the age filter is relative to the backtest window. `min_listing_age_days = 0` disables it.
+- The selection artifact records `excluded_non_crypto`, `excluded_recent_listings`, `min_listing_age_days`, and `eligible_ranked` (the ranked replacement pool used by rotation).
+
+#### Versioned universe policy (implemented)
+
+The universe is **frozen and versioned** (`research/universe_policy.py`), not re-ranked daily. Three tiers:
+
+- `test_24h_liquidity` — 24h volume; smoke/testing only; never demo/live eligible.
+- `research_30d` / `stable_30d_fallback` — 30d liquidity; research only; not demo/live eligible.
+- `stable_90d_liquidity` — 90d liquidity; the only source a demo/live universe may use (requires 50 symbols, BTC/ETH present, continuity >= 0.995).
+
+#### Monthly universe rotation (implemented, disabled by default)
+
+`research/universe_rotation.py` + `research/universe_state.py` implement a once-per-month rotation: drop the bottom 5 members (composite keep-score: liquidity `0.40`, executed-trade count `0.30`, realised net R `0.30`) and add 5 fresh symbols not in the universe within a re-entry cooldown (default `75` days). Invariants: size preserved exactly (remove == add), BTC/ETH never rotated out, deterministic. The canonical state (frozen symbols, `last_rotated_at`, membership history, per-symbol activity) persists in `universe_state.json` at the research-runs root. `step_symbol_selection` seeds/carries/rotates; `step_candidate_generation` feeds per-symbol activity back.
+
+Rotation is **off by default** (`StepContext.universe_rotation_enabled = False`); the dashboard reads env `UNIVERSE_ROTATION_ENABLED` (default `false`). It is intended for demo/live later — research/backtest runs keep a stable frozen universe (rotating would force re-downloading long history). Enable explicitly with `UNIVERSE_ROTATION_ENABLED=true`.
 
 ### Exact timeframe requirement
 
@@ -323,6 +345,8 @@ Required groups:
 - `low_liquidity_high_beta`
 
 If a symbol has no assigned group, it must be assigned to `low_liquidity_high_beta` and receive a liquidity penalty.
+
+> **Implementation status — partial.** The portfolio risk manager (`portfolio/risk_manager.py`) enforces per-group same-direction exposure caps (`max_correlated_same_direction_risk_pct`) via each `SymbolConfig.correlation_group`, and the risk defaults above all match the code. **However the 9 named groups above are NOT yet populated** — the symbol registry currently defaults every symbol to a single `crypto_major` group (`portfolio/symbol_config.py`). This is exactly the "all symbols silently default to one group" condition this section warns against, and must be fixed before any multi-symbol production-research promotion (assign each universe symbol to its real group, defaulting unknowns to `low_liquidity_high_beta`).
 
 ---
 
@@ -863,7 +887,7 @@ Expected top-level folders:
 - `docs/`
 - `scripts/`
 
-Additional expected modules for the next roadmap:
+Core modules (all implemented — see §20):
 
 - `src/crypto_trading_bot/regime/router_v2.py`
 - `src/crypto_trading_bot/regime/ml_confidence.py`
@@ -884,6 +908,8 @@ Additional expected modules for the next roadmap:
 ## 17. Immediate corrective roadmap
 
 Do not restart from Phase 0. The existing implementation is substantial. Apply this corrective roadmap.
+
+> **Status: phases R1–R9 are all implemented** (see §20 for the authoritative module map). What remains is **validation, not construction**: the directional book has not yet passed Gate A after costs at full scale. The last full-scale Gate A failed, but that run was confounded (broken regime detector, a too-short window, a polluted universe); all three confounds are now fixed (regime scoring rewritten, established-crypto-only universe, wider-history download). The corrective roadmap must be re-validated on the clean setup before any promotion claim — see §19.
 
 ### Phase R1 — Secret and packaging safety
 
@@ -1032,3 +1058,35 @@ Do not say:
 - “regime detector works” unless router value added and regime confusion cost support it;
 - “demo-ready” unless Gates A–C pass;
 - “mainnet-ready” unless Gates A–D pass and explicit human review approves.
+
+---
+
+## 20. Implementation status (source of truth)
+
+This section maps the spec above to what is actually built, as of this revision. It is the authoritative reconciliation: where a section above describes an intended behaviour, the status below states whether it exists, is partial, is experimental, or is disabled. Update this section whenever behaviour changes.
+
+### Implemented and spec-aligned
+
+- **Package layout (§16):** `src/crypto_trading_bot/` with `alpha/`, `regime/`, `scoring/`, `signals/`, `ml/`, `backtest/`, `research/`, `execution/`, `portfolio/`, `risk/`, `safety/`, `analytics/`, `features/`, `data/`, `domain/`, `exchange/`, `dashboard/`, `db/`, `config/`. All §16 "expected modules" exist.
+- **Trading modes (§5):** all five `TradingMode` values exist (`domain/enums.py`). `backtest`, `paper`, `shadow`, `bybit_demo` are wired; `live_mainnet` is disabled by default behind the hard gates. There is **no mainnet execution runner** yet (demo runner only) — mainnet is config-gated, not built.
+- **Alpha modules (§13):** exactly five (`alpha/__init__.py`). Production (`PRODUCTION_MODULES`): `RelativeStrengthPullback`, `CompressionBreakoutRanked`, `FailedBreakoutTrap` — all structure/pivot-based entries. Experimental (kept out of `PRODUCTION_MODULES`): `FundingOISqueezeContinuation`, `MarketShockRelativeStrength`. Note: per a measured decision, the compression module is allowed to fire in `range` as well as `breakout_expansion`.
+- **RegimeRouterV2 (§10):** `regime/router_v2.py`. Five production regimes; trend magnitude uses **net directional travel in ATR units** (`net_move_atr`), not EMA displacement (the prior bug that caused a range monoculture); hysteresis `0.67` enter / `0.45` exit, 3-of-5 confirmation, 6-bar dwell, transition buffer, and the hard no-trade overrides (stale/gap, too-many-flips, extreme wickiness at ratio `4.0`, chaotic volatility, timeframe conflict). `htf_directional_bias` (own 15m+1h, blended `0.3*15m + 0.7*1h`) is the single market-direction source the directional modules gate on.
+- **Regime ML overlay (§10):** `regime/ml_confidence.py`. Bounded to `±0.10`, only on settled tradeable regimes, cannot switch regime or bypass no-trade/gates, **disabled by default** (no model = 0.0 adjustment).
+- **Scoring (§11, §12):** `scoring/rules_score.py` (7 weighted components summing to 1.0 + the four penalty caps), `scoring/hybrid_score.py` (rules gate at `0.62`, blend `0.60*rules + 0.40*ml`, ML cannot rescue a sub-gate setup). Ranked selector with the §11 tie-break.
+- **ML signal quality (§12):** `ml/signal_quality.py` — the three `HistGradientBoosting` models with the exact §12 hyperparameters, the `0.45/0.40/-0.15` ml_score formula, trained offline on candidate snapshots only. `ml/candidate_dataset.py` does unbiased per-candidate next-bar-fill labelling with the R-explosion guard (`_MIN_RISK_FRACTION`).
+- **Backtest correctness (§8):** `backtest/timestamp_replay.py` — event-time (timestamp-aligned) replay, per-symbol warmup, next-bar fill, gap detection, conservative stop-first on both-touched.
+- **Gate A (§14):** `research/gate_a.py` (the canonical one the `backtest_gate` step uses) enforces the full §14 thresholds — `>= 3000` candidates, `>= 300` executed OOS, PF `>= 1.15`, avg R `>= 0.05`, DD `<= 12%`, no symbol `> 35%`, score-bucket monotonicity, and the first-valid/random-valid baseline + router-value-added comparisons. (`backtest/gate_a.py` is a separate, looser helper — do not confuse the two.)
+- **Research workflow (§14 chain):** `research/workflow.py` — steps through `ml_training` and `backtest_gate` are implemented; `paper_gate`, `demo_gate`, `mainnet_gate` are visible-but-locked. Gates B and C produce evidence but never auto-promote (manual only). Gates D, E are not built.
+- **Universe (§6):** established-crypto-only exclusions, versioned 90d policy, and monthly rotation — all as described in §6 above. Rotation is **off by default**.
+- **Portfolio risk (§9):** `portfolio/risk_manager.py` — all the §9 numeric defaults match; per-group same-direction caps enforced; breakeven/risk-free positions count as zero open risk.
+
+### Partial / known gaps
+
+- **Correlation groups (§9):** the enforcement mechanism exists but the **9 named groups are not populated** — every symbol defaults to a single `crypto_major` group. Must be assigned before multi-symbol production research (see the note in §9).
+- **Funding/OI datasets (§7 V2/V3):** the candle-only `Dataset V1` path is the one exercised; funding/OI overlays and modules 4–5 remain experimental and unproven.
+- **No mainnet runner:** demo execution adapter exists; live execution path does not.
+
+### Validation status (do not overstate — see §19)
+
+- The directional candle-only book has **not** passed Gate A after costs at full (50-symbol) scale. The most recent full-scale run failed and was confounded; the three confounds (regime detector, window length, universe pollution) are now fixed and a re-validation on the clean setup is pending. Until that passes, no "profitable", "demo-ready", or "mainnet-ready" claim is permitted.
+- Score buckets are monotone (a real R4/R9 win) and the regime detector's volatility axis is sound; its directional predictiveness and router value-added must be re-measured on the clean setup.
