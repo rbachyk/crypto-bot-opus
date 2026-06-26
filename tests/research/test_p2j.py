@@ -245,3 +245,23 @@ def test_downloader_paginates_across_full_range() -> None:
     assert fake.calls >= 4  # multiple pages were fetched (not a single 1000-bar page)
     times = [k.open_time for k in klines]
     assert times == sorted(times) and len(set(times)) == len(times)  # ordered, no duplicates
+
+
+def test_page_budget_scales_to_multi_year_not_a_fixed_cap() -> None:
+    # Regression: a fixed ~277-day (400-page) cap silently truncated multi-year pulls. The budget
+    # must be derived from the requested span so a 4-year download is not cut short.
+    from crypto_trading_bot.research._bybit_public import (
+        _ABS_MAX_PAGES,
+        BybitPublicAcquisitionClient,
+    )
+
+    start = datetime(2022, 1, 1, tzinfo=UTC)
+    four_years = datetime(2026, 1, 1, tzinfo=UTC)
+    budget = BybitPublicAcquisitionClient._page_budget(start, four_years)
+    # ~2.1M minutes / 1000 per page ≈ 2100 pages — far above the old 400 cap, below the backstop.
+    assert budget > 2000
+    assert budget <= _ABS_MAX_PAGES
+    # A 30-day window stays small (no over-fetching), and end=None falls back to "now".
+    assert BybitPublicAcquisitionClient._page_budget(
+        start, start + timedelta(days=30)
+    ) < 60

@@ -7,7 +7,8 @@ credentials, never touches account/position/balance data, and never places order
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+import time
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -20,12 +21,20 @@ _TICKERS_PATH = "/v5/market/tickers"
 _PAGE_LIMIT = 1000  # Bybit caps a kline page at 1000 rows
 _INSTRUMENTS_PAGE_LIMIT = 1000  # instruments-info max page size (default is only 500)
 _MAX_INSTRUMENT_PAGES = 20  # safety cap: 20k instruments is far above the real linear universe
-_MAX_PAGES = 400  # safety cap: 400k 1m bars (~277 days) per symbol
+# The per-symbol page budget is derived from the requested span (1 page = 1000 1m bars); this is
+# the absolute backstop only, bounding a runaway loop (~15 years of 1m bars). A fixed small cap
+# here used to silently truncate multi-year pulls to ~277 days.
+_ABS_MAX_PAGES = 8000
+_PAGE_BUDGET_MARGIN = 8  # extra pages beyond the exact span (covers gaps / partial final page)
+_DEFAULT_PAGE_DELAY_SECONDS = 0.05  # gentle inter-page throttle (multi-year pull = 100k+ requests)
 _MINUTE = timedelta(minutes=1)
 
 
 class BybitPublicAcquisitionClient:
     """Public-only Bybit client: list linear perpetuals + fetch 1m klines."""
+
+    # Class default so test clients built via ``__new__`` (bypassing ``__init__``) never sleep.
+    _page_delay_seconds: float = 0.0
 
     def __init__(
         self,
@@ -33,9 +42,11 @@ class BybitPublicAcquisitionClient:
         base_url: str = "https://api.bybit.com",
         timeout: float = 20.0,
         http: httpx.Client | None = None,
+        page_delay_seconds: float = _DEFAULT_PAGE_DELAY_SECONDS,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._http = http or httpx.Client(timeout=timeout)
+        self._page_delay_seconds = page_delay_seconds
         # allowed_symbols=None disables the single-symbol allow-list so all 50 can be fetched.
         self._klines = BybitPublicMarketData(
             http=self._http, base_url=base_url, category="linear", allowed_symbols=None,
@@ -120,7 +131,7 @@ class BybitPublicAcquisitionClient:
             return self._klines.fetch_klines(symbol, "1m", start=None, end=end, limit=_PAGE_LIMIT)
         merged: dict[datetime, Kline] = {}
         cursor = start
-        for _ in range(_MAX_PAGES):
+        for _ in range(self._page_budget(start, end)):
             # end=None so Bybit returns the oldest 1000 bars from the cursor (ascending), not the
             # newest ending at `end`; the requested end is enforced client-side below.
             page = self._klines.fetch_klines(
@@ -141,7 +152,20 @@ class BybitPublicAcquisitionClient:
             cursor = next_cursor
             if len(page) < _PAGE_LIMIT:
                 break  # a short page means we have reached the end of available data
+            if self._page_delay_seconds > 0:
+                time.sleep(self._page_delay_seconds)  # throttle a long multi-year pull
         return [merged[t] for t in sorted(merged)]
+
+    @staticmethod
+    def _page_budget(start: datetime, end: datetime | None) -> int:
+        """Pages to span ``[start, end]`` at 1000 1m bars/page, with margin + a hard backstop.
+
+        Derived from the actual requested range so multi-year pulls are never silently truncated
+        (the old fixed ~277-day cap was the cause of fast, incomplete downloads).
+        """
+        finish = end or datetime.now(UTC)
+        span_minutes = max(1, int((finish - start).total_seconds() // 60))
+        return min(_ABS_MAX_PAGES, span_minutes // _PAGE_LIMIT + _PAGE_BUDGET_MARGIN)
 
     def close(self) -> None:
         self._http.close()
