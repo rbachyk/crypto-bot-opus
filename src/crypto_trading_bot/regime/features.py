@@ -61,6 +61,21 @@ def efficiency_ratio(candles: Sequence[Kline], period: int) -> float:
     return 0.0 if path == 0 else max(0.0, min(1.0, net / path))
 
 
+def net_move_atr(candles: Sequence[Kline], period: int) -> float:
+    """Signed NET directional travel over the last ``period`` bars, in ATR units.
+
+    ``(close[-1] - close[-period]) / ATR``. Unlike efficiency ratio (inherently low on crypto - a
+    strong move pulls back, so ER ~0.45 even in a 7%/day trend) and unlike EMA-displacement (~0 in a
+    steady trend, the EMA tracks price), the NET move is LARGE in any sustained directional move
+    (~several ATR) and ~0 in a range. The robust trend-strength signal for crypto.
+    """
+    cs = closes(candles)
+    a = atr(candles, period)
+    if a <= 0 or len(cs) <= period:
+        return 0.0
+    return (cs[-1] - cs[-(period + 1)]) / a
+
+
 def slope_norm(candles: Sequence[Kline], period: int) -> float:
     """EMA-based slope over ``period`` bars, normalised by ATR, squashed to roughly ``[-1, 1]``."""
     cs = closes(candles)

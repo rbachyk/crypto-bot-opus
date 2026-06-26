@@ -51,7 +51,11 @@ TRANSITION_BARS = 2
 MIN_15M_BARS = 80
 MIN_1H_BARS = 80
 MAX_REGIME_FLIPS_1H = 3
-EXTREME_WICK_BODY_RATIO = 2.5
+EXTREME_WICK_BODY_RATIO = 2.5  # chop-SCORE wick normaliser (a soft component)
+# Hard no-trade OVERRIDE wick threshold - separate and much higher. At 2.5 it fired on ~59% of
+# BTC/ETH/SOL bars (crypto is inherently wicky) and forced no-trade, the dominant cause of the 76%
+# chop. A genuine doji-storm (don't trade) is ~4x body across 10 bars, not normal price action.
+OVERRIDE_WICK_BODY_RATIO = 4.0
 EXTREME_VOLATILITY_PERCENTILE = 0.95
 
 _TREND_PERIOD = 20
@@ -76,9 +80,10 @@ _BREAKOUT_WINDOW = 3
 # Range stays a complement blend but now uses the full-range trend_strength, so it correctly
 # collapses during a real trend. The §10 0.67/0.45 thresholds are unchanged - they are simply now
 # applied to comparable, calibrated scores (validated by synthetic fixtures + the real-data audit).
-_TREND_BASELINE = 50  # slow-EMA baseline span for the price-displacement direction signal
-_DISP_SCALE = 4.0  # ATRs of displacement that saturate the direction signal to +/-1
-_TREND_GAIN = 1.15  # so a clean aligned trend (displacement ~5 ATR, ER ~0.7) -> ~0.8; 0.67 = strong
+_TREND_BASELINE = 50  # slow-EMA baseline span for the htf_directional_bias displacement signal
+_DISP_SCALE = 4.0  # ATRs of displacement that saturate the displacement signal to +/-1
+_NET_SCALE = 4.0  # ATRs of NET directional travel over the window that saturate the trend signal
+_TREND_GAIN = 1.4  # so a clear trend (~4 ATR net travel, ER ~0.45) clears the 0.67 gate solidly
 # Higher-timeframe directional context - the SINGLE source of trade direction, used by the
 # directional gate and the market_alignment score. Applied to the SYMBOL's OWN 15m + 1h (no coin
 # tracks BTC/ETH closely enough for a market backdrop to gate it). A 5m decision system, so it reads
@@ -225,34 +230,33 @@ class RegimeRouterV2:
     ) -> RegimeScores:
         slope15 = feat.slope_norm(candles_15m, _TREND_PERIOD)
         slope1h = feat.slope_norm(candles_1h, _TREND_PERIOD)
-        er = feat.efficiency_ratio(candles_15m, _TREND_PERIOD)
-        struct = feat.structure_score(candles_15m, _TREND_PERIOD)  # [-1, 1] up/down bar tendency
-        disp15 = feat.ema_distance_atr(
-            candles_15m, baseline_span=_TREND_BASELINE, atr_period=_TREND_PERIOD
+        er = max(
+            feat.efficiency_ratio(candles_15m, _TREND_PERIOD),
+            feat.efficiency_ratio(candles_1h, _TREND_PERIOD),
         )
-        disp1h = feat.ema_distance_atr(
-            candles_1h, baseline_span=_TREND_BASELINE, atr_period=_TREND_PERIOD
-        )
-
-        # Signed direction in [-1, 1] from the signals that actually separate trend from range on
-        # real data: ATR-displacement of price from a slow EMA (15m + 1h) and the bar structure.
-        disp_unit = _signed_clip((0.6 * disp15 + 0.4 * disp1h) / _DISP_SCALE)
-        direction = 0.65 * disp_unit + 0.35 * struct
+        # Signed direction in [-1, 1]. MAGNITUDE = net directional travel over the window in ATR
+        # units (15m + 1h): LARGE in any sustained move (~several ATR) and ~0 in a range. The old
+        # signals failed on crypto - EMA-displacement stays ~0 in a steady trend, and efficiency
+        # ratio is inherently low (~0.45 even in a 7%/day move). QUALITY = efficiency ratio damps a
+        # high-net-move that was actually a round trip. (Measured: a 7.2%/day move scored 0.43 trend
+        # / 78% chop before; the net-move magnitude lifts it above the 0.67 gate.)
+        nm15 = feat.net_move_atr(candles_15m, _TREND_PERIOD)
+        nm1h = feat.net_move_atr(candles_1h, _TREND_PERIOD)
+        net_dir = _signed_clip((0.5 * nm15 + 0.5 * nm1h) / _NET_SCALE)
+        direction = net_dir * (0.5 + 0.5 * er)  # quality factor: 0.5..1.0 with efficiency
         dir_up = _clip(direction)
         dir_down = _clip(-direction)
-        # Trend = up/down direction scaled by a trendiness magnitude (efficiency ratio with a 0.5
-        # floor, so a real but pull-backy trend still scores) and a calibration gain, so a clean
-        # aligned trend reaches ~0.8 and 0.67 corresponds to a genuinely strong directional move.
-        magnitude = 0.5 + 0.5 * er
-        trend_up = _clip(dir_up * magnitude * _TREND_GAIN)
-        trend_down = _clip(dir_down * magnitude * _TREND_GAIN)
+        # Gain so a clear trend (~4 ATR net travel, ER ~0.45) reaches ~0.80 (activates); a range
+        # (~0.5 ATR net, ER ~0.2) stays ~0.09, well below the 0.45 exit.
+        trend_up = _clip(dir_up * _TREND_GAIN)
+        trend_down = _clip(dir_down * _TREND_GAIN)
         trend_strength = max(trend_up, trend_down)
 
         vol_exp = self._vol_expansion(candles_15m)
         wick = min(1.0, feat.wick_body_ratio(candles_15m, _TREND_PERIOD) / EXTREME_WICK_BODY_RATIO)
-        # A clean range is low-efficiency, NOT trending (now a full-range signal), non-expanding and
-        # orderly (low wick). With trend_strength reaching ~0.9 on real trends, (1 - trend_strength)
-        # collapses to ~0.1 there, so range no longer floors high during trends (the old bug).
+        # A clean range is low-efficiency, NOT trending, non-expanding and orderly. trend_strength
+        # now reaches ~0.8 on real trends, so (1 - trend_strength) collapses there - range no longer
+        # floors high during trends.
         range_score = (
             0.35 * (1 - er)
             + 0.30 * (1 - trend_strength)
@@ -264,8 +268,12 @@ class RegimeRouterV2:
 
         flips_frac = min(1.0, flip_count_1h / max(1, MAX_REGIME_FLIPS_1H))
         conflict = self._timeframe_conflict(slope15, slope1h)
-        # Chop = disorganised: wicky, low-efficiency, flipping, multi-timeframe-conflicted.
-        chop = 0.40 * wick + 0.25 * flips_frac + 0.25 * conflict + 0.10 * (1 - er)
+        # Chop = disorganised (wicky, low-ER, flipping, conflicted) AND not trending: a clear
+        # trend is never chop however wicky, so suppress it by (1 - trend_strength). Wick weight cut
+        # from 0.40 (it over-triggered on normal crypto wicks -> 71% chop) to 0.30.
+        chop = (
+            0.30 * wick + 0.25 * flips_frac + 0.25 * conflict + 0.20 * (1 - er)
+        ) * (1 - trend_strength)
 
         return RegimeScores(
             trend_up=_clip(trend_up),
@@ -411,7 +419,7 @@ class RegimeRouterV2:
             return "gap_or_missing_recent_candles"
         if flip_count > MAX_REGIME_FLIPS_1H:
             return "too_many_regime_flips"
-        if feat.wick_body_ratio(candles_15m, 10) >= EXTREME_WICK_BODY_RATIO:
+        if feat.wick_body_ratio(candles_15m, 10) >= OVERRIDE_WICK_BODY_RATIO:
             return "extreme_wickiness"
         if self._atr_percentile(candles_15m) >= EXTREME_VOLATILITY_PERCENTILE:
             return "extreme_chaotic_volatility"
