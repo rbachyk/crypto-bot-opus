@@ -149,7 +149,10 @@ class ResearchWorkflowService:
         self.required_universe_size = required_universe_size
         self.context = context or StepContext(
             artifacts_dir=artifacts_dir,
-            universe_rotation_enabled=_env_bool("UNIVERSE_ROTATION_ENABLED", default=True),
+            # Off by default: rotating the universe changes the downloaded symbol set, forcing a
+            # fresh long-history download. Intended for demo/live later; opt in with
+            # UNIVERSE_ROTATION_ENABLED=true. Research/backtest runs keep a stable frozen universe.
+            universe_rotation_enabled=_env_bool("UNIVERSE_ROTATION_ENABLED", default=False),
         )
         # P2H: downloads land in the historical root; the public client is created lazily on demand.
         if self.context.historical_dir is None:
