@@ -61,6 +61,35 @@ def test_loader_accepts_each_filename_pattern(tmp_path: Path, name: str) -> None
     assert result.quality.is_eligible and result.quality.total_1m_bars == 1500
 
 
+def test_data_starting_after_requested_start_still_covers_range(tmp_path: Path) -> None:
+    # A symbol whose first candle is LATER than the requested start (it listed mid-window, or its
+    # 1m history begins after its launchTime metadata - e.g. XMRUSDT) must still be range-eligible
+    # as long as it is internally complete and reaches the requested end. The backtest activates it
+    # when its data begins (CLAUDE.md §8 dynamic activation).
+    _write_csv(tmp_path / "LATEUSDT_1m.csv", 1500)  # data spans _T0 .. _T0+1499m
+    requested_start = _T0 - timedelta(days=30)  # well before the first candle
+    requested_end = _T0 + timedelta(minutes=1499)  # the last candle
+    result = load_symbol_csv(
+        tmp_path / "LATEUSDT_1m.csv", "LATEUSDT", start=requested_start, end=requested_end
+    )
+    q = result.quality
+    assert q.sufficient_for_requested_range is True
+    assert q.is_eligible is True and q.rejection_reason is None
+    assert len(result.candles) == 1500  # candles are returned for downstream use
+
+
+def test_data_ending_before_requested_end_is_insufficient(tmp_path: Path) -> None:
+    # The END is still strict: data must extend through the requested end (a delisted/stale symbol
+    # missing recent data is not range-sufficient).
+    _write_csv(tmp_path / "STALEUSDT_1m.csv", 1500)
+    requested_end = _T0 + timedelta(days=30)  # far beyond the last candle
+    result = load_symbol_csv(
+        tmp_path / "STALEUSDT_1m.csv", "STALEUSDT", start=_T0, end=requested_end
+    )
+    assert result.quality.sufficient_for_requested_range is False
+    assert result.quality.rejection_reason == "insufficient_range"
+
+
 # --- timestamp parsing -------------------------------------------------------
 
 

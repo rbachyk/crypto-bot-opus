@@ -144,7 +144,13 @@ def load_symbol_csv(
     missing = max(0, expected - total)
     missing_pct = (100.0 * missing / expected) if expected > 0 else 0.0
     warm = total >= MIN_1M_BARS_WARMUP
-    in_range = (start is None or first <= start) and (end is None or last >= end)
+    # A first candle later than `start` is acceptable: over a long research window a symbol may
+    # legitimately list mid-window (or its 1m history starts after its `launchTime` metadata, e.g.
+    # XMRUSDT), and the timestamp-aligned backtest activates each symbol when its data begins
+    # (CLAUDE.md §8 dynamic activation). Range sufficiency therefore requires INTERNAL completeness
+    # (the missing% check) plus data extending through the requested `end` - NOT coverage all the
+    # way back to `start`. Warmup + selection listing-age gates guard against too-little history.
+    in_range = end is None or last >= end
 
     reason = _eligibility_reason(invalid, dups, missing_pct, warm=warm, in_range=in_range)
     quality = SymbolDataQuality(

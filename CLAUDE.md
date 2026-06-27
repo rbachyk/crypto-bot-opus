@@ -206,6 +206,7 @@ The system is now multi-symbol, not ETH-only.
   - 7-day average quote volume above the top-50 cutoff;
   - missing 1m bars <= 0.5% over the evaluated period;
   - exchange metadata is available or safely defaulted for backtest-only research.
+- Range coverage (DOWNLOAD_VALIDATION / `data/historical_csv.py`) requires **internal completeness** (missing 1m bars within `[first, last]` <= 0.5%) plus data extending through the requested `end`. A first candle **later** than the requested `start` is acceptable — over a long window a symbol may list mid-window, or its 1m history may begin after its `launchTime` metadata (e.g. XMRUSDT started ~3 weeks after its stated launch); the timestamp-aligned backtest activates each symbol when its data begins (§8). It does **not** require coverage all the way back to `start`.
 
 #### Established-crypto-only filtering (implemented)
 
