@@ -247,6 +247,57 @@ def test_downloader_paginates_across_full_range() -> None:
     assert times == sorted(times) and len(set(times)) == len(times)  # ordered, no duplicates
 
 
+class _RateLimitThenOk:
+    """Fake kline source that raises Bybit's 10006 rate-limit a few times, then serves one page."""
+
+    def __init__(self, fail_times: int) -> None:
+        self.fail_times = fail_times
+        self.calls = 0
+
+    def fetch_klines(self, symbol, timeframe, *, start, end=None, limit=1000):  # type: ignore[no-untyped-def]
+        from crypto_trading_bot.domain.market_data import MarketDataError
+
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise MarketDataError(
+                "Bybit API error retCode=10006 retMsg='Too many visits. Exceeded the Rate Limit.'"
+            )
+        # One short page (< limit) so pagination stops cleanly after recovering.
+        return [
+            Kline(
+                exchange=Exchange.bybit, symbol=symbol, timeframe=Timeframe.m1,
+                open_time=_T0, close_time=_T0 + timedelta(minutes=1), open=D("100"),
+                high=D("101"), low=D("99"), close=D("100"), volume=D("5"), turnover=D("500"),
+            )
+        ]
+
+
+def test_fetch_page_retries_on_rate_limit_then_recovers(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    # A 10006 mid-pull must pause and re-fetch the SAME page (preserving progress), not abort the
+    # whole symbol. Patch sleep so the exponential backoff does not actually wait.
+    import crypto_trading_bot.research._bybit_public as bp
+
+    monkeypatch.setattr(bp.time, "sleep", lambda _s: None)
+    client = bp.BybitPublicAcquisitionClient.__new__(bp.BybitPublicAcquisitionClient)
+    fake = _RateLimitThenOk(fail_times=3)
+    client._klines = fake  # type: ignore[attr-defined]
+    klines = client.fetch_1m("BTCUSDT", start=_T0, end=_T0 + timedelta(minutes=10))
+    assert len(klines) == 1  # recovered and returned the page
+    assert fake.calls == 4  # 3 rate-limited attempts + 1 success (same cursor, no symbol restart)
+
+
+def test_fetch_page_gives_up_after_max_rate_limit_retries(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    import crypto_trading_bot.research._bybit_public as bp
+    from crypto_trading_bot.domain.market_data import MarketDataError
+
+    monkeypatch.setattr(bp.time, "sleep", lambda _s: None)
+    client = bp.BybitPublicAcquisitionClient.__new__(bp.BybitPublicAcquisitionClient)
+    # Never recovers -> after _RATE_LIMIT_PAGE_RETRIES it re-raises (the symbol is marked failed).
+    client._klines = _RateLimitThenOk(fail_times=10_000)  # type: ignore[attr-defined]
+    with pytest.raises(MarketDataError):
+        client.fetch_1m("BTCUSDT", start=_T0, end=_T0 + timedelta(minutes=10))
+
+
 def test_page_budget_scales_to_multi_year_not_a_fixed_cap() -> None:
     # Regression: a fixed ~277-day (400-page) cap silently truncated multi-year pulls. The budget
     # must be derived from the requested span so a 4-year download is not cut short.

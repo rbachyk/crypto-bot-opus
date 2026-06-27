@@ -887,7 +887,7 @@ Expected top-level folders:
 - `docs/`
 - `scripts/`
 
-Core modules (all implemented — see §20):
+Additional expected modules for the next roadmap:
 
 - `src/crypto_trading_bot/regime/router_v2.py`
 - `src/crypto_trading_bot/regime/ml_confidence.py`

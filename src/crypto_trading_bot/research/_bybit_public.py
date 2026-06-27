@@ -12,9 +12,12 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 
-from crypto_trading_bot.domain.market_data import Kline
+from crypto_trading_bot.domain.market_data import Kline, MarketDataError
 from crypto_trading_bot.exchange.bybit.public import BybitPublicMarketData
+from crypto_trading_bot.logging_config import get_logger
 from crypto_trading_bot.research.acquisition import InstrumentInfo
+
+logger = get_logger(__name__)
 
 _INSTRUMENTS_PATH = "/v5/market/instruments-info"
 _TICKERS_PATH = "/v5/market/tickers"
@@ -26,8 +29,34 @@ _MAX_INSTRUMENT_PAGES = 20  # safety cap: 20k instruments is far above the real 
 # here used to silently truncate multi-year pulls to ~277 days.
 _ABS_MAX_PAGES = 8000
 _PAGE_BUDGET_MARGIN = 8  # extra pages beyond the exact span (covers gaps / partial final page)
-_DEFAULT_PAGE_DELAY_SECONDS = 0.05  # gentle inter-page throttle (multi-year pull = 100k+ requests)
+# Steady inter-page throttle. A multi-year, 50-symbol pull is 100k+ requests; Bybit returns
+# retCode 10006 ("Too many visits") if we burst too fast. ~7 req/s stays well under the public
+# limit; the page-level backoff below is the safety net when a 10006 still slips through.
+_DEFAULT_PAGE_DELAY_SECONDS = 0.15
+# Page-level retry on a rate-limit (10006): pause and re-fetch the SAME page (preserving all prior
+# pages), instead of letting the error abort the whole symbol and restart it from scratch (which
+# re-hammers the API and amplifies the limit). Exponential backoff, capped.
+_RATE_LIMIT_PAGE_RETRIES = 8
+_RATE_LIMIT_BACKOFF_START = 1.0
+_RATE_LIMIT_BACKOFF_MAX = 60.0
 _MINUTE = timedelta(minutes=1)
+
+
+def _is_rate_limit(exc: MarketDataError) -> bool:
+    msg = str(exc).lower()
+    return "10006" in msg or "rate limit" in msg or "too many visits" in msg
+
+
+def _env_float(name: str, default: float) -> float:
+    import os
+
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
 
 
 class BybitPublicAcquisitionClient:
@@ -42,11 +71,16 @@ class BybitPublicAcquisitionClient:
         base_url: str = "https://api.bybit.com",
         timeout: float = 20.0,
         http: httpx.Client | None = None,
-        page_delay_seconds: float = _DEFAULT_PAGE_DELAY_SECONDS,
+        page_delay_seconds: float | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._http = http or httpx.Client(timeout=timeout)
-        self._page_delay_seconds = page_delay_seconds
+        # Steady inter-page throttle. Tunable via BYBIT_PAGE_DELAY_SECONDS for the (possibly
+        # IP-shared) VPS: raise it if Bybit 10006s persist, lower it to speed a clean download up.
+        self._page_delay_seconds = (
+            page_delay_seconds if page_delay_seconds is not None
+            else _env_float("BYBIT_PAGE_DELAY_SECONDS", _DEFAULT_PAGE_DELAY_SECONDS)
+        )
         # allowed_symbols=None disables the single-symbol allow-list so all 50 can be fetched.
         self._klines = BybitPublicMarketData(
             http=self._http, base_url=base_url, category="linear", allowed_symbols=None,
@@ -132,11 +166,7 @@ class BybitPublicAcquisitionClient:
         merged: dict[datetime, Kline] = {}
         cursor = start
         for _ in range(self._page_budget(start, end)):
-            # end=None so Bybit returns the oldest 1000 bars from the cursor (ascending), not the
-            # newest ending at `end`; the requested end is enforced client-side below.
-            page = self._klines.fetch_klines(
-                symbol, "1m", start=cursor, end=None, limit=_PAGE_LIMIT
-            )
+            page = self._fetch_page(symbol, cursor)
             if not page:
                 break
             for k in page:
@@ -155,6 +185,32 @@ class BybitPublicAcquisitionClient:
             if self._page_delay_seconds > 0:
                 time.sleep(self._page_delay_seconds)  # throttle a long multi-year pull
         return [merged[t] for t in sorted(merged)]
+
+    def _fetch_page(self, symbol: str, cursor: datetime) -> list[Kline]:
+        """Fetch one ascending 1000-bar page from ``cursor``, retrying on rate-limit (10006).
+
+        ``end=None`` so Bybit returns the OLDEST bars from the cursor ascending (forward paging),
+        not the newest ending at ``end``; the requested end is enforced client-side by the caller.
+        A rate-limit error pauses and re-fetches the same page so the symbol's accumulated pages are
+        preserved (the alternative - letting it bubble up - restarts the whole multi-year symbol).
+        """
+        delay = _RATE_LIMIT_BACKOFF_START
+        for attempt in range(_RATE_LIMIT_PAGE_RETRIES):
+            try:
+                return self._klines.fetch_klines(
+                    symbol, "1m", start=cursor, end=None, limit=_PAGE_LIMIT
+                )
+            except MarketDataError as exc:
+                if not _is_rate_limit(exc) or attempt == _RATE_LIMIT_PAGE_RETRIES - 1:
+                    raise
+                logger.warning(
+                    "kline_page_rate_limited",
+                    symbol=symbol, cursor=cursor.isoformat(),
+                    attempt=attempt + 1, backoff_seconds=delay,
+                )
+                time.sleep(delay)
+                delay = min(delay * 2, _RATE_LIMIT_BACKOFF_MAX)
+        return []  # unreachable: the final attempt either returns or re-raises
 
     @staticmethod
     def _page_budget(start: datetime, end: datetime | None) -> int:
