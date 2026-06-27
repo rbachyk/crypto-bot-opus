@@ -1054,6 +1054,16 @@ def create_app(
         _research_run_or_404(run_id)
         return research.gate_a(run_id)
 
+    @app.get(
+        "/api/research/workflows/{run_id}/trade-metrics", dependencies=[Depends(require_auth)]
+    )
+    def research_trade_metrics(run_id: str) -> dict[str, Any]:
+        # Backtest R-multiple trade metrics (CANDIDATE_GENERATION artifact), grouped by symbol /
+        # strategy / side / day / week / month for the executed and passing populations. Backtest-
+        # only; live/paper/demo analytics come from the DB performance endpoints (scoped by mode).
+        _research_run_or_404(run_id)
+        return research.trade_metrics(run_id)
+
     @app.post(
         "/api/research/workflows/{run_id}/candidate-generation/dry-run",
         dependencies=[Depends(require_auth)],

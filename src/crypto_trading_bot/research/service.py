@@ -405,6 +405,33 @@ class ResearchWorkflowService:
             raise KeyError(run_id)
         return evaluate_gate_a(run.gate_results).to_dict()
 
+    def trade_metrics(self, run_id: str) -> dict[str, object]:
+        """The backtest R-multiple trade-metrics report (CANDIDATE_GENERATION artifact).
+
+        These are backtest-only metrics (the candidate-generation run is in backtest mode); they
+        never mix with the live/paper/demo closed-trade analytics (which come from the DB and are
+        scoped by ``trading_mode``). Returns ``available=False`` with a reason when the run has not
+        produced the artifact yet (e.g. CANDIDATE_GENERATION not run).
+        """
+        if self.get(run_id) is None:
+            raise KeyError(run_id)
+        path = safe_artifact_path(self.artifacts_dir, run_id, "trade_metrics_report.json")
+        if not path.is_file():
+            return {
+                "available": False,
+                "run_id": run_id,
+                "reason": "trade_metrics_report_not_found",
+                "note": "Run CANDIDATE_GENERATION to produce backtest trade metrics for this run.",
+            }
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            return {
+                "available": False, "run_id": run_id,
+                "reason": f"read_error: {type(exc).__name__}",
+            }
+        return {"available": True, "run_id": run_id, "type": "backtest", **data}
+
     # ------------------------------------------------- worker status (P2E)
     def worker_status(self) -> dict[str, object]:
         """Operational visibility: is a background worker alive, are jobs heartbeating?"""

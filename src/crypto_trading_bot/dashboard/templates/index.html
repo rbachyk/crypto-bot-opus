@@ -118,6 +118,27 @@
     .chip.failed{background:var(--bad-soft);color:var(--bad)}
     .chip.cancelled{background:rgba(176,127,224,.18);color:#c9a6e6}
     ::-webkit-scrollbar{width:10px;height:10px} ::-webkit-scrollbar-thumb{background:#222b36;border-radius:6px;border:2px solid var(--bg)} ::-webkit-scrollbar-track{background:transparent}
+    /* --- mobile / narrow viewport: collapse the sidebar to a top nav, stack panels, scroll tables --- */
+    @media (max-width:760px){
+      .app{grid-template-columns:1fr}
+      .side{position:static;height:auto;overflow:visible;border-right:none;border-bottom:1px solid var(--line);padding:10px 12px}
+      .brand{padding:4px 8px 8px}.brand::before{display:none}
+      .nav{display:flex;flex-wrap:wrap;gap:5px}
+      .nav .sec{width:100%;padding:9px 6px 2px}
+      .nav a{margin-bottom:0;padding:7px 11px;background:var(--panel)}
+      .nav a.active::before{display:none}
+      .main{padding:0 13px 40px}
+      .topbar{position:static;flex-wrap:wrap;gap:8px;padding:11px 0;backdrop-filter:none;-webkit-backdrop-filter:none}
+      .topbar .right{margin-left:0;width:100%;flex-wrap:wrap;gap:10px}
+      .scope-label{width:100%}.scope-label select{max-width:100%;flex:1}
+      th{position:static}                        /* the topbar no longer sticks -> avoid header overlap */
+      .panel{padding:13px;overflow-x:auto}       /* wide tables scroll horizontally inside the panel */
+      .row{gap:12px}.panel.flex1{min-width:0}
+      .kpis{grid-template-columns:repeat(auto-fill,minmax(136px,1fr));gap:9px}
+      .kpi{padding:11px 12px}.kpi .v{font-size:18px}
+      .filterbar{gap:8px;padding:11px}.filterbar select{flex:1;min-width:120px}
+      table{font-size:12px}th,td{padding:8px 9px}
+    }
   </style>
 </head>
 <body>
@@ -137,6 +158,7 @@
       <a data-page="decisions">Decisions</a>
       <div class="sec">Research</div>
       <a data-page="workflow">Workflow</a>
+      <a data-page="backtest">Backtest</a>
       <a data-page="experiments">Experiments</a>
       <a data-page="carry">Carry</a>
       <a data-page="gatea">Gate A</a>
@@ -325,6 +347,35 @@
         <div id="wf-artifacts" class="muted" style="margin-top:8px"></div>
         <pre id="wf-preview" class="muted" style="max-height:220px;overflow:auto;display:none"></pre>
       </div>
+    </section>
+
+    <!-- BACKTEST TRADE METRICS (per-run; backtest-only, isolated from live/paper/demo analytics) -->
+    <section class="page" id="p-backtest">
+      <div class="filterbar">
+        <span class="fb-label">Run</span>
+        <select id="bt-run" onchange="btLoad()"><option value="">— select run —</option></select>
+        <span class="fb-label">Population</span>
+        <span class="seg-ctl" id="bt-pop">
+          <button data-pop="executed" class="on">Executed</button>
+          <button data-pop="passing">Passing</button>
+        </span>
+        <span class="fb-label">Group by</span>
+        <select id="bt-dim" onchange="btRender()">
+          <option value="overall">Overall</option>
+          <option value="by_symbol">Symbol</option>
+          <option value="by_strategy">Strategy</option>
+          <option value="by_side">Side</option>
+          <option value="by_day">Day</option>
+          <option value="by_week">Week</option>
+          <option value="by_month">Month</option>
+        </select>
+        <button onclick="btLoad()">Refresh</button>
+      </div>
+      <div class="note" id="bt-note" style="margin-bottom:12px">Backtest-only metrics from CANDIDATE_GENERATION. Live / paper / demo results stay on the Overview &amp; Analytics pages (use the Run scope selector to isolate a trading mode).</div>
+      <h2>Overall <span class="note">(<span id="bt-pop-label">executed</span> population)</span></h2>
+      <div class="kpis" id="bt-kpis"></div>
+      <h2 id="bt-table-title">Breakdown</h2>
+      <div class="panel" style="overflow-x:auto"><table id="bt-table"><thead></thead><tbody></tbody></table></div>
     </section>
 
     <section class="page" id="p-experiments">
@@ -532,7 +583,7 @@ function spark(el, values, invert){
 
 // ------- routing -------
 let CURRENT='overview';
-const TITLES={overview:'Overview',trades:'Trades',analytics:'Analytics',calendar:'Calendar',positions:'Positions',orders:'Orders',fills:'Fills',signals:'Signals',decisions:'Decisions',workflow:'Research Workflow',experiments:'Experiments',carry:'Carry',gatea:'Gate A',strategies:'Strategies',logs:'Logs',audit:'Audit',controls:'Controls',config:'Config'};
+const TITLES={overview:'Overview',trades:'Trades',analytics:'Analytics',calendar:'Calendar',positions:'Positions',orders:'Orders',fills:'Fills',signals:'Signals',decisions:'Decisions',workflow:'Research Workflow',backtest:'Backtest Trade Metrics',experiments:'Experiments',carry:'Carry',gatea:'Gate A',strategies:'Strategies',logs:'Logs',audit:'Audit',controls:'Controls',config:'Config'};
 document.querySelectorAll('#nav a').forEach(a=>a.onclick=()=>{location.hash=a.dataset.page;});
 function show(page){
   if(!TITLES[page]) page='overview';
@@ -984,8 +1035,86 @@ function wfRender(run, active, gates, latestJob){
   }
 }
 
+// --- Backtest trade metrics (per-run; backtest-only, isolated from live/paper/demo) ----------
+let BT_DATA=null, BT_POP='executed';
+// [metric_key, column label] in display order.
+const BT_COLS=[['n','n'],['win_rate','Win%'],['expectancy_r','Exp R'],['avg_win_r','Avg win R'],
+  ['avg_loss_r','Avg loss R'],['profit_factor','PF'],['avg_mfe_r','MFE R'],['avg_mae_r','MAE R'],
+  ['winner_mae_r','Win MAE R'],['loser_mfe_r','Lose MFE R'],['total_r','Total R']];
+const BT_DIM_LABEL={by_symbol:'Symbol',by_strategy:'Strategy',by_side:'Side',by_day:'Day',by_week:'Week',by_month:'Month'};
+function btVal(key,m){
+  const v=m?m[key]:null;
+  if(v===null||v===undefined) return '—';
+  if(key==='win_rate') return (parseFloat(v)*100).toFixed(1)+'%';
+  if(key==='n'||key==='wins'||key==='losses'||key==='scratches') return v;
+  return num(v,3);
+}
+async function btPopulateRuns(){
+  try{
+    const j=await get('/api/research/workflows');
+    const sel=$('bt-run'); const cur=sel.value;
+    sel.innerHTML='<option value="">— select run —</option>'+(j.workflows||[]).map(r=>
+      '<option value="'+r.run_id+'">'+r.run_id.slice(0,8)+' · '+r.status+' · '+(r.current_step||'—')+'</option>'
+    ).join('');
+    if(cur){ sel.value=cur; } else if((j.workflows||[]).length){ sel.value=j.workflows[0].run_id; }
+  }catch(e){ console.error(e); }
+}
+async function btLoad(){
+  const run=$('bt-run').value, note=$('bt-note');
+  if(!run){ BT_DATA=null; note.textContent='Select a run to view its backtest trade metrics.'; btRender(); return; }
+  try{
+    const d=await get('/api/research/workflows/'+encodeURIComponent(run)+'/trade-metrics');
+    if(d.available===false){ BT_DATA=null; note.textContent=d.note||d.reason||'No trade metrics for this run yet.'; btRender(); return; }
+    BT_DATA=d;
+    note.textContent='Backtest-only metrics (CANDIDATE_GENERATION). Live/paper/demo results are on Overview & Analytics.';
+    btRender();
+  }catch(e){ BT_DATA=null; note.textContent='Failed to load trade metrics: '+e.message; btRender(); }
+}
+function btRender(){
+  const dim=$('bt-dim').value;
+  $('bt-pop-label').textContent=BT_POP;
+  if(!BT_DATA){ kpis($('bt-kpis'),[]); table($('bt-table'),['—'],[]); return; }
+  const rep=BT_DATA[BT_POP]||{}; const ov=rep.overall||{};
+  kpis($('bt-kpis'),[
+    {l:'Trades (n)',v:ov.n??'—'},
+    {l:'Win rate',v:btVal('win_rate',ov)},
+    {l:'Expectancy R',v:num(ov.expectancy_r,3),cls:cls(ov.expectancy_r)},
+    {l:'Profit factor',v:ov.profit_factor!=null?num(ov.profit_factor,2):'—'},
+    {l:'Avg win R',v:num(ov.avg_win_r,3),cls:'pos'},
+    {l:'Avg loss R',v:num(ov.avg_loss_r,3),cls:'neg'},
+    {l:'Avg MFE R',v:num(ov.avg_mfe_r,3)},
+    {l:'Avg MAE R',v:num(ov.avg_mae_r,3)},
+    {l:'Winner MAE R',v:num(ov.winner_mae_r,3)},
+    {l:'Loser MFE R',v:num(ov.loser_mfe_r,3)},
+    {l:'Total R',v:num(ov.total_r,2),cls:cls(ov.total_r)},
+    {l:'Wins / Losses',v:(ov.wins??'—')+' / '+(ov.losses??'—')},
+  ]);
+  if(dim==='overall'){
+    $('bt-table-title').textContent='Overall metrics';
+    const rows=BT_COLS.map(([k,lbl])=>({metric:lbl,value:btVal(k,ov)}));
+    table($('bt-table'),['metric','value'],rows,(c,r)=>r[c]);
+    return;
+  }
+  const label=BT_DIM_LABEL[dim]||dim; const groups=rep[dim]||{};
+  $('bt-table-title').textContent='By '+label+' ('+Object.keys(groups).length+')';
+  const cols=[label,...BT_COLS.map(c=>c[1])];
+  const rows=Object.entries(groups).map(([name,m])=>({_name:name,_m:m}));
+  table($('bt-table'),cols,rows,(c,r)=>{
+    if(c===label) return r._name;
+    const col=BT_COLS.find(x=>x[1]===c); const k=col?col[0]:null;
+    const v=btVal(k,r._m);
+    if(k==='expectancy_r'||k==='total_r') return '<span class="'+cls(r._m[k])+'">'+v+'</span>';
+    return v;
+  });
+}
+document.querySelectorAll('#bt-pop button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('#bt-pop button').forEach(x=>x.classList.remove('on'));
+  b.classList.add('on'); BT_POP=b.dataset.pop; btRender();
+});
+
 const LOADERS={
   workflow: async()=>loadWorkflow(),
+  backtest: async()=>{ await btPopulateRuns(); await btLoad(); },
   overview: async()=>{
     const s=await get(gs('/status'));
     kpis($('status-kpis'),[

@@ -363,3 +363,36 @@ def test_gate_a_report_artifact_listed(ctx: Ctx) -> None:
         ctx.run(run_id, step)
     arts = {a["name"] for a in ctx.get(f"/api/research/workflows/{run_id}/artifacts")["artifacts"]}
     assert "gate_a_report.json" in arts
+    # CANDIDATE_GENERATION also emits the R-multiple trade-metrics report, served by the endpoint.
+    assert "trade_metrics_report.json" in arts
+    tm = ctx.get(f"/api/research/workflows/{run_id}/trade-metrics")
+    assert tm["available"] is True and tm["type"] == "backtest"
+    for population in ("executed", "passing"):
+        assert {"overall", "by_symbol", "by_strategy", "by_side", "by_day", "by_week",
+                "by_month"} <= set(tm[population])
+
+
+def test_trade_metrics_unavailable_before_candidate_generation(ctx: Ctx) -> None:
+    run_id = _create(ctx)
+    d = ctx.get(f"/api/research/workflows/{run_id}/trade-metrics")
+    assert d["available"] is False and d["reason"] == "trade_metrics_report_not_found"
+
+
+def test_trade_metrics_served_from_artifact(ctx: Ctx) -> None:
+    import json
+    run_id = _create(ctx)
+    run_dir = ctx.research.artifacts_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "executed": {"n": 2, "overall": {"n": 2, "win_rate": 0.5, "expectancy_r": 0.25}},
+        "passing": {"n": 5, "overall": {"n": 5}},
+    }
+    (run_dir / "trade_metrics_report.json").write_text(json.dumps(payload))
+    d = ctx.get(f"/api/research/workflows/{run_id}/trade-metrics")
+    assert d["available"] is True and d["type"] == "backtest" and d["run_id"] == run_id
+    assert d["executed"]["overall"]["expectancy_r"] == 0.25 and d["passing"]["n"] == 5
+
+
+def test_trade_metrics_unknown_run_404(ctx: Ctx) -> None:
+    r = ctx.client.get("/api/research/workflows/nope/trade-metrics", auth=AUTH)
+    assert r.status_code == 404
