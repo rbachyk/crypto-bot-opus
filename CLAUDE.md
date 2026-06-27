@@ -865,6 +865,11 @@ Definitions:
 - Net Profit = realized PnL after fees, slippage estimate, spread estimate, and funding estimate.
 - Router Value Added = performance with regime/scoring router minus performance without router.
 
+### Implemented metric surfaces
+
+- **Currency-based** (`analytics/metrics.py::PerformanceMetrics` over `BacktestTrade`): net/gross profit, fees/slippage/spread/funding, win rate, average win/loss, expectancy, average R, expectancy in R, profit factor, planned/realized RR, max drawdown, equity + drawdown curves, streaks. Grouped via `analytics/breakdowns.py` (by side / strategy / strategy_version / session / regime).
+- **R-multiple** (`analytics/r_metrics.py`): win rate, average win R, average loss R, expectancy in R, profit factor (in R), MFE/MAE in R (incl. winner MAE / loser MFE), largest win/loss R, total R. Grouped by **symbol, strategy, side, and time (day, week, month)**. `CANDIDATE_GENERATION` writes `trade_metrics_report.json` with this report over two populations: `executed` (the runner's real trade book) and `passing` (all hard-gate-cleared candidates, independent re-sim). Per-module/per-regime entry-quality (capped vs no-target) is in `entry_quality_report.json` (`analytics/entry_quality.py`).
+
 ---
 
 ## 16. Required project structure

@@ -151,3 +151,20 @@ def test_candidate_generation_labels_far_more_than_executed(tmp_path: Path) -> N
     # The whole point: labelled rows are the full (unbiased) dataset, not the tiny executed subset.
     assert len(labelled) >= 0.9 * len(rows)
     assert len(labelled) > executed
+
+    # The R-multiple trade-metrics report is produced, with the full metric set grouped by every
+    # requested dimension for both populations.
+    import json as _json
+    assert result.artifacts.get("trade_metrics_report") == "trade_metrics_report.json"
+    tm = _json.loads(
+        (tmp_path / "runs" / run.run_id / "trade_metrics_report.json").read_text()
+    )
+    for population in ("executed", "passing"):
+        rep = tm[population]
+        assert {"by_symbol", "by_strategy", "by_side", "by_day", "by_week", "by_month"} <= set(rep)
+        overall = rep["overall"]
+        assert {"win_rate", "avg_win_r", "avg_loss_r", "expectancy_r", "profit_factor",
+                "avg_mfe_r", "avg_mae_r"} <= set(overall)
+    # The passing population (all hard-gate-cleared candidates) is a superset of the executed book.
+    assert tm["passing"]["n"] >= tm["executed"]["n"]
+    assert set(tm["passing"]["by_symbol"]) <= set(symbols)

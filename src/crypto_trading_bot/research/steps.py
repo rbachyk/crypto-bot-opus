@@ -23,6 +23,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from crypto_trading_bot.alpha import PRODUCTION_MODULES
+from crypto_trading_bot.analytics import r_metrics
 from crypto_trading_bot.analytics.entry_quality import (
     CandidateRecord,
     entry_quality_breakdown,
@@ -87,7 +88,7 @@ from crypto_trading_bot.scoring.diagnostics import (
     validate_outcome_labels,
 )
 from crypto_trading_bot.scoring.hybrid_score import ml_score
-from crypto_trading_bot.signals.candidates import SelectionStatus
+from crypto_trading_bot.signals.candidates import CandidateSignal, SelectionStatus
 from crypto_trading_bot.strategies.base import Signal, SignalType, Strategy
 
 D = Decimal
@@ -743,6 +744,7 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
 
     prog(93, "computing entry-quality breakdown (per module/regime)")
     entry_quality = entry_quality_breakdown(_entry_quality_records(sink, candles))
+    trade_metrics = _trade_metrics_report(sink, executed_ids)
 
     prog(95, "writing candidate_events.csv")
     run_dir = ctx.artifacts_dir / run.run_id
@@ -751,19 +753,33 @@ def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress
     report = _build_report(run, sink, candles, run_result, executed_ids=executed_ids)
     _write_json(ctx, run, _REPORT_FILE, report)
     eq_name = _write_json(ctx, run, "entry_quality_report.json", entry_quality)
+    tm_name = _write_json(ctx, run, "trade_metrics_report.json", trade_metrics)
     # Feed per-symbol activity back into the canonical universe state so the NEXT run's monthly
     # rotation ranks removals on real evidence (liquidity + trades + realised R).
     if ctx.universe_rotation_enabled:
         _record_universe_activity(ctx, run, sink, executed_ids)
     prog(100, "done")
+    executed_overall = _executed_overall(trade_metrics)
     return StepResult(
         passed=bool(sink.recorded),
         summary={
             "total_candidates": report["total_candidates"],
             "executed_selected_candidates": report["executed_selected_candidates"],
+            "executed_win_rate": executed_overall.get("win_rate"),
+            "executed_expectancy_r": executed_overall.get("expectancy_r"),
+            "executed_profit_factor": executed_overall.get("profit_factor"),
         },
-        artifacts={"candidate_events": "candidate_events.csv", "entry_quality_report": eq_name},
+        artifacts={
+            "candidate_events": "candidate_events.csv", "entry_quality_report": eq_name,
+            "trade_metrics_report": tm_name,
+        },
     )
+
+
+def _executed_overall(trade_metrics: dict[str, object]) -> dict[str, object]:
+    executed = trade_metrics.get("executed")
+    overall = executed.get("overall") if isinstance(executed, dict) else None
+    return overall if isinstance(overall, dict) else {}
 
 
 def _runtime_category(symbols: int, days: float) -> str:
@@ -1355,6 +1371,56 @@ def _entry_quality_records(
                 no_target_r=float(no_target.realized_R) if no_target else float(outcome.realized_R),
                 no_target_mfe_r=float(no_target.MFE_R) if no_target else float(outcome.MFE_R),
                 passed=c.hard_rejection_reason is None,
+            )
+        )
+    return records
+
+
+def _trade_metrics_report(
+    sink: ListCandidateSink, executed_ids: set[str]
+) -> dict[str, object]:
+    """Full R-multiple metrics (win rate / avg win R / avg loss R / expectancy / PF / MFE / MAE),
+    grouped by symbol / strategy / side / time (day, week, month), for two populations:
+
+    * ``executed`` - the candidates the runner actually opened (the real trade book, with the
+      runner's realised outcomes); the canonical population for win rate / PF / expectancy.
+    * ``passing`` - every hard-gate-cleared (tradeable) candidate with a label (independent re-sim),
+      the broader entry-edge view before portfolio risk selection narrows it to the book.
+    """
+    executed = _r_metric_records(sink, lambda c: c.candidate_id in executed_ids)
+    passing = _r_metric_records(sink, lambda c: c.hard_rejection_reason is None)
+    return {
+        "executed": r_metrics.metrics_report(executed),
+        "passing": r_metrics.metrics_report(passing),
+        "legend": {
+            "population_executed": "candidates the runner actually opened - the real trade book",
+            "population_passing": "hard-gate-cleared candidates (independent re-sim) - entry edge",
+            "expectancy_r": "mean realised R per trade",
+            "profit_factor": "gross win R / |gross loss R| (in R)",
+            "winner_mae_r": "avg adverse R taken by winners",
+            "loser_mfe_r": "avg favourable R reached then lost by losers",
+        },
+    }
+
+
+def _r_metric_records(
+    sink: ListCandidateSink, include: Callable[[CandidateSignal], bool]
+) -> list[r_metrics.TradeRecord]:
+    """TradeRecords for candidates that satisfy ``include`` AND carry an outcome label."""
+    records: list[r_metrics.TradeRecord] = []
+    for c in sink.recorded:
+        outcome = sink.outcomes.get(c.candidate_id)
+        if outcome is None or not include(c):
+            continue
+        records.append(
+            r_metrics.TradeRecord(
+                symbol=c.symbol,
+                strategy=c.strategy_module,
+                side=c.direction.value,
+                timestamp=c.timestamp,
+                realized_r=float(outcome.realized_R),
+                mfe_r=float(outcome.MFE_R),
+                mae_r=float(outcome.MAE_R),
             )
         )
     return records
