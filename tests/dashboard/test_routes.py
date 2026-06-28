@@ -97,4 +97,4 @@ def test_index_html_renders(dash: DashboardHarness) -> None:
     assert "crypto-bot-opus.datonum.com" in r.text  # public URL rendered
     # The backtest trade-metrics panel + its mobile-responsive layout are present.
     assert 'id="p-backtest"' in r.text and 'data-page="backtest"' in r.text
-    assert "@media (max-width:760px)" in r.text
+    assert "@media (max-width:820px)" in r.text  # responsive breakpoint (sidebar -> top nav)
