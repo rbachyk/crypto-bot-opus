@@ -82,6 +82,16 @@ def _env_bool(name: str, *, default: bool) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_int(name: str, *, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
 def _coerce_int(value: object) -> int:
     return int(value) if isinstance(value, int | float | str) else 0
 
@@ -153,6 +163,9 @@ class ResearchWorkflowService:
             # fresh long-history download. Intended for demo/live later; opt in with
             # UNIVERSE_ROTATION_ENABLED=true. Research/backtest runs keep a stable frozen universe.
             universe_rotation_enabled=_env_bool("UNIVERSE_ROTATION_ENABLED", default=False),
+            # CANDIDATE_GENERATION streams the replay in time chunks of this many days; lower it
+            # (e.g. CANDIDATE_CHUNK_DAYS=90) on a memory-tight host to shrink the peak working set.
+            candidate_chunk_days=_env_int("CANDIDATE_CHUNK_DAYS", default=180),
         )
         # P2H: downloads land in the historical root; the public client is created lazily on demand.
         if self.context.historical_dir is None:
