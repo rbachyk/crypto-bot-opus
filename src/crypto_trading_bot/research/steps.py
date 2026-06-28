@@ -29,7 +29,15 @@ from crypto_trading_bot.analytics.entry_quality import (
     entry_quality_breakdown,
 )
 from crypto_trading_bot.analytics.metrics import compute_metrics
-from crypto_trading_bot.data.historical_csv import aggregate_quality, load_directory
+from crypto_trading_bot.data.historical_csv import (
+    SymbolDataQuality,
+    aggregate_quality,
+    load_directory,
+    load_quality,
+    load_symbol_csv,
+    missing_symbol_quality,
+    resolve_csv_path,
+)
 from crypto_trading_bot.data.timeframes import build_timeframes
 from crypto_trading_bot.data.universe import build_universe
 from crypto_trading_bot.domain.enums import TradingMode
@@ -69,6 +77,7 @@ from crypto_trading_bot.research.promotion_gate import (
 from crypto_trading_bot.research.universe_gate import evaluate_universe_gate
 from crypto_trading_bot.research.universe_policy import (
     DEMO_LIVE_MIN_LOOKBACK_DAYS,
+    SymbolLiquidity,
     UniverseTier,
     UniverseVersion,
     liquidity_from_candles,
@@ -570,13 +579,19 @@ def step_data_validation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> 
             passed=False, error="no_selected_universe_or_data_source",
             summary={"eligible_symbols": 0, "required_symbols": required},
         )
-    results = load_directory(data_dir, symbols, start=None, end=None)
-    prog(50, "validating symbols")
-    report = aggregate_quality({s: r.quality for s, r in results.items()})
+    # Stream per symbol (bounded memory) + heartbeat per symbol: load_directory held all 50 symbols'
+    # candle lists at once (~100M Klines -> swap/hours; stale heartbeat = "not detected").
+    n = max(1, len(symbols))
+    quality = load_quality(
+        data_dir, symbols, start=None, end=None,
+        on_symbol=lambda i, s: prog(10 + int(80 * i / n), f"validating {s} ({i}/{n})"),
+    )
+    prog(92, "aggregating data quality")
+    report = aggregate_quality(quality)
     eligible = int(report["eligible_symbols"])  # type: ignore[call-overload]
     quality_ok = not report.get("symbols_with_invalid_rows")
     passed = eligible >= required and quality_ok
-    prog(90, "writing historical_quality_report")
+    prog(96, "writing historical_quality_report")
     name = _write_json(ctx, run, "historical_quality_report.json", report)
     prog(100, "done")
     error = None
@@ -612,9 +627,11 @@ def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) 
         )
     data_dir = effective_historical_data_path(run, ctx)
     symbols = _required_symbols(run)
-    results = load_directory(data_dir, symbols) if data_dir is not None else {}
-    prog(60, "selecting 50 symbols")
-    selection = build_universe({s: r.quality for s, r in results.items()}, size=required)
+    # Stream per symbol: compute quality + liquidity for each, dropping its candles before the next,
+    # so peak memory is one symbol (load_directory held all 50 candle lists at once -> swap/hours).
+    quality_by_symbol, liquidities = _stream_quality_and_liquidity(run, data_dir, symbols, prog)
+    prog(88, "selecting 50 symbols")
+    selection = build_universe(quality_by_symbol, size=required)
     selected = selection.selected
     # Must output exactly run.universe_size; quality-filtering away any symbol is a failure.
     passed = len(selected) == required
@@ -622,10 +639,8 @@ def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) 
     name = _write_json(ctx, run, "universe_50.json", payload)
     # P2K: also build the stable, versioned universe (test_24h / research_30d / stable_90d) so demo/
     # live readiness can be reasoned about. Lookback from the run's window drives the tier.
-    prog(85, "building versioned universe")
-    versioned = _build_versioned_universe(
-        run, {s: r.candles for s, r in results.items() if r.candles}, size=required
-    )
+    prog(94, "building versioned universe")
+    versioned = _build_versioned_universe(run, liquidities, size=required)
     vname = _write_json(ctx, run, "universe_50_versioned.json", versioned.to_dict())
     gate = evaluate_universe_gate(versioned, required_size=required)
     gname = _write_json(ctx, run, "universe_gate_report.json", gate.to_dict())
@@ -653,23 +668,56 @@ def step_universe_selection(run: WorkflowRun, ctx: StepContext, prog: Progress) 
     )
 
 
-def _build_versioned_universe(
-    run: WorkflowRun, candles: dict[str, list[Kline]], *, size: int
-) -> UniverseVersion:
-    """Build the P2K versioned universe from the run's downloaded candles + requested window."""
+def _universe_lookback_days(run: WorkflowRun) -> int:
     start, end = _run_dates(run)
-    lookback_days = (end - start).days if start is not None and end is not None else 0
+    return (end - start).days if start is not None and end is not None else 0
+
+
+def _stream_quality_and_liquidity(
+    run: WorkflowRun,
+    data_dir: Path | None,
+    symbols: Sequence[str],
+    prog: Progress,
+) -> tuple[dict[str, SymbolDataQuality], list[SymbolLiquidity]]:
+    """Per-symbol quality + 90d liquidity in ONE streaming pass, dropping candles each iteration.
+
+    Returns ``({symbol: SymbolDataQuality}, [SymbolLiquidity, ...])``. Bounds peak memory to one
+    symbol's candles and reports per-symbol progress (heartbeat) — unlike loading the whole universe
+    at once, which swaps for hours and looks like a hung worker on a multi-year, 50-symbol dataset.
+    """
+    quality_by_symbol: dict[str, SymbolDataQuality] = {}
+    liquidities: list[SymbolLiquidity] = []
+    if data_dir is None:
+        return quality_by_symbol, liquidities
+    lookback_days = max(1, _universe_lookback_days(run))
+    n = max(1, len(symbols))
+    for i, symbol in enumerate(symbols, start=1):
+        path = resolve_csv_path(data_dir, symbol)
+        if path is None:
+            quality_by_symbol[symbol] = missing_symbol_quality(symbol)
+        else:
+            res = load_symbol_csv(path, symbol)  # released (with its candles) at end of the loop
+            quality_by_symbol[symbol] = res.quality
+            if res.candles:
+                liquidities.append(
+                    liquidity_from_candles(symbol, res.candles, lookback_days=lookback_days)
+                )
+        prog(10 + int(78 * i / n), f"loading {symbol} ({i}/{n})")
+    return quality_by_symbol, liquidities
+
+
+def _build_versioned_universe(
+    run: WorkflowRun, liquidity: Sequence[SymbolLiquidity], *, size: int
+) -> UniverseVersion:
+    """Build the P2K versioned universe from pre-computed per-symbol liquidity + the window."""
+    lookback_days = _universe_lookback_days(run)
     tier = (
         UniverseTier.stable_90d if lookback_days >= DEMO_LIVE_MIN_LOOKBACK_DAYS
         else UniverseTier.research_30d if lookback_days >= 30
         else UniverseTier.test_24h
     )
-    liquidity = [
-        liquidity_from_candles(sym, c, lookback_days=max(1, lookback_days))
-        for sym, c in candles.items()
-    ]
     return build_versioned_universe(
-        liquidity, size=size, tier=tier, lookback_days=lookback_days or None,
+        list(liquidity), size=size, tier=tier, lookback_days=lookback_days or None,
         universe_id=f"{run.run_id}:{tier.value}",
     )
 

@@ -11,6 +11,7 @@ import pytest
 from crypto_trading_bot.data.historical_csv import (
     aggregate_quality,
     load_directory,
+    load_quality,
     load_symbol_csv,
     parse_timestamp,
     resolve_csv_path,
@@ -47,6 +48,33 @@ def _write_csv(
         w = csv.writer(fh)
         w.writerow(cols)
         w.writerows(rows)
+
+
+# --- streaming quality load (bounded memory) ---------------------------------
+
+
+def test_load_quality_streams_per_symbol_without_candles(tmp_path: Path) -> None:
+    # load_quality returns per-symbol quality (not LoadResults/candles) and invokes on_symbol once
+    # per symbol so the caller can heartbeat — the fix for the multi-year DATA_VALIDATION hang.
+    _write_csv(tmp_path / "AAAUSDT_1m.csv", 1500)
+    _write_csv(tmp_path / "BBBUSDT_1m.csv", 1500)
+    seen: list[tuple[int, str]] = []
+    quality = load_quality(
+        tmp_path, ["AAAUSDT", "BBBUSDT", "GONEUSDT"], on_symbol=lambda i, s: seen.append((i, s))
+    )
+    assert set(quality) == {"AAAUSDT", "BBBUSDT", "GONEUSDT"}
+    assert quality["AAAUSDT"].is_eligible and quality["AAAUSDT"].total_1m_bars == 1500
+    assert quality["GONEUSDT"].is_eligible is False  # missing file -> ineligible, not a crash
+    assert seen == [(1, "AAAUSDT"), (2, "BBBUSDT"), (3, "GONEUSDT")]  # per-symbol heartbeat
+
+
+def test_load_quality_matches_load_directory_quality(tmp_path: Path) -> None:
+    # The streaming path must produce the SAME per-symbol quality as load_directory (just without
+    # holding the candles), so DATA_VALIDATION/universe selection are unchanged in behaviour.
+    _write_csv(tmp_path / "AAAUSDT_1m.csv", 1500)
+    full = load_directory(tmp_path, ["AAAUSDT"])["AAAUSDT"].quality
+    streamed = load_quality(tmp_path, ["AAAUSDT"])["AAAUSDT"]
+    assert streamed.to_dict() == full.to_dict()
 
 
 # --- filename resolution -----------------------------------------------------

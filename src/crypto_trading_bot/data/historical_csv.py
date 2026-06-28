@@ -14,7 +14,7 @@ Timestamps may be epoch-ms, epoch-seconds, or an ISO datetime string.
 from __future__ import annotations
 
 import csv
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -228,6 +228,11 @@ def _quote_volume_sum(candles: Sequence[Kline], bars: int) -> Decimal:
     return sum((c.turnover or (c.volume * c.close) for c in window), Decimal("0"))
 
 
+def missing_symbol_quality(symbol: str) -> SymbolDataQuality:
+    """An ineligible quality for a symbol whose CSV is absent (public wrapper for streamers)."""
+    return _failed_quality(symbol, "file_not_found")
+
+
 def _failed_quality(symbol: str, reason: str) -> SymbolDataQuality:
     return SymbolDataQuality(
         symbol=symbol, first_timestamp=None, last_timestamp=None, total_1m_bars=0,
@@ -270,7 +275,12 @@ def load_directory(
     start: datetime | None = None,
     end: datetime | None = None,
 ) -> dict[str, LoadResult]:
-    """Load every requested symbol's 1m CSV from ``directory`` (missing files become ineligible)."""
+    """Load every requested symbol's 1m CSV from ``directory`` (missing files become ineligible).
+
+    NOTE: this keeps EVERY symbol's full candle list alive at once. Fine for a small research
+    window, but fatal for a multi-year x 50-symbol set (~100M Kline objects -> swap, hours). When
+    only the per-symbol quality (and not the candles) is needed, use :func:`load_quality` instead.
+    """
     out: dict[str, LoadResult] = {}
     for symbol in symbols:
         path = resolve_csv_path(directory, symbol)
@@ -278,4 +288,34 @@ def load_directory(
             out[symbol] = LoadResult(symbol, [], _failed_quality(symbol, "file_not_found"))
         else:
             out[symbol] = load_symbol_csv(path, symbol, start=start, end=end)
+    return out
+
+
+def load_quality(
+    directory: Path,
+    symbols: Sequence[str],
+    *,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    on_symbol: Callable[[int, str], None] | None = None,
+) -> dict[str, SymbolDataQuality]:
+    """Per-symbol data quality WITHOUT retaining candles — bounded memory for huge datasets.
+
+    Unlike :func:`load_directory` (which holds every symbol's candle list simultaneously), this
+    loads ONE symbol at a time and drops its candles before the next, so peak memory is a single
+    symbol rather than the whole universe. This is what DATA_VALIDATION / universe selection need
+    (they only read ``.quality``); without it a multi-year, 50-symbol validation exhausts memory and
+    runs for hours. ``on_symbol(index, symbol)`` is invoked after each symbol (1-based) so the
+    caller can report progress and heartbeat (otherwise a long load looks like a hung worker).
+    """
+    out: dict[str, SymbolDataQuality] = {}
+    for i, symbol in enumerate(symbols, start=1):
+        path = resolve_csv_path(directory, symbol)
+        if path is None:
+            out[symbol] = _failed_quality(symbol, "file_not_found")
+        else:
+            # Only ``.quality`` is kept; the LoadResult (and its candle list) is released each loop.
+            out[symbol] = load_symbol_csv(path, symbol, start=start, end=end).quality
+        if on_symbol is not None:
+            on_symbol(i, symbol)
     return out
