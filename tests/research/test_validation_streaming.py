@@ -16,6 +16,8 @@ from crypto_trading_bot.research import acquisition as acq
 from crypto_trading_bot.research.steps import (
     Progress,
     StepContext,
+    _count_csv_rows,
+    _load_ml_training_rows,
     step_data_validation,
     step_multi_timeframe_build,
     step_universe_selection,
@@ -84,3 +86,29 @@ def test_universe_selection_streams_and_builds_versioned(tmp_path: Path) -> None
     for i, s in enumerate(symbols, start=1):
         assert any(f"loading {s} ({i}/{len(symbols)})" == m for _, m in prog.calls)
     assert set(result.artifacts) >= {"universe_50", "universe_50_versioned", "universe_gate_report"}
+
+
+# --- bounded ML-training / dry-run loads (no full-dataset materialisation) ----
+
+
+def test_count_csv_rows_excludes_header(tmp_path: Path) -> None:
+    p = tmp_path / "x.csv"
+    p.write_text("h1,h2\n1,2\n3,4\n5,6\n")
+    assert _count_csv_rows(p) == 3  # 3 data rows, header excluded
+
+
+def test_load_ml_training_rows_drops_unlabelled_and_projects_columns(tmp_path: Path) -> None:
+    # candidate_events.csv has many columns; training reads only labels + features + timestamp.
+    p = tmp_path / "candidate_events.csv"
+    p.write_text(
+        "candidate_id,timestamp,symbol,direction,outcome_R,directional_efficiency,rules_score\n"
+        "a,2024-01-01T00:00:00+00:00,BTCUSDT,long,0.5,,0.7\n"   # signal-quality label only
+        "b,2024-01-01T00:05:00+00:00,ETHUSDT,short,,0.42,0.6\n"  # overlay label only
+        "c,2024-01-01T00:10:00+00:00,SOLUSDT,long,,,0.55\n"      # NO label -> dropped
+    )
+    rows = _load_ml_training_rows(p)
+    assert len(rows) == 2  # the unlabelled row is dropped (never used by either walk-forward)
+    keys = set(rows[0])
+    assert "outcome_R" in keys and "timestamp" in keys and "directional_efficiency" in keys
+    assert "symbol" not in keys and "candidate_id" not in keys  # projected away (not read)
+    assert {r["outcome_R"] for r in rows} == {"0.5", ""}  # label-bearing rows kept verbatim

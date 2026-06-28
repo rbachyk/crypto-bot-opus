@@ -40,7 +40,13 @@ from crypto_trading_bot.data.historical_csv import (
     missing_symbol_quality,
     resolve_csv_path,
 )
-from crypto_trading_bot.data.timeframes import build_timeframes
+from crypto_trading_bot.data.timeframes import (
+    MIN_1H_BARS,
+    MIN_4H_BARS,
+    MIN_5M_BARS,
+    MIN_15M_BARS,
+    build_timeframes,
+)
 from crypto_trading_bot.data.universe import build_universe
 from crypto_trading_bot.domain.enums import TradingMode
 from crypto_trading_bot.domain.market_data import Kline
@@ -1111,26 +1117,59 @@ def _artifact_size_category(decision_bars: int) -> str:
     return "small"
 
 
+# 1m rows a symbol needs for full warmup across 5m/15m/1h/4h (the 4h minimum is binding).
+_WARMUP_MIN_1M_ROWS = max(
+    MIN_5M_BARS * 5, MIN_15M_BARS * 15, MIN_1H_BARS * 60, MIN_4H_BARS * 240
+)
+
+
+def _count_csv_rows(path: Path) -> int:
+    """Cheap streaming row count (excludes the header) — O(1) memory, counts newlines in binary."""
+    total = 0
+    with path.open("rb") as fh:
+        while chunk := fh.read(1 << 20):
+            total += chunk.count(b"\n")
+    return max(0, total - 1)
+
+
 def dry_run_candidate_generation(run: WorkflowRun, ctx: StepContext) -> dict[str, object]:
     """Estimate the candidate-generation workload without writing the dataset (P2E §8 / P2F §7).
 
-    Validates the selected universe, builds/verifies the multi-timeframe streams, and estimates the
-    number of 5m decision bars, complexity, runtime + artifact-size category - so a long run is
-    never launched blindly. Writes only a small estimate artifact; never the large
+    Validates the selected universe and estimates the number of 5m decision bars, complexity,
+    runtime + artifact-size category from cheap streamed row counts (no candle/frame load) - so a
+    long run is never launched blindly. Writes only a small estimate artifact; never the large
     ``candidate_events.csv``/report.
     """
     not_50 = require_selected_symbols_50(run)
     if not_50 is not None:
         return {"dry_run": True, "blocked": not_50, "required": required_universe_size(run)}
-    candles = _load_candles(run, ctx)
-    symbols = list(candles)
-    frames = build_timeframes(candles)
-    quality = timeframe_data_quality(frames)
-    decision_bars = sum(len(f.decision_5m) for f in frames.values())
-    rows_1m = sum(len(c) for c in candles.values())
-    days = _date_range_days(run, candles)
-    warm = len(quality["symbols_with_sufficient_warmup"])  # type: ignore[arg-type]
-    runtime = _runtime_category(len(symbols), days)
+    # Estimate from cheap per-symbol row counts (streamed in binary chunks, O(1) memory) + the
+    # requested window. NEVER load candles/frames: the old _load_candles + build_timeframes over all
+    # 50 multi-year symbols is exactly the OOM this pre-flight is supposed to warn about.
+    data_dir = effective_historical_data_path(run, ctx)
+    selected = _required_symbols(run)[: run.universe_size]
+    rows_1m = 0
+    n_symbols = 0
+    warm = 0
+    for sym in selected:
+        path = resolve_csv_path(data_dir, sym) if data_dir is not None else None
+        if path is None:
+            continue
+        n = _count_csv_rows(path)
+        if n <= 0:
+            continue
+        n_symbols += 1
+        rows_1m += n
+        if n >= _WARMUP_MIN_1M_ROWS:
+            warm += 1
+    decision_bars = rows_1m // 5  # ~5m decision bars from 1m rows
+    start, end = _run_dates(run)
+    days = (
+        (end - start).total_seconds() / 86400.0
+        if start is not None and end is not None
+        else rows_1m / (1440.0 * max(1, n_symbols))
+    )
+    runtime = _runtime_category(n_symbols, days)
     artifact_size = _artifact_size_category(decision_bars)
     large = runtime in ("large", "very_large")
     recommended = (
@@ -1142,7 +1181,7 @@ def dry_run_candidate_generation(run: WorkflowRun, ctx: StepContext) -> dict[str
     )
     estimate = {
         "dry_run": True,
-        "estimated_symbols": len(symbols),
+        "estimated_symbols": n_symbols,
         "symbols_with_warmup": warm,
         "estimated_1m_rows": rows_1m,
         "estimated_5m_decision_bars": decision_bars,
@@ -1232,6 +1271,29 @@ def step_ml_readiness_gate(run: WorkflowRun, ctx: StepContext, prog: Progress) -
 
 ML_TRAIN_MIN_LABELED_ROWS = 300  # Gate A requires >= 300 executed/OOS; mirror it for training
 _ML_WALK_FORWARD_TRAIN_FRACTION = 0.7
+# The only columns the signal-quality + regime-confidence training reads; everything else in
+# candidate_events.csv is dropped at load so a multi-year file fits in memory.
+_NEEDED_ML_COLUMNS: frozenset[str] = frozenset(
+    set(SIGNAL_QUALITY_FEATURES) | set(REGIME_CONFIDENCE_FEATURES)
+    | {"timestamp", "outcome_R", "positive_R", "hit_stop_first", "directional_efficiency"}
+)
+
+
+def _load_ml_training_rows(csv_path: Path) -> list[dict[str, str]]:
+    """Stream ``candidate_events.csv`` -> only label-bearing rows, projected to training columns.
+
+    Keeps a row only if it carries ``outcome_R`` (signal-quality label) or
+    ``directional_efficiency`` (overlay label) - a row with neither is never used by either
+    walk-forward - and keeps only the columns the models read (bounds memory vs list(DictReader)).
+    """
+    needed = _NEEDED_ML_COLUMNS
+    rows: list[dict[str, str]] = []
+    with csv_path.open() as fh:
+        for r in csv.DictReader(fh):
+            if not (r.get("outcome_R") or r.get("directional_efficiency")):
+                continue
+            rows.append({k: v for k, v in r.items() if k in needed})
+    return rows
 
 
 def step_ml_training(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
@@ -1254,8 +1316,10 @@ def step_ml_training(run: WorkflowRun, ctx: StepContext, prog: Progress) -> Step
         return StepResult(passed=False, error="candidate_events_csv_missing")
 
     prog(20, "loading labelled candidate snapshots")
-    with csv_path.open() as fh:
-        rows = list(csv.DictReader(fh))
+    # Stream the (potentially huge: ~10M+ rows at 50x4yr) candidate CSV, keeping ONLY rows that
+    # carry a usable label and ONLY the columns training reads - so memory is bounded to the label-
+    # bearing, projected rows instead of every column of every candidate as a dict.
+    rows = _load_ml_training_rows(csv_path)
     labelled = [r for r in rows if (r.get("outcome_R") or "") != ""]
     if len(labelled) < ML_TRAIN_MIN_LABELED_ROWS:
         return StepResult(
