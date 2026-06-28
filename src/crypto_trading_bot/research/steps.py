@@ -728,19 +728,59 @@ def _build_versioned_universe(
     )
 
 
+def _stream_timeframe_quality(
+    data_dir: Path | None, symbols: Sequence[str], prog: Progress
+) -> tuple[dict[str, object], int]:
+    """Per-symbol 5m/15m/1h/4h quality WITHOUT holding the whole universe in memory.
+
+    ``timeframe_data_quality`` is per-symbol (no cross-sectional dependency), so build ONE symbol's
+    frames at a time, take its quality contribution, and drop it before the next. Peak memory is a
+    single symbol, not all 50 (the all-symbols ``build_timeframes`` OOMs at multi-year x 50), and it
+    reports progress per symbol so the worker heartbeats. Returns the quality dict + built count.
+    """
+    sufficient: list[str] = []
+    blocked: list[str] = []
+    missing = {"5m": 0, "15m": 0, "1h": 0, "4h": 0}
+    warmup_minimums: dict[str, object] = {}
+    built = 0
+    n = max(1, len(symbols))
+    for i, sym in enumerate(symbols, start=1):
+        path = resolve_csv_path(data_dir, sym) if data_dir is not None else None
+        if path is not None:
+            res = load_symbol_csv(path, sym)  # released (with its candles + frames) each loop
+            if res.candles:
+                built += 1
+                tq = timeframe_data_quality(build_timeframes({sym: res.candles}))
+                sufficient.extend(_as_str_list(tq["symbols_with_sufficient_warmup"]))
+                blocked.extend(_as_str_list(tq["symbols_blocked_by_insufficient_history"]))
+                for tf in missing:
+                    missing[tf] += int(tq[f"missing_{tf}_buckets"])  # type: ignore[call-overload]
+                wm = tq.get("warmup_minimums")
+                if not warmup_minimums and isinstance(wm, dict):
+                    warmup_minimums = wm  # the same constants for every symbol; capture once
+        prog(12 + int(82 * i / n), f"building {sym} ({i}/{n})")
+    quality: dict[str, object] = {
+        "symbols_with_sufficient_warmup": sorted(sufficient),
+        "symbols_blocked_by_insufficient_history": sorted(blocked),
+        "warmup_minimums": warmup_minimums,
+        "missing_5m_buckets": missing["5m"], "missing_15m_buckets": missing["15m"],
+        "missing_1h_buckets": missing["1h"], "missing_4h_buckets": missing["4h"],
+    }
+    return quality, built
+
+
 def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
-    prog(20, "loading candles")
+    prog(8, "loading universe")
     required = required_universe_size(run)
     not_50 = require_selected_symbols_50(run)
     if not_50 is not None:
         return StepResult(passed=False, error=not_50, summary={"required": required})
-    candles = _load_candles(run, ctx)
-    prog(50, "resampling symbols")
-    frames = build_timeframes(candles)
-    prog(80, "computing timeframe quality")
-    quality = timeframe_data_quality(frames)
+    # Stream per symbol (bounded memory + per-symbol heartbeat): load_directory + build_timeframes
+    # over all 50 multi-year symbols at once exhausts memory (OrbStack OOM) and never heartbeats.
+    data_dir = effective_historical_data_path(run, ctx)
+    symbols = _required_symbols(run)[: run.universe_size]
+    quality, built = _stream_timeframe_quality(data_dir, symbols, prog)
     warmed = quality["symbols_with_sufficient_warmup"]
-    built = len(frames)
     n_warmed = len(warmed)  # type: ignore[arg-type]
     # Every selected symbol must build and have sufficient warmup across 5m/15m/1h/4h.
     tf_passed = required > 0 and built == required and n_warmed == required

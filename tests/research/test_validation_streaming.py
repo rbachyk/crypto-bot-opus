@@ -17,6 +17,7 @@ from crypto_trading_bot.research.steps import (
     Progress,
     StepContext,
     step_data_validation,
+    step_multi_timeframe_build,
     step_universe_selection,
 )
 from crypto_trading_bot.research.workflow import new_run
@@ -33,11 +34,11 @@ class _RecordingProgress(Progress):
         super().__init__(on_update=lambda pct, msg: self.calls.append((pct, msg)))
 
 
-def _setup(tmp_path: Path, symbols: list[str]) -> tuple[object, StepContext]:
+def _setup(tmp_path: Path, symbols: list[str], *, bars: int = 2000) -> tuple[object, StepContext]:
     hist = tmp_path / "hist"
     hist.mkdir()
     for s in symbols:
-        acq._write_csv(hist / acq.historical_filename(s), acq.synthetic_1m(s, 2000, 0.0003, _T0))
+        acq._write_csv(hist / acq.historical_filename(s), acq.synthetic_1m(s, bars, 0.0003, _T0))
     run = new_run("r", datetime.now(UTC), input_data_path=str(hist), universe_size=len(symbols))
     run.selected_symbols = symbols
     ctx = StepContext(artifacts_dir=tmp_path / "runs", historical_dir=hist)
@@ -56,6 +57,20 @@ def test_data_validation_heartbeats_once_per_symbol(tmp_path: Path) -> None:
     assert len(validating) == len(symbols)
     for i, s in enumerate(symbols, start=1):
         assert f"validating {s} ({i}/{len(symbols)})" in validating
+
+
+def test_multi_timeframe_build_streams_per_symbol(tmp_path: Path) -> None:
+    symbols = ["AAAUSDT", "BBBUSDT", "CCCUSDT"]
+    run, ctx = _setup(tmp_path, symbols, bars=9000)  # enough 1m for 5m/15m/1h/4h warmup
+    prog = _RecordingProgress()
+    result = step_multi_timeframe_build(run, ctx, prog)
+    assert result.passed is True
+    assert result.summary["symbols_built"] == len(symbols)
+    # Per-symbol "building <SYM> (i/n)" heartbeats (bounded memory, not one all-symbols build).
+    building = [m for _, m in prog.calls if m.startswith("building ")]
+    assert len(building) == len(symbols)
+    for i, s in enumerate(symbols, start=1):
+        assert f"building {s} ({i}/{len(symbols)})" in building
 
 
 def test_universe_selection_streams_and_builds_versioned(tmp_path: Path) -> None:
