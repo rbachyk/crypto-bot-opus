@@ -16,7 +16,7 @@ import bisect
 import csv
 import json
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -29,9 +29,11 @@ from crypto_trading_bot.analytics.entry_quality import (
     entry_quality_breakdown,
 )
 from crypto_trading_bot.analytics.metrics import compute_metrics
+from crypto_trading_bot.backtest.models import BacktestTrade
 from crypto_trading_bot.data.historical_csv import (
     SymbolDataQuality,
     aggregate_quality,
+    iter_klines,
     load_directory,
     load_quality,
     load_symbol_csv,
@@ -142,6 +144,10 @@ class StepContext:
     # by default so existing callers/tests keep the per-run fresh-selection behaviour; the dashboard
     # enables it (UNIVERSE_ROTATION_ENABLED).
     universe_rotation_enabled: bool = False
+    # CANDIDATE_GENERATION streams the replay in time chunks of this many days (per-symbol rolling
+    # buffers) so a multi-year x 50-symbol run never holds all ~100M candles at once. A run whose
+    # window fits in one chunk (or has no explicit dates, e.g. offline tests) loads once, unchanged.
+    candidate_chunk_days: int = 180
 
 
 class StepCancelledError(Exception):
@@ -754,51 +760,265 @@ def step_multi_timeframe_build(run: WorkflowRun, ctx: StepContext, prog: Progres
     )
 
 
+# --------------------------------------------------------------- streaming replay (memory-bounded)
+# CANDIDATE_GENERATION processes the cross-sectional replay in contiguous TIME CHUNKS so a
+# multi-year x 50-symbol run never holds all ~100M candles in memory at once. Each chunk loads only
+# its own window + a warmup tail (regime/alpha indicators warm at the active boundary) + a forward
+# tail (so every active candidate can still be labelled on its forward candles). Candidates are kept
+# only for the chunk's ACTIVE window, so the active windows partition the run and no decision time
+# is processed twice. Regime hysteresis/dwell resets per chunk and re-warms over the overlap, so
+# boundary candidates are near-identical to a single continuous run (a small, documented
+# approximation that buys bounded memory). A run that fits in one chunk (or has no explicit dates,
+# e.g. offline tests) takes the single full-load path and is byte-for-byte the old behaviour.
+_CHUNK_WARMUP_DAYS = 14  # warm regime (15m/1h/4h) + alpha lookbacks before each active window
+_CHUNK_FORWARD_DAYS = 1  # forward candles for labelling (>= LABEL_MAX_HOLDING_BARS = 288 1m bars)
+
+
+@dataclass(frozen=True)
+class _Chunk:
+    active_start: datetime
+    active_end: datetime
+    load_start: datetime
+    load_end: datetime
+    full: bool  # single full-load chunk: load everything, keep every candidate (legacy path)
+
+
+@dataclass
+class _GenResult:
+    sink: ListCandidateSink
+    executed_ids: set[str]
+    efficiency: dict[str, float]
+    eq_records: list[CandidateRecord]
+    run_result: PortfolioRunResult
+    n_symbols: int
+    date_range_days: float
+    tf_quality: dict[str, object]
+
+
+def _plan_chunks(run: WorkflowRun, ctx: StepContext) -> list[_Chunk]:
+    """Partition the run window into active chunks (each with warmup + forward load overlap).
+
+    Single full chunk when there are no explicit dates or the window already fits in one chunk.
+    """
+    start, end = _run_dates(run)
+    sentinel = _Chunk(
+        active_start=datetime.min.replace(tzinfo=UTC), active_end=datetime.max.replace(tzinfo=UTC),
+        load_start=datetime.min.replace(tzinfo=UTC), load_end=datetime.max.replace(tzinfo=UTC),
+        full=True,
+    )
+    if start is None or end is None or ctx.candidate_chunk_days <= 0:
+        return [sentinel]
+    if (end - start).days <= ctx.candidate_chunk_days:
+        return [sentinel]
+    chunks: list[_Chunk] = []
+    step = timedelta(days=ctx.candidate_chunk_days)
+    cur = start
+    while cur <= end:
+        active_end = min(end, cur + step - timedelta(minutes=1))
+        chunks.append(
+            _Chunk(
+                active_start=cur, active_end=active_end,
+                load_start=cur - timedelta(days=_CHUNK_WARMUP_DAYS),
+                load_end=active_end + timedelta(days=_CHUNK_FORWARD_DAYS),
+                full=False,
+            )
+        )
+        cur = active_end + timedelta(minutes=1)
+    return chunks
+
+
+class _WindowedUniverse:
+    """Per-symbol streaming readers + rolling buffers: read each CSV exactly once across ordered
+    chunks, holding only the current load window. ``load_start`` / ``load_end`` must be
+    non-decreasing across calls (the plan guarantees it) so the front trim keeps each future tail.
+    """
+
+    def __init__(self, data_dir: Path, symbols: Sequence[str]) -> None:
+        self._streams: dict[str, Iterator[Kline]] = {}
+        self._buf: dict[str, list[Kline]] = {}
+        self._ahead: dict[str, Kline | None] = {}  # first candle past the last load_end (lookahead)
+        for s in symbols:
+            path = resolve_csv_path(data_dir, s)
+            if path is None:
+                continue
+            it = iter_klines(path, s)
+            self._streams[s] = it
+            self._buf[s] = []
+            self._ahead[s] = next(it, None)
+
+    def load(self, load_start: datetime, load_end: datetime) -> dict[str, list[Kline]]:
+        out: dict[str, list[Kline]] = {}
+        for s, it in self._streams.items():
+            buf = self._buf[s]
+            cut = 0
+            while cut < len(buf) and buf[cut].open_time < load_start:
+                cut += 1
+            if cut:
+                del buf[:cut]
+            ahead = self._ahead[s]
+            while ahead is not None and ahead.open_time <= load_end:
+                buf.append(ahead)
+                ahead = next(it, None)
+            self._ahead[s] = ahead
+            if buf:
+                out[s] = list(buf)  # copy so the runner can't mutate the rolling buffer
+        return out
+
+
+def _subsink(
+    candidates: Sequence[CandidateSignal], outcomes: Mapping[str, object]
+) -> ListCandidateSink:
+    """A sink holding only ``candidates`` + their executed outcomes (the independent labeller fills
+    the rest), so labelling/entry-quality/efficiency run on the chunk's ACTIVE candidates only."""
+    sub = ListCandidateSink()
+    for c in candidates:
+        sub.record(c)
+        outcome = outcomes.get(c.candidate_id)
+        if outcome is not None:
+            sub.update_outcome(c.candidate_id, outcome)  # type: ignore[arg-type]
+    return sub
+
+
+def _generate_candidates(
+    run: WorkflowRun, ctx: StepContext, prog: Progress, symbols: list[str]
+) -> _GenResult:
+    """Stream the replay chunk by chunk, accumulating one global candidate dataset (bounded mem)."""
+    chunks = _plan_chunks(run, ctx)
+    windowed = not (len(chunks) == 1 and chunks[0].full)
+    data_dir = effective_historical_data_path(run, ctx)
+    universe = _WindowedUniverse(data_dir, symbols) if windowed and data_dir else None
+
+    sink = ListCandidateSink()
+    executed_ids: set[str] = set()
+    efficiency: dict[str, float] = {}
+    eq_records: list[CandidateRecord] = []
+    trades: list[BacktestTrade] = []
+    closed = breakeven = bars = 0
+    realized = D("0")
+    tf_sufficient: set[str] = set()
+    tf_seen: set[str] = set()
+    missing = {"5m": 0, "15m": 0, "1h": 0, "4h": 0}
+    dmin: datetime | None = None
+    dmax: datetime | None = None
+    n = len(chunks)
+
+    for ci, chunk in enumerate(chunks):
+        base = 12 + int(80 * ci / n)
+        span = max(1, 80 // n)
+        prog(base, f"chunk {ci + 1}/{n}: loading candles")
+        window = (
+            _load_candles(run, ctx) if chunk.full
+            else (universe.load(chunk.load_start, chunk.load_end) if universe else {})
+        )
+        if not window:
+            continue
+        for cs in window.values():
+            if cs:
+                dmin = cs[0].open_time if dmin is None else min(dmin, cs[0].open_time)
+                dmax = cs[-1].open_time if dmax is None else max(dmax, cs[-1].open_time)
+
+        chunk_sink = ListCandidateSink()
+        runner = PortfolioPaperRunner(
+            manager=build_research_manager(list(window)),
+            strategies={s: _WarmupOnly() for s in window},
+            trading_mode=TradingMode.backtest, candidate_sink=chunk_sink,
+            market_context_symbols=(), regime_router=RegimeRouterV2(),
+            alpha_modules=PRODUCTION_MODULES,
+        )
+        # base/span/ci are bound for this iteration only - the callback is consumed synchronously by
+        # run_multi_timeframe below, so a plain closure (no default-arg capture) is correct.
+        def _chunk_progress(frac: float, base: int = base, span: int = span, ci: int = ci) -> None:
+            prog(base + int(frac * span), f"chunk {ci + 1}/{n}: generating candidates")
+
+        rr = runner.run_multi_timeframe(window, progress_cb=_chunk_progress)
+        chunk_executed = set(chunk_sink.outcomes)
+        if chunk.full:
+            active = list(chunk_sink.recorded)
+            active_trades = list(rr.trades)
+        else:
+            active = [
+                c for c in chunk_sink.recorded
+                if chunk.active_start <= c.timestamp <= chunk.active_end
+            ]
+            active_trades = [
+                t for t in rr.trades if chunk.active_start <= t.entry_time <= chunk.active_end
+            ]
+        sub = _subsink(active, chunk_sink.outcomes)
+        _label_all_candidates(sub, window)
+        efficiency.update(_directional_efficiency_by_candidate(sub, window))
+        eq_records.extend(_entry_quality_records(sub, window))
+
+        tq = timeframe_data_quality(build_timeframes(window))
+        tf_seen.update(window)
+        tf_sufficient.update(_as_str_list(tq["symbols_with_sufficient_warmup"]))
+        for tf in missing:
+            missing[tf] += int(tq[f"missing_{tf}_buckets"])  # type: ignore[call-overload]
+
+        for c in sub.recorded:
+            sink.record(c)
+            outcome = sub.outcomes.get(c.candidate_id)
+            if outcome is not None:
+                sink.update_outcome(c.candidate_id, outcome)
+        executed_ids |= {c.candidate_id for c in active if c.candidate_id in chunk_executed}
+        trades.extend(active_trades)
+        realized += sum((t.net_pnl for t in active_trades), D("0"))
+        closed += len(active_trades)
+        breakeven += rr.breakeven_moves
+        bars += rr.bars
+        del window, chunk_sink, runner
+
+    agg = PortfolioRunResult(
+        symbols=symbols, starting_equity=D("100"), ending_equity=D("100") + realized,
+        realized_pnl=realized, closed=closed, breakeven_moves=breakeven, bars=bars, trades=trades,
+    )
+    tf_quality = {
+        "symbols_with_sufficient_warmup": sorted(tf_sufficient),
+        "symbols_blocked_by_insufficient_history": sorted(tf_seen - tf_sufficient),
+        "missing_5m_buckets": missing["5m"], "missing_15m_buckets": missing["15m"],
+        "missing_1h_buckets": missing["1h"], "missing_4h_buckets": missing["4h"],
+    }
+    date_range_days = (dmax - dmin).total_seconds() / 86400.0 if dmin and dmax else 0.0
+    return _GenResult(
+        sink=sink, executed_ids=executed_ids, efficiency=efficiency, eq_records=eq_records,
+        run_result=agg, n_symbols=len(symbols), date_range_days=date_range_days,
+        tf_quality=tf_quality,
+    )
+
+
 def step_candidate_generation(run: WorkflowRun, ctx: StepContext, prog: Progress) -> StepResult:
-    prog(10, "loading universe and candles")
+    prog(8, "loading universe")
     required = required_universe_size(run)
     not_50 = require_selected_symbols_50(run)
     if not_50 is not None:
         return StepResult(passed=False, error=not_50, summary={"required": required})
-    candles = _load_candles(run, ctx)
-    if len(candles) != required:
+    symbols = _required_symbols(run)[: run.universe_size]
+    data_dir = effective_historical_data_path(run, ctx)
+    available = [s for s in symbols if data_dir and resolve_csv_path(data_dir, s) is not None]
+    if len(available) != required:
         # Never generate a candidate dataset from an incomplete (non-50) universe.
         return StepResult(
             passed=False, error="candidate_generation_requires_50_symbols",
-            summary={"symbols_loaded": len(candles), "required": required},
+            summary={"symbols_loaded": len(available), "required": required},
         )
-    symbols = list(candles)
-    sink = ListCandidateSink()
-    runner = PortfolioPaperRunner(
-        manager=build_research_manager(symbols), strategies={s: _WarmupOnly() for s in symbols},
-        trading_mode=TradingMode.backtest, candidate_sink=sink, market_context_symbols=(),
-        regime_router=RegimeRouterV2(), alpha_modules=PRODUCTION_MODULES,
-    )
-    # Map the runner's 0..1 progress onto 20-85% (prog() raises StepCancelledError on cancel).
-    run_result = runner.run_multi_timeframe(
-        candles,
-        progress_cb=lambda frac: prog(20 + int(frac * 65), "processing symbols/time windows"),
-    )
 
-    # The runner only labels EXECUTED candidates (those it opened). For an UNBIASED ML dataset
-    # (CLAUDE.md §11-§12) every candidate must be labelled by independently simulating it on its own
-    # forward candles - otherwise training sees only the tiny, selection-biased executed subset and
-    # has far too few rows. Capture the executed set first so the Gate-A metric stays honest.
-    prog(88, "labelling all candidates (independent simulation)")
-    executed_ids = set(sink.outcomes)
-    _label_all_candidates(sink, candles)
-    # Forward directional-efficiency label per candidate (R7) for the regime-confidence overlay.
-    efficiency = _directional_efficiency_by_candidate(sink, candles)
+    # Stream the cross-sectional replay in time chunks (bounded memory). For each chunk: generate,
+    # keep the active-window candidates, then independently label them on their own forward candles.
+    gen = _generate_candidates(run, ctx, prog, available)
+    sink = gen.sink
+    executed_ids = gen.executed_ids
 
     prog(93, "computing entry-quality breakdown (per module/regime)")
-    entry_quality = entry_quality_breakdown(_entry_quality_records(sink, candles))
+    entry_quality = entry_quality_breakdown(gen.eq_records)
     trade_metrics = _trade_metrics_report(sink, executed_ids)
 
     prog(95, "writing candidate_events.csv")
     run_dir = ctx.artifacts_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    _export_csv(sink, run_dir / "candidate_events.csv", directional_efficiency=efficiency)
-    report = _build_report(run, sink, candles, run_result, executed_ids=executed_ids)
+    _export_csv(sink, run_dir / "candidate_events.csv", directional_efficiency=gen.efficiency)
+    report = _build_report(
+        run, sink, n_symbols=gen.n_symbols, date_range_days=gen.date_range_days,
+        tf_quality=gen.tf_quality, run_result=gen.run_result, executed_ids=executed_ids,
+    )
     _write_json(ctx, run, _REPORT_FILE, report)
     eq_name = _write_json(ctx, run, "entry_quality_report.json", entry_quality)
     tm_name = _write_json(ctx, run, "trade_metrics_report.json", trade_metrics)
@@ -1539,9 +1759,11 @@ def _performance_evidence(
 def _build_report(
     run: WorkflowRun,
     sink: ListCandidateSink,
-    candles_1m: dict[str, list[Kline]],
-    run_result: PortfolioRunResult | None = None,
     *,
+    n_symbols: int,
+    date_range_days: float,
+    tf_quality: dict[str, object],
+    run_result: PortfolioRunResult | None = None,
     executed_ids: set[str] | None = None,
 ) -> dict[str, object]:
     recorded = sink.recorded
@@ -1556,8 +1778,7 @@ def _build_report(
         executed = [c for c in selected if c.candidate_id in outcomes]
     score_report = score_bucket_report(recorded)
     labels = validate_outcome_labels(recorded, outcomes)
-    eligible_symbols = run.universe_size if run.input_data_path else len(candles_1m)
-    date_range_days = _date_range_days(run, candles_1m)
+    eligible_symbols = run.universe_size if run.input_data_path else n_symbols
     readiness = ml_readiness(
         total_candidates=len(recorded),
         executed_selected_candidates=len(executed),
@@ -1567,7 +1788,6 @@ def _build_report(
         label_leakage_check_passed=bool(labels["label_leakage_check_passed"]),
         historical_data_quality_passed=True,
     )
-    tf_quality = timeframe_data_quality(build_timeframes(candles_1m))
     bucket_metrics = outcome_bucket_report(recorded, outcomes)
     selected_universe = len(run.selected_symbols) if run.selected_symbols else eligible_symbols
     gate_a = evaluate_gate_a(

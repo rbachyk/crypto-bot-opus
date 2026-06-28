@@ -14,7 +14,7 @@ Timestamps may be epoch-ms, epoch-seconds, or an ISO datetime string.
 from __future__ import annotations
 
 import csv
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -162,6 +162,37 @@ def load_symbol_csv(
         quote_volume_30d=qv30,
     )
     return LoadResult(symbol, candles if reason is None else [], quality)
+
+
+def iter_klines(path: Path, symbol: str) -> Iterator[Kline]:
+    """Stream a symbol's valid 1m klines ascending, one at a time (bounded memory).
+
+    Yields the same candles :func:`load_symbol_csv` would keep (skip malformed/invalid OHLCV and
+    non-increasing/duplicate timestamps) but WITHOUT ever materialising the full list — so a
+    multi-year file can be consumed through a rolling window instead of loaded whole. The aggregate
+    quality counts (dups/invalid/missing) are not produced here; use the quality path for those.
+    """
+    prev_ts: datetime | None = None
+    with path.open() as fh:
+        for raw in csv.DictReader(fh):
+            row = {(k or "").strip().lower(): (v or "").strip() for k, v in raw.items()}
+            try:
+                ts = parse_timestamp(_ts_field(row))
+                o, h, low, c = (Decimal(row[k]) for k in ("open", "high", "low", "close"))
+                vol = Decimal(row["volume"])
+            except (KeyError, ValueError, InvalidOperation):
+                continue  # malformed row -> skip (the quality path counts these as invalid)
+            if not _valid_ohlcv(o, h, low, c, vol):
+                continue
+            if prev_ts is not None and ts <= prev_ts:
+                continue  # duplicate / out-of-order
+            prev_ts = ts
+            yield Kline(
+                exchange=Exchange.bybit, symbol=symbol, timeframe=Timeframe.m1,
+                open_time=ts, close_time=ts + _MINUTE,
+                open=o, high=h, low=low, close=c, volume=vol,
+                turnover=_quote_volume(row, vol, c),
+            )
 
 
 def _read_and_validate(
